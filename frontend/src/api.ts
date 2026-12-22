@@ -317,6 +317,9 @@ export interface PagedDnsLogs {
   grouped: boolean;
 }
 
+export type NotifyLevel = "none" | "urgent" | "all";
+export type NotifyCategory = "security" | "dns" | "devices" | "router" | "wifi";
+
 export interface WatchdogSettings {
   new_domain_burst_threshold: number;
   new_domain_burst_suspicious: number;
@@ -327,8 +330,18 @@ export interface WatchdogSettings {
   dns_tunneling_subdomains: number;
   dns_tunneling_txt_burst: number;
   wifi_auth_failure_threshold: number;
+  wan_down_consecutive_sweeps: number;
+  router_high_temp_warn_c: number;
+  router_high_temp_suspicious_c: number;
+  router_min_free_mem_pct: number;
+  router_health_sustained_samples: number;
+  weak_wifi_signal_dbm: number;
+  weak_wifi_sustained_samples: number;
   webhook_url: string;
   webhook_format: "" | "generic" | "ntfy" | "discord" | "slack";
+  notify_level: NotifyLevel;
+  notify_categories: Partial<Record<NotifyCategory, NotifyLevel>>;
+  notify_rules: Record<string, NotifyLevel>;
   env_webhook_configured?: boolean;
 }
 

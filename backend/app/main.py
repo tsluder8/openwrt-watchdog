@@ -33,7 +33,14 @@ from app.ingest import (
     ingest_router_telemetry,
     ingest_syslog_lines,
 )
-from app.rules import VALID_WEBHOOK_FORMATS, send_test_webhook
+from app.rules import (
+    RULE_CATEGORIES,
+    VALID_NOTIFY_CATEGORIES,
+    VALID_NOTIFY_LEVELS,
+    VALID_WEBHOOK_FORMATS,
+    process_wan_probe_sweep,
+    send_test_webhook,
+)
 from app.security import (
     ADMIN_SESSION_COOKIE,
     AdminSessionStore,
@@ -145,10 +152,20 @@ class SettingsPatchPayload(BaseModel):
     dns_tunneling_subdomains: int | None = Field(default=None, ge=3, le=500)
     dns_tunneling_txt_burst: int | None = Field(default=None, ge=3, le=2000)
     wifi_auth_failure_threshold: int | None = Field(default=None, ge=1, le=500)
+    wan_down_consecutive_sweeps: int | None = Field(default=None, ge=1, le=20)
+    router_high_temp_warn_c: float | None = Field(default=None, ge=30.0, le=120.0)
+    router_high_temp_suspicious_c: float | None = Field(default=None, ge=30.0, le=130.0)
+    router_min_free_mem_pct: float | None = Field(default=None, ge=1.0, le=95.0)
+    router_health_sustained_samples: int | None = Field(default=None, ge=1, le=20)
+    weak_wifi_signal_dbm: int | None = Field(default=None, ge=-100, le=-30)
+    weak_wifi_sustained_samples: int | None = Field(default=None, ge=1, le=20)
     webhook_url: str | None = Field(default=None, max_length=512)
     webhook_format: str | None = Field(
         default=None, pattern="^(|generic|ntfy|discord|slack)$"
     )
+    notify_level: str | None = Field(default=None, pattern="^(none|urgent|all)$")
+    notify_categories: dict[str, str] | None = None
+    notify_rules: dict[str, str] | None = None
 
 
 class WebhookTestPayload(BaseModel):
@@ -478,7 +495,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         if results:
                             await asyncio.to_thread(db.insert_wan_probes, results)
                             await asyncio.to_thread(
-                                outage_tracker.process_sweep, results
+                                process_wan_probe_sweep,
+                                db,
+                                outage_tracker,
+                                results,
+                                webhook_url=cfg.webhook_url,
+                                webhook_format=cfg.webhook_format,
                             )
                     except asyncio.CancelledError:
                         raise
@@ -973,6 +995,52 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     detail="webhook_format must be generic, ntfy, discord, or slack",
                 )
             patch["webhook_format"] = fmt
+        if "notify_level" in patch:
+            lvl = str(patch["notify_level"]).strip().lower()
+            if lvl not in VALID_NOTIFY_LEVELS:
+                raise HTTPException(
+                    status_code=422,
+                    detail="notify_level must be none, urgent, or all",
+                )
+            patch["notify_level"] = lvl
+        if "notify_categories" in patch:
+            cleaned_cats: dict[str, str] = {}
+            for raw_cat, raw_lvl in patch["notify_categories"].items():
+                cat = str(raw_cat).strip().lower()
+                if cat not in VALID_NOTIFY_CATEGORIES:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Unknown notification category: {raw_cat}",
+                    )
+                lvl = str(raw_lvl).strip().lower()
+                if lvl in ("", "inherit"):
+                    continue
+                if lvl not in VALID_NOTIFY_LEVELS:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Invalid notification level '{raw_lvl}' for category '{cat}' (expected none, urgent, all, or inherit)",
+                    )
+                cleaned_cats[cat] = lvl
+            patch["notify_categories"] = cleaned_cats
+        if "notify_rules" in patch:
+            cleaned_rules: dict[str, str] = {}
+            for raw_rule, raw_lvl in patch["notify_rules"].items():
+                rid = str(raw_rule).strip().lower()
+                if rid not in RULE_CATEGORIES:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Unknown notification rule: {raw_rule}",
+                    )
+                lvl = str(raw_lvl).strip().lower()
+                if lvl in ("", "inherit"):
+                    continue
+                if lvl not in VALID_NOTIFY_LEVELS:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Invalid notification level '{raw_lvl}' for rule '{rid}' (expected none, urgent, all, or inherit)",
+                    )
+                cleaned_rules[rid] = lvl
+            patch["notify_rules"] = cleaned_rules
         db.update_settings(patch)
         return _effective_settings()
 
