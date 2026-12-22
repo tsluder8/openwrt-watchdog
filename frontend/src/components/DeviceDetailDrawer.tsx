@@ -1,5 +1,199 @@
 import { useEffect, useState } from "react";
-import type { DeviceDetail } from "../api";
+import type { DeviceDetail, WifiSignalPoint } from "../api";
+
+function rssiStrokeColor(dbm: number): string {
+  if (dbm >= -60) return "var(--success)";
+  if (dbm >= -72) return "var(--warning)";
+  return "var(--error)";
+}
+
+function bandDotColor(band: string): string {
+  if (band.includes("6")) return "var(--success)";
+  if (band.includes("5")) return "var(--primary)";
+  if (band.includes("2.4")) return "var(--warning)";
+  return "var(--muted)";
+}
+
+function RssiSparkline({ points }: { points: WifiSignalPoint[] }) {
+  if (points.length === 0) {
+    return (
+      <div className="text-xs text-[var(--muted)]">
+        No RSSI history samples recorded in the last 24h yet.
+      </div>
+    );
+  }
+
+  const signals = points.map((p) => p.signal_dbm);
+  const latest = points[points.length - 1];
+  const minSig = Math.min(...signals);
+  const maxSig = Math.max(...signals);
+  const distinctBands = Array.from(
+    new Set(points.map((p) => p.band).filter((b) => b.length > 0))
+  );
+
+  // Clamp y-axis domain around typical Wi-Fi RSSI range so reference lines stay readable
+  const yMin = Math.min(-90, minSig - 4);
+  const yMax = Math.max(-35, maxSig + 4);
+  const ySpan = Math.max(10, yMax - yMin);
+
+  const width = 320;
+  const height = 84;
+  const padL = 28;
+  const padR = 8;
+  const padT = 8;
+  const padB = 12;
+  const plotW = width - padL - padR;
+  const plotH = height - padT - padB;
+
+  const yFor = (dbm: number) =>
+    padT + ((yMax - dbm) / ySpan) * plotH;
+  const xFor = (idx: number) =>
+    points.length === 1
+      ? padL + plotW / 2
+      : padL + (idx / (points.length - 1)) * plotW;
+
+  const coords = points.map((p, idx) => ({
+    x: xFor(idx),
+    y: yFor(p.signal_dbm),
+    point: p,
+  }));
+
+  const polylinePts = coords
+    .map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`)
+    .join(" ");
+  const areaPts =
+    coords.length > 1
+      ? `${coords[0].x.toFixed(1)},${(padT + plotH).toFixed(1)} ${polylinePts} ${coords[
+          coords.length - 1
+        ].x.toFixed(1)},${(padT + plotH).toFixed(1)}`
+      : "";
+
+  const stroke = rssiStrokeColor(latest.signal_dbm);
+  const refLines = [-60, -75].filter((v) => v >= yMin && v <= yMax);
+  const showAllDots = coords.length <= 24;
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] mono">
+        <div className="flex items-center gap-2">
+          <span
+            className="font-semibold"
+            style={{ color: stroke }}
+          >
+            Now {latest.signal_dbm} dBm
+          </span>
+          <span className="text-[var(--muted)]">
+            Min {minSig} · Max {maxSig} dBm
+          </span>
+        </div>
+        <span className="text-[var(--muted)]">
+          {points.length} {points.length === 1 ? "sample" : "samples"} (24h)
+        </span>
+      </div>
+
+      <div className="rounded-md bg-[var(--card)] border border-[var(--border)] p-2">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="w-full h-20 overflow-visible"
+          role="img"
+          aria-label={`RSSI signal history sparkline, latest ${latest.signal_dbm} dBm`}
+        >
+          {refLines.map((dbm) => {
+            const y = yFor(dbm);
+            return (
+              <g key={dbm}>
+                <line
+                  x1={padL}
+                  y1={y}
+                  x2={width - padR}
+                  y2={y}
+                  stroke="var(--border)"
+                  strokeDasharray="3 3"
+                  strokeWidth="1"
+                />
+                <text
+                  x={padL - 4}
+                  y={y + 3}
+                  textAnchor="end"
+                  fill="var(--muted)"
+                  fontSize="8"
+                  className="mono"
+                >
+                  {dbm}
+                </text>
+              </g>
+            );
+          })}
+
+          {areaPts && (
+            <polygon
+              points={areaPts}
+              fill={stroke}
+              fillOpacity="0.12"
+            />
+          )}
+
+          {coords.length > 1 && (
+            <polyline
+              fill="none"
+              stroke={stroke}
+              strokeWidth="1.75"
+              strokeLinejoin="round"
+              strokeLinecap="round"
+              points={polylinePts}
+            />
+          )}
+
+          {coords.map((c, idx) => {
+            const isLast = idx === coords.length - 1;
+            const prevBand = idx > 0 ? coords[idx - 1].point.band : c.point.band;
+            const bandChanged = idx > 0 && prevBand && c.point.band && prevBand !== c.point.band;
+            if (!showAllDots && !isLast && !bandChanged) return null;
+            const dotColor = distinctBands.length > 1
+              ? bandDotColor(c.point.band)
+              : stroke;
+            const label = `${c.point.timestamp.replace("T", " ").slice(5, 19)} • ${
+              c.point.signal_dbm
+            } dBm${c.point.band ? ` • ${c.point.band}` : ""}${
+              c.point.iface ? ` (${c.point.iface})` : ""
+            }`;
+            return (
+              <circle
+                key={`${c.point.timestamp}-${idx}`}
+                cx={c.x}
+                cy={c.y}
+                r={isLast ? 3.2 : bandChanged ? 2.8 : 2}
+                fill={dotColor}
+                stroke="var(--card)"
+                strokeWidth="1"
+              >
+                <title>{label}</title>
+              </circle>
+            );
+          })}
+        </svg>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 mt-1 text-[10px] mono text-[var(--muted)]">
+          <span>{points[0].timestamp.replace("T", " ").slice(11, 16)}</span>
+          {distinctBands.length > 1 && (
+            <div className="flex items-center gap-2">
+              {distinctBands.map((b) => (
+                <span key={b} className="inline-flex items-center gap-1">
+                  <span
+                    className="w-1.5 h-1.5 rounded-full inline-block"
+                    style={{ backgroundColor: bandDotColor(b) }}
+                  />
+                  {b}
+                </span>
+              ))}
+            </div>
+          )}
+          <span>{latest.timestamp.replace("T", " ").slice(11, 16)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 interface Props {
   detail: DeviceDetail | null;
@@ -47,6 +241,12 @@ export function DeviceDetailDrawer({
   if (!detail) return null;
   const dev = detail.device;
   const maxHits = Math.max(...detail.top_domains_24h.map((d) => d.hits), 1);
+  const signalHistory = detail.wifi_signal_history ?? [];
+  const roamingEvents = detail.wifi_roaming_events ?? [];
+  const showWifiTelemetry =
+    Boolean(dev.wifi_iface || dev.wifi_ssid || dev.wifi_signal != null) ||
+    signalHistory.length > 0 ||
+    roamingEvents.length > 0;
 
   const handleDelete = async () => {
     setDeleting(true);
@@ -143,7 +343,10 @@ export function DeviceDetailDrawer({
                 )}
               </div>
               {dev.wifi_iface ? (
-                <div className="text-[11px] text-[var(--muted)] mono">{dev.wifi_iface}</div>
+                <div className="text-[11px] text-[var(--muted)] mono">
+                  {dev.wifi_iface}
+                  {dev.wifi_band ? ` • ${dev.wifi_band}` : ""}
+                </div>
               ) : dev.wired_port ? (
                 <div className="text-[11px] text-[var(--muted)]">
                   {dev.wired_port_is_switch
@@ -283,6 +486,59 @@ export function DeviceDetailDrawer({
               )}
             </div>
           </div>
+
+          {/* Wi-Fi Signal History & Roaming Transitions */}
+          {showWifiTelemetry && (
+            <div className="space-y-3">
+              <div className="space-y-2">
+                <h3 className="text-xs font-medium text-[var(--muted)] uppercase tracking-wider">
+                  Wi-Fi Signal History (RSSI)
+                </h3>
+                <RssiSparkline points={signalHistory} />
+              </div>
+
+              <div className="space-y-2">
+                <h3 className="text-xs font-medium text-[var(--muted)] uppercase tracking-wider">
+                  AP / Band Roaming ({roamingEvents.length})
+                </h3>
+                {roamingEvents.length === 0 ? (
+                  <div className="text-xs text-[var(--muted)]">
+                    No AP or band roaming transitions recorded.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 text-xs">
+                    {roamingEvents.slice(0, 12).map((r) => (
+                      <div
+                        key={r.id}
+                        className="p-2.5 rounded-md bg-[var(--card)] border border-[var(--border)] flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-medium truncate">
+                            {r.detail ||
+                              `${r.from_band || r.from_iface} → ${r.to_band || r.to_iface}`}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted)] mono">
+                            <span className="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)]">
+                              {r.source}
+                            </span>
+                            {r.signal_dbm != null && (
+                              <span>{r.signal_dbm} dBm</span>
+                            )}
+                            {r.to_ssid && r.to_ssid !== r.from_ssid && (
+                              <span>{r.to_ssid}</span>
+                            )}
+                          </div>
+                        </div>
+                        <span className="mono text-[11px] text-[var(--muted)] shrink-0">
+                          {r.timestamp.replace("T", " ").slice(5, 16)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Device Alerts */}
           <div className="space-y-2">

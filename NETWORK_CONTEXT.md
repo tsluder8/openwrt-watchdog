@@ -139,6 +139,45 @@ Parsed `hostapd` syslog events received over UDP `:5514` (pruned by `WATCHDOG_RE
 | `detail` | TEXT | Extra event context (reason code, WPA detail, etc.) |
 | `raw_line` | TEXT | Original `hostapd` syslog line |
 
+### `wifi_roaming_events`
+AP and band roaming transitions detected passively when a client's `iface` or `band` changes between telemetry snapshots or `hostapd` `AP-STA-CONNECTED` syslog events (pruned by `WATCHDOG_RETENTION_DAYS`). Identical transitions observed by both `hostapd` and the next telemetry snapshot within 5 minutes are deduplicated (backfilling `signal_dbm` when telemetry arrives). Exposed as `wifi_roaming_events` on `GET /api/devices/{mac}` and `roaming_events` on `GET /api/wifi`.
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment ID |
+| `timestamp` | TEXT | ISO-8601 UTC transition timestamp |
+| `mac` | TEXT | Normalized client MAC address |
+| `from_iface` / `to_iface` | TEXT | Previous and new wireless AP interface names (e.g., `phy1-ap0` → `phy0-ap0`) |
+| `from_band` / `to_band` | TEXT | Previous and new frequency bands (e.g., `5 GHz` → `2.4 GHz`) |
+| `from_ssid` / `to_ssid` | TEXT | Previous and new SSIDs |
+| `signal_dbm` | INTEGER | Client signal strength in dBm at/after transition (nullable) |
+| `source` | TEXT | Detection source (`telemetry` or `hostapd`) |
+| `detail` | TEXT | Human-readable transition summary (e.g., `5 GHz → 2.4 GHz (phy1-ap0 → phy0-ap0)`) |
+
+### `wifi_signal_history`
+Compact per-client RSSI history sampled from passive telemetry snapshots (pruned by `WATCHDOG_RETENTION_DAYS`). Rate-limited/deduplicated so steady readings on the same interface/band (`|Δsignal| < 3 dBm` within 5 minutes) are skipped while AP/band changes, `>= 3 dBm` shifts, and `>= 5 minute` heartbeats are always persisted. Exposed as `wifi_signal_history` (last 24h, up to 120 chronological points) on `GET /api/devices/{mac}`.
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment ID |
+| `mac` | TEXT | Normalized client MAC address |
+| `timestamp` | TEXT | ISO-8601 UTC sample timestamp |
+| `iface` | TEXT | Associated wireless AP interface |
+| `band` | TEXT | Frequency band (`2.4 GHz`, `5 GHz`, `6 GHz`) |
+| `signal_dbm` | INTEGER | Sampled client RSSI in dBm |
+
+### `wifi_radios`
+Latest passive wireless radio metadata parsed from `iwinfo <iface> info` (already shipped inside `wifi_raw` by `openwrt-shipper.sh`) or `iw dev` headers—zero active RF scans. Exposed as `radios` on `GET /api/wifi` and `wifi_radios` on `GET /api/router/status` (enriched with `client_count`).
+| Column | Type | Description |
+|---|---|---|
+| `iface` | TEXT PK | Wireless AP interface name (e.g., `phy1-ap0`, `phy0-ap0`, `wlan0`) |
+| `ssid` | TEXT | Broadcast SSID (`ESSID`) |
+| `band` | TEXT | Frequency band (`2.4 GHz`, `5 GHz`, `6 GHz`) |
+| `channel` | INTEGER | Operating channel number (nullable) |
+| `frequency_mhz` | INTEGER | Operating center/primary frequency in MHz (nullable) |
+| `width` | TEXT | Channel width / HT mode (e.g., `HE80`, `VHT80`, `HT20`, `80 MHz`) |
+| `noise_dbm` | INTEGER | Passive radio noise floor in dBm (nullable) |
+| `tx_power_dbm` | INTEGER | Configured radio transmit power in dBm (nullable) |
+| `updated_at` | TEXT | ISO-8601 UTC timestamp of latest observation |
+
 ### `wireguard_peers`
 Latest WireGuard peer state keyed by composite primary key `(iface, peer_key)` (populated passively from `wg show all dump` with private keys and preshared keys never stored). `/api/router/status` enriches each peer entry with persisted windowed transfer totals (`rx_24h`, `tx_24h`, `rx_7d`, `tx_7d`, `rx_30d`, `tx_30d`) computed across `wireguard_series_raw` and `wireguard_series_daily`; `GET /api/wireguard/history?range=24h|7d|30d` also returns per-peer time-bucketed delta series.
 | Column | Type | Description |
@@ -345,6 +384,24 @@ ORDER BY devices_on_port DESC, wired_port ASC;
 SELECT timestamp, iface, mac, event_type, detail
 FROM wifi_events
 ORDER BY timestamp DESC LIMIT 30;
+
+-- Recent Wi-Fi AP/band roaming transitions
+SELECT r.timestamp, COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.hostname, ''), r.mac) AS device,
+       r.detail, r.signal_dbm, r.source
+FROM wifi_roaming_events r
+LEFT JOIN devices d ON d.mac = r.mac
+ORDER BY r.timestamp DESC LIMIT 30;
+
+-- Per-client RSSI history over the last 24h
+SELECT timestamp, iface, band, signal_dbm
+FROM wifi_signal_history
+WHERE mac = 'aa:bb:cc:dd:ee:ff' AND timestamp >= datetime('now', '-24 hours')
+ORDER BY timestamp ASC;
+
+-- Passive Wi-Fi radio metadata (channel, width, noise floor, TX power)
+SELECT iface, ssid, band, channel, width, noise_dbm, tx_power_dbm, updated_at
+FROM wifi_radios
+ORDER BY iface ASC;
 
 -- WireGuard peer status and current session transfer counters
 SELECT iface, substr(peer_key, 1, 12) AS peer_prefix, endpoint, allowed_ips,

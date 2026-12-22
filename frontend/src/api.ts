@@ -257,6 +257,7 @@ export interface RouterStatusPayload {
   latest: RouterSnapshot | null;
   eth_ports?: RouterEthPort[];
   wired_ports?: RouterWiredPortSummary[];
+  wifi_radios?: WifiRadio[];
   telemetry_age_seconds?: number | null;
   telemetry_stale?: boolean;
   history_24h: RouterHistoryPoint[];
@@ -265,6 +266,42 @@ export interface RouterStatusPayload {
   wan_outages?: WanOutage[];
   wan_outages_24h_count?: number;
   release_status?: RouterReleaseStatus;
+}
+
+export interface WifiRadio {
+  iface: string;
+  ssid: string;
+  band: string;
+  channel: number | null;
+  frequency_mhz: number | null;
+  width: string;
+  noise_dbm: number | null;
+  tx_power_dbm: number | null;
+  client_count: number;
+  updated_at: string;
+}
+
+export interface WifiSignalPoint {
+  timestamp: string;
+  iface: string;
+  band: string;
+  signal_dbm: number;
+}
+
+export interface WifiRoamingEvent {
+  id: number;
+  timestamp: string;
+  mac: string;
+  device_name?: string;
+  from_iface: string;
+  to_iface: string;
+  from_band: string;
+  to_band: string;
+  from_ssid: string;
+  to_ssid: string;
+  signal_dbm: number | null;
+  source: string;
+  detail: string;
 }
 
 export interface WifiClient {
@@ -297,6 +334,8 @@ export interface WifiEvent {
 export interface WifiStatusPayload {
   clients: WifiClient[];
   events: WifiEvent[];
+  radios?: WifiRadio[];
+  roaming_events?: WifiRoamingEvent[];
 }
 
 export interface AlertItem {
@@ -342,6 +381,9 @@ export interface DeviceSummary {
   wifi_iface: string;
   wifi_ssid: string;
   wifi_signal: number | null;
+  wifi_band?: string | null;
+  wifi_rx_rate_mbps?: number | null;
+  wifi_tx_rate_mbps?: number | null;
   wired_port?: string;
   wired_port_device_count?: number;
   wired_port_is_switch?: boolean;
@@ -360,6 +402,8 @@ export interface DeviceDetail {
   recent_queries: DnsLogItem[];
   events: { id: number; event_type: string; old_value: string; new_value: string; created_at: string }[];
   alerts: AlertItem[];
+  wifi_signal_history?: WifiSignalPoint[];
+  wifi_roaming_events?: WifiRoamingEvent[];
 }
 
 export interface DnsLogItem {

@@ -132,6 +132,7 @@ class TelemetryPayload(BaseModel):
     neighbors: list[dict[str, Any]] | None = None
     bridge_fdb: list[dict[str, Any]] | None = None
     wifi_clients: list[dict[str, Any]] | None = None
+    wifi_radios: list[dict[str, Any]] | None = None
     wireguard_peers: list[dict[str, Any]] | None = None
 
 

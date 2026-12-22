@@ -292,6 +292,8 @@ export function RouterHealthPanel({
   const wgPeers = routerStatus?.wireguard_peers ?? [];
   const wifiClients = wifi?.clients ?? [];
   const wifiEvents = wifi?.events ?? [];
+  const wifiRadios = wifi?.radios ?? routerStatus?.wifi_radios ?? [];
+  const wifiRoaming = wifi?.roaming_events ?? [];
   const ethPorts = routerStatus?.eth_ports ?? latest?.eth_ports ?? [];
   const ethPortByName = new Map(ethPorts.map((p) => [p.name, p]));
   const degradedEthPorts = ethPorts.filter((p) => p.degraded);
@@ -921,6 +923,84 @@ export function RouterHealthPanel({
         )}
       </div>
 
+      {/* Passive Wi-Fi Radios Metadata */}
+      {wifiRadios.length > 0 && (
+        <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold">Wi-Fi Radios</h3>
+            <span className="text-xs text-[var(--muted)] mono">
+              {wifiRadios.length} {wifiRadios.length === 1 ? "radio" : "radios"}
+            </span>
+          </div>
+          <div className="p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {wifiRadios.map((radio) => {
+              const bandCls = radio.band.includes("6")
+                ? "bg-[var(--success)]/15 text-[var(--success)] border-[var(--success)]/30"
+                : radio.band.includes("5")
+                ? "bg-[var(--primary)]/15 text-[var(--primary)] border-[var(--primary)]/30"
+                : "bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30";
+              return (
+                <div
+                  key={radio.iface}
+                  className="rounded-md border border-[var(--border)] bg-[var(--bg)]/60 p-2.5 space-y-1.5 text-xs"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="mono font-semibold truncate">{radio.iface}</span>
+                      {radio.band && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium border shrink-0 ${bandCls}`}
+                        >
+                          {radio.band}
+                        </span>
+                      )}
+                    </div>
+                    <span className="mono text-[11px] text-[var(--muted)] shrink-0">
+                      {radio.client_count}{" "}
+                      {radio.client_count === 1 ? "client" : "clients"}
+                    </span>
+                  </div>
+                  {radio.ssid && (
+                    <div className="text-[11px] text-[var(--fg)] font-medium truncate">
+                      {radio.ssid}
+                    </div>
+                  )}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] mono text-[var(--muted)]">
+                    {radio.channel != null && (
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">
+                        Ch {radio.channel}
+                        {radio.width ? ` · ${radio.width}` : ""}
+                      </span>
+                    )}
+                    {radio.channel == null && radio.width && (
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]">
+                        {radio.width}
+                      </span>
+                    )}
+                    {radio.noise_dbm != null && (
+                      <span
+                        title="Radio noise floor"
+                        className="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]"
+                      >
+                        Noise {radio.noise_dbm} dBm
+                      </span>
+                    )}
+                    {radio.tx_power_dbm != null && (
+                      <span
+                        title="Radio transmit power"
+                        className="px-1.5 py-0.5 rounded bg-[var(--card)] border border-[var(--border)]"
+                      >
+                        TX {radio.tx_power_dbm} dBm
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Passive Wi-Fi Clients & Recent hostapd Events */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Wi-Fi Clients Table */}
@@ -986,6 +1066,39 @@ export function RouterHealthPanel({
               </tbody>
             </table>
           </div>
+          {wifiRoaming.length > 0 && (
+            <div className="border-t border-[var(--border)] px-4 py-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold">Recent Roaming Transitions</h4>
+                <span className="text-[11px] text-[var(--muted)] mono">
+                  {wifiRoaming.length}
+                </span>
+              </div>
+              <div className="space-y-1.5 max-h-40 overflow-y-auto text-xs">
+                {wifiRoaming.slice(0, 10).map((r) => (
+                  <div
+                    key={r.id}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[var(--bg)]/60 border border-[var(--border)]/70"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <button
+                        onClick={() => onSelectDevice(r.mac)}
+                        className="text-[var(--primary)] hover:underline cursor-pointer truncate font-medium"
+                      >
+                        {r.device_name || r.mac}
+                      </button>
+                      <span className="mono text-[11px] text-[var(--muted)] truncate">
+                        {r.detail || `${r.from_band || r.from_iface} → ${r.to_band || r.to_iface}`}
+                      </span>
+                    </div>
+                    <span className="mono text-[11px] text-[var(--muted)] shrink-0">
+                      {r.timestamp.replace("T", " ").slice(11, 19)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* hostapd Events Feed */}
