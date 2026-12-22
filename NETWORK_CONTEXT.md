@@ -9,7 +9,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 ### Repository Layout
 - `backend/app/db.py` — SQLite schema, backwards-compatible migrations, WAL config, timeline/DNS analytics aggregation, router/Wi-Fi/WAN probe & outage storage, `query_spike_baselines` persistence, `app_settings`, mute rules, alert roll-up, and retention pruning.
 - `backend/app/baselines.py` — Pure-Python `math` 168 hour-of-week `log1p(x)` baseline engine (`SlotStats`, `ClientBaseline`, `QuerySpikeBaselineStore`) with exact Welford warmup transitioning to slow EWMA, collector-offline gap immunity, and periodic/batched SQLite flushing.
-- `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `/tmp/hosts/odhcpd`, `wg`).
+- `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `bridge fdb` / `brctl showmacs`, `/tmp/hosts/odhcpd`, `wg`).
 - `backend/app/oui_data.py` — Offline IEEE OUI vendor prefix table (zero external dependencies).
 - `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, default device category inference, local domain tagging/threat heuristics, Shannon entropy, CDN/reverse-DNS high-entropy exemptions, and host-side WAN IPv4 exposure classification (`public`, `cgnat`, `private`, `unknown`).
 - `backend/app/domain_heuristics.py` — Pure, zero-dependency benign cloud/CDN/streaming/OS/ad-tech parent suffix tables, local/reverse-DNS filters (`.lan`, `.local`, `.arpa`), token-level DGA/entropy inspection, DNS tunneling label-encoding checks, and parent-domain burst deduplication helpers.
@@ -45,6 +45,7 @@ Known LAN devices keyed by normalized lowercase MAC address (`aa:bb:cc:dd:ee:ff`
 | `wifi_iface` | TEXT | Associated OpenWrt wireless interface (e.g., `phy0-ap0`, `wlan0`) |
 | `wifi_ssid` | TEXT | Connected Wi-Fi SSID |
 | `wifi_signal` | INTEGER | Latest Wi-Fi signal strength in dBm (nullable) |
+| `wired_port` | TEXT | Physical wired bridge port learned passively from `bridge fdb show` / `brctl showmacs` (e.g., `lan1`, `lan2`, `eth0`); empty when associated via Wi-Fi or unobserved. API responses (`/api/devices`, `/api/devices/{mac}`) also compute `wired_port_device_count` and `wired_port_is_switch` (`true` when > 1 known non-Wi-Fi MAC shares one physical wired port, indicating an unmanaged switch) |
 | `last_neighbor_at` | TEXT | ISO-8601 UTC timestamp when last seen in ARP/NDP (`ip neigh`) |
 | `discovery_source` | TEXT | Primary discovery source (`dhcp`, `arp`, `ndp`, `odhcpd`, `wifi`) |
 
@@ -111,7 +112,7 @@ Periodic passive OpenWrt health and WAN snapshots ingested via `POST /api/ingest
 | `wan_proto` / `wan_device` | TEXT | WAN protocol (`dhcp`, `pppoe`, etc.) and L3 device name |
 | `wan_uptime_seconds` | INTEGER | WAN interface uptime in seconds |
 | `interfaces_json` | TEXT | JSON array of per-interface RX/TX byte, packet, error, and drop counters (`/proc/net/dev`). `/api/router/status` enriches each interface with per-interval deltas (`rx_errors_delta`, `tx_errors_delta`, `rx_drops_delta`, `tx_drops_delta`) and rates (`errors_per_min`, `drops_per_min`, alongside `rx_bps`/`tx_bps`), setting deltas/rates to `null` on counter resets (`new < prev`) or across `> 10 min` (`> 600s`) gaps. |
-| `eth_ports_json` | TEXT | JSON array of passive physical Ethernet port link states (`name`, `operstate`, `speed_mbps`, `duplex`, `carrier`) read from `/sys/class/net/{eth,lan,wan}*/` (`eth_ports_raw`). `/api/router/status` exposes enriched `eth_ports` (at both top-level `eth_ports` and `latest.eth_ports`) with `link_up`, `previous_max_speed_mbps`, `degraded`, `degraded_reasons`, and `degraded_reason` — flagging active links at `<= 100` Mbps, `half`-duplex, or dropped below a previously observed `1000+` Mbps speed. |
+| `eth_ports_json` | TEXT | JSON array of passive physical Ethernet port link states (`name`, `operstate`, `speed_mbps`, `duplex`, `carrier`) read from `/sys/class/net/{eth,lan,wan}*/` (`eth_ports_raw`). `/api/router/status` exposes enriched `eth_ports` (at both top-level `eth_ports` and `latest.eth_ports`) with `link_up`, `previous_max_speed_mbps`, `degraded`, `degraded_reasons`, `degraded_reason`, `wired_device_count`, and `is_switch` — flagging active links at `<= 100` Mbps, `half`-duplex, or dropped below a previously observed `1000+` Mbps speed — plus a top-level `wired_ports` summary (`[{port, device_count, is_switch}]`) derived from `devices.wired_port`. |
 
 ### `wifi_clients`
 Latest associated Wi-Fi station table keyed by normalized lowercase MAC address (populated passively from `ubus call hostapd.* get_clients` / `iwinfo`, never active Wi-Fi scans).
@@ -330,6 +331,15 @@ SELECT w.mac, COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.hostname, ''), w.mac)
 FROM wifi_clients w
 LEFT JOIN devices d ON d.mac = w.mac
 ORDER BY w.signal_dbm ASC;
+
+-- Wired LAN devices mapped to physical bridge ports (and unmanaged switch detection)
+SELECT wired_port, COUNT(*) AS devices_on_port,
+       CASE WHEN COUNT(*) > 1 THEN 'switch' ELSE 'direct' END AS topology,
+       GROUP_CONCAT(COALESCE(NULLIF(custom_name, ''), NULLIF(hostname, ''), mac), ', ') AS members
+FROM devices
+WHERE wired_port != '' AND wifi_iface = '' AND wifi_signal IS NULL
+GROUP BY wired_port
+ORDER BY devices_on_port DESC, wired_port ASC;
 
 -- Recent hostapd Wi-Fi events (auth failures, disconnects, roaming)
 SELECT timestamp, iface, mac, event_type, detail

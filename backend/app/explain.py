@@ -208,6 +208,15 @@ def build_device_prompt(
         if dev.get("wifi_signal") is not None:
             wifi_parts.append(f"signal `{int(dev['wifi_signal'])} dBm`")
         extra_lines.append("- **Wi-Fi:** " + " | ".join(wifi_parts))
+    elif dev.get("wired_port"):
+        port_safe = _sanitize_inline(dev["wired_port"], max_len=32)
+        if dev.get("wired_port_is_switch"):
+            cnt = int(dev.get("wired_port_device_count") or 2)
+            extra_lines.append(
+                f"- **Wired Port:** `{port_safe}` (unmanaged switch, `{cnt}` devices)"
+            )
+        else:
+            extra_lines.append(f"- **Wired Port:** `{port_safe}`")
     extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
 
     markdown = f"""# Investigate LAN Device: {dev_label}

@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS devices (
     wifi_iface TEXT NOT NULL DEFAULT '',
     wifi_ssid TEXT NOT NULL DEFAULT '',
     wifi_signal INTEGER,
+    wired_port TEXT NOT NULL DEFAULT '',
     last_neighbor_at TEXT NOT NULL DEFAULT '',
     discovery_source TEXT NOT NULL DEFAULT 'dhcp'
 );
@@ -342,6 +343,7 @@ class WatchdogDB:
             ("devices", "wifi_iface", "TEXT NOT NULL DEFAULT ''"),
             ("devices", "wifi_ssid", "TEXT NOT NULL DEFAULT ''"),
             ("devices", "wifi_signal", "INTEGER"),
+            ("devices", "wired_port", "TEXT NOT NULL DEFAULT ''"),
             ("devices", "last_neighbor_at", "TEXT NOT NULL DEFAULT ''"),
             ("devices", "discovery_source", "TEXT NOT NULL DEFAULT 'dhcp'"),
             ("dns_queries", "query_id", "TEXT NOT NULL DEFAULT ''"),
@@ -1396,6 +1398,43 @@ class WatchdogDB:
             return int(cur.rowcount)
 
     # --- Devices & Details ---
+    def _get_wired_port_counts_locked(self) -> dict[str, int]:
+        rows = self._conn.execute(
+            """
+            SELECT wired_port, COUNT(*) AS cnt
+            FROM devices
+            WHERE wired_port != ''
+              AND wifi_iface = ''
+              AND wifi_signal IS NULL
+              AND mac NOT IN (SELECT mac FROM wifi_clients)
+            GROUP BY wired_port
+            """
+        ).fetchall()
+        return {str(r["wired_port"]): int(r["cnt"]) for r in rows}
+
+    @staticmethod
+    def _apply_wired_port_fields(
+        dev: dict[str, Any],
+        *,
+        is_wifi: bool,
+        port_counts: dict[str, int],
+    ) -> None:
+        if is_wifi:
+            dev["wired_port"] = ""
+            dev["wired_port_device_count"] = 0
+            dev["wired_port_is_switch"] = False
+            return
+        port = str(dev.get("wired_port") or "").strip()
+        if port:
+            cnt = max(1, int(port_counts.get(port, 1)))
+            dev["wired_port"] = port
+            dev["wired_port_device_count"] = cnt
+            dev["wired_port_is_switch"] = cnt > 1
+        else:
+            dev["wired_port"] = ""
+            dev["wired_port_device_count"] = 0
+            dev["wired_port_is_switch"] = False
+
     def list_devices(self, category: str | None = None) -> list[dict[str, Any]]:
         now = utc_now()
         since_24h = (now - timedelta(hours=24)).isoformat()
@@ -1405,6 +1444,7 @@ class WatchdogDB:
             where = "WHERE d.category = ?"
             params.append(category.strip().lower())
         with self._lock:
+            port_counts = self._get_wired_port_counts_locked()
             rows = self._conn.execute(
                 f"""
                 SELECT
@@ -1445,6 +1485,12 @@ class WatchdogDB:
                 d = dict(r)
                 wifi_ts = d.pop("_wifi_updated_at", None)
                 d["is_online"] = _is_device_online(d, wifi_ts, now)
+                is_wifi = bool(
+                    d.get("wifi_iface") or d.get("wifi_signal") is not None or wifi_ts
+                )
+                self._apply_wired_port_fields(
+                    d, is_wifi=is_wifi, port_counts=port_counts
+                )
                 result.append(d)
             return result
 
@@ -1453,6 +1499,7 @@ class WatchdogDB:
         now = utc_now()
         since_24h = (now - timedelta(hours=24)).isoformat()
         with self._lock:
+            port_counts = self._get_wired_port_counts_locked()
             dev_row = self._conn.execute(
                 """
                 SELECT
@@ -1472,6 +1519,12 @@ class WatchdogDB:
             dev = dict(dev_row)
             wifi_ts = dev.pop("_wifi_updated_at", None)
             dev["is_online"] = _is_device_online(dev, wifi_ts, now)
+            is_wifi = bool(
+                dev.get("wifi_iface") or dev.get("wifi_signal") is not None or wifi_ts
+            )
+            self._apply_wired_port_fields(
+                dev, is_wifi=is_wifi, port_counts=port_counts
+            )
             ip = dev["ip"]
 
             top_domains = [
@@ -2637,7 +2690,25 @@ class WatchdogDB:
             eth_ports_out = self._enrich_eth_ports(
                 latest.get("eth_ports", []), prev_max_speeds
             )
+            with self._lock:
+                wired_port_counts = self._get_wired_port_counts_locked()
+            for ep in eth_ports_out:
+                wcnt = wired_port_counts.get(str(ep.get("name") or ""), 0)
+                ep["wired_device_count"] = wcnt
+                ep["is_switch"] = wcnt > 1
             latest["eth_ports"] = eth_ports_out
+        else:
+            with self._lock:
+                wired_port_counts = self._get_wired_port_counts_locked()
+
+        wired_ports_summary = [
+            {
+                "port": port_name,
+                "device_count": cnt,
+                "is_switch": cnt > 1,
+            }
+            for port_name, cnt in sorted(wired_port_counts.items())
+        ]
 
         # Downsample 24h history to at most 120 points for lightweight sparklines
         history: list[dict[str, Any]] = []
@@ -2692,6 +2763,7 @@ class WatchdogDB:
             "has_telemetry": latest is not None,
             "latest": latest,
             "eth_ports": eth_ports_out,
+            "wired_ports": wired_ports_summary,
             "telemetry_age_seconds": telemetry_age_seconds,
             "telemetry_stale": telemetry_stale,
             "history_24h": history,
@@ -2775,7 +2847,7 @@ class WatchdogDB:
                 self._conn.execute(
                     """
                     UPDATE devices
-                    SET wifi_iface = ?, wifi_ssid = ?, wifi_signal = ?, last_seen = ?
+                    SET wifi_iface = ?, wifi_ssid = ?, wifi_signal = ?, wired_port = '', last_seen = ?
                     WHERE mac = ?
                     """,
                     (iface, ssid, sig_int, ts, mac),
@@ -2796,6 +2868,92 @@ class WatchdogDB:
                     "UPDATE devices SET wifi_iface = '', wifi_ssid = '', wifi_signal = NULL WHERE wifi_iface != '' OR wifi_signal IS NOT NULL"
                 )
             return len(active_macs)
+
+    def get_active_wifi_ifaces(self) -> set[str]:
+        """Return lowercased wireless AP interface names currently known in SQLite."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT iface FROM wifi_clients WHERE iface != ''
+                UNION
+                SELECT DISTINCT wifi_iface AS iface FROM devices WHERE wifi_iface != ''
+                """
+            ).fetchall()
+        return {str(r["iface"]).strip().lower() for r in rows if r["iface"]}
+
+    def update_wired_ports(
+        self, fdb_map: dict[str, str], *, updated_at: str | None = None
+    ) -> int:
+        """Sync passive bridge FDB wired ports onto known non-Wi-Fi devices.
+
+        Devices currently associated via Wi-Fi always have ``wired_port`` cleared
+        so Wi-Fi association takes precedence over stale bridge FDB entries.
+        Returns the number of known devices mapped to a wired port.
+        """
+        ts = updated_at or utc_now_iso()
+        normalized: dict[str, str] = {}
+        for raw_mac, raw_port in fdb_map.items():
+            mac = str(raw_mac or "").strip().lower()
+            port = str(raw_port or "").strip()[:32]
+            if mac and port:
+                normalized[mac] = port
+
+        with self._lock:
+            wifi_rows = self._conn.execute(
+                """
+                SELECT mac FROM wifi_clients
+                UNION
+                SELECT mac FROM devices WHERE wifi_iface != '' OR wifi_signal IS NOT NULL
+                """
+            ).fetchall()
+            active_wifi_macs = {str(r["mac"]).strip().lower() for r in wifi_rows}
+
+            if active_wifi_macs:
+                wifi_placeholders = ",".join("?" for _ in active_wifi_macs)
+                self._conn.execute(
+                    f"""
+                    UPDATE devices
+                    SET wired_port = ''
+                    WHERE wired_port != '' AND mac IN ({wifi_placeholders})
+                    """,
+                    tuple(active_wifi_macs),
+                )
+
+            eligible = {
+                mac: port
+                for mac, port in normalized.items()
+                if mac not in active_wifi_macs
+            }
+
+            mapped = 0
+            for mac, port in eligible.items():
+                cur = self._conn.execute(
+                    """
+                    UPDATE devices
+                    SET wired_port = ?,
+                        last_seen = CASE WHEN last_seen < ? THEN ? ELSE last_seen END
+                    WHERE mac = ?
+                    """,
+                    (port, ts, ts, mac),
+                )
+                if cur.rowcount > 0:
+                    mapped += 1
+
+            if eligible:
+                placeholders = ",".join("?" for _ in eligible)
+                self._conn.execute(
+                    f"""
+                    UPDATE devices
+                    SET wired_port = ''
+                    WHERE wired_port != '' AND mac NOT IN ({placeholders})
+                    """,
+                    tuple(eligible.keys()),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE devices SET wired_port = '' WHERE wired_port != ''"
+                )
+            return mapped
 
     def get_wifi_clients_for_rules(self) -> list[dict[str, Any]]:
         with self._lock:
