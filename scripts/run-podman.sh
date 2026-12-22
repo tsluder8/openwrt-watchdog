@@ -21,8 +21,8 @@ echo "==> Starting $CONTAINER_NAME (UI: http://localhost:${HTTP_PORT}, Syslog UD
 podman run -d \
   --name "$CONTAINER_NAME" \
   --restart unless-stopped \
-  -p "${HTTP_PORT}:8080/tcp" \
-  -p "${SYSLOG_PORT}:5514/udp" \
+  -p "0.0.0.0:${HTTP_PORT}:8080/tcp" \
+  -p "0.0.0.0:${SYSLOG_PORT}:5514/udp" \
   -v "$REPO_ROOT/data:/app/data:Z" \
   -e "WATCHDOG_WEBHOOK_URL=${WATCHDOG_WEBHOOK_URL:-}" \
   "$IMAGE_NAME"
