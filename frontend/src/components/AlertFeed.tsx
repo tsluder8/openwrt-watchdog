@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { AlertItem, MuteRule } from "../api";
 
 interface Props {
   alerts: AlertItem[];
   mutes: MuteRule[];
   filter: "all" | "suspicious" | "worth_a_look" | "acknowledged";
+  highlightedAlertId?: number | null;
   onFilterChange: (f: "all" | "suspicious" | "worth_a_look" | "acknowledged") => void;
   onAck: (id: number) => void;
   onAckAll: (severity?: "all" | "worth_a_look" | "suspicious") => Promise<void>;
@@ -63,6 +64,7 @@ export function AlertFeed({
   alerts,
   mutes,
   filter,
+  highlightedAlertId = null,
   onFilterChange,
   onAck,
   onAckAll,
@@ -92,6 +94,18 @@ export function AlertFeed({
 
   const toggleExpand = (id: number) =>
     setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
+
+  useEffect(() => {
+    if (highlightedAlertId == null) return;
+    setSearch("");
+    setExpanded((prev) => ({ ...prev, [highlightedAlertId]: true }));
+    const frame = window.requestAnimationFrame(() => {
+      document
+        .getElementById(`alert-card-${highlightedAlertId}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [highlightedAlertId]);
 
   const q = search.trim().toLowerCase();
   const visibleAlerts = alerts.filter((a) => {
@@ -352,12 +366,18 @@ export function AlertFeed({
         <div className="space-y-2.5">
           {visibleAlerts.map((a) => {
             const isExp = !!expanded[a.id];
+            const isHighlighted = highlightedAlertId === a.id;
             const domainHint =
               typeof a.evidence?.domain === "string" ? a.evidence.domain : "";
             return (
               <article
                 key={a.id}
-                className="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 space-y-3"
+                id={`alert-card-${a.id}`}
+                className={`bg-[var(--card)] border rounded-lg p-4 space-y-3 transition ${
+                  isHighlighted
+                    ? "border-[var(--primary)] ring-1 ring-[var(--primary)]/40"
+                    : "border-[var(--border)]"
+                }`}
               >
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="space-y-1.5 min-w-0 flex-1">
