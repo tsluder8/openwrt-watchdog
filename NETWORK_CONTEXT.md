@@ -10,7 +10,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/db.py` — SQLite schema, backwards-compatible migrations, WAL config, timeline/DNS analytics aggregation, router/Wi-Fi/WAN probe storage, `app_settings`, mute rules, alert roll-up, and retention pruning.
 - `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `/tmp/hosts/odhcpd`, `wg`).
 - `backend/app/oui_data.py` — Offline IEEE OUI vendor prefix table (zero external dependencies).
-- `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, default device category inference, local domain tagging/threat heuristics, Shannon entropy, and CDN/reverse-DNS high-entropy exemptions.
+- `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, default device category inference, local domain tagging/threat heuristics, Shannon entropy, CDN/reverse-DNS high-entropy exemptions, and host-side WAN IPv4 exposure classification (`public`, `cgnat`, `private`, `unknown`).
 - `backend/app/wan_probe.py` — Zero-router-load ThinkPad-side TCP connect WAN latency and reachability probe (no raw ICMP sockets; compatible with rootless Podman `--cap-drop=ALL`).
 - `backend/app/rules.py` — 9 deterministic anomaly detection rules + `app_settings` threshold loading + mute/allowlist checks + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`).
 - `backend/app/explain.py` — Generates Markdown investigation prompts & `openwrt-explain://` URIs (alerts, devices, logs, filtered slices).
@@ -103,7 +103,7 @@ Periodic passive OpenWrt health and WAN snapshots ingested via `POST /api/ingest
 | `mem_total_kb` / `mem_available_kb` | INTEGER | RAM totals in KiB (`/proc/meminfo`) |
 | `temp_c` | REAL | SoC/thermal zone temperature in °C (`/sys/class/thermal`, nullable) |
 | `wan_up` | INTEGER | `1` if WAN interface is up, `0` if down (nullable) |
-| `wan_ip` / `wan_gateway` | TEXT | WAN IPv4/IPv6 address and default gateway (`ubus call network.interface.wan status`) |
+| `wan_ip` / `wan_gateway` | TEXT | WAN IPv4/IPv6 address and default gateway (`ubus call network.interface.wan status`). `/api/router/status` classifies `wan_ip` purely on the host into `wan_exposure` (`public`, `cgnat` for RFC 6598, `private` for RFC 1918 Double-NAT, or `unknown`) with `wan_exposure_label` and `wan_exposure_hint`. |
 | `wan_proto` / `wan_device` | TEXT | WAN protocol (`dhcp`, `pppoe`, etc.) and L3 device name |
 | `wan_uptime_seconds` | INTEGER | WAN interface uptime in seconds |
 | `interfaces_json` | TEXT | JSON array of per-interface RX/TX byte & packet counters (`/proc/net/dev`) |

@@ -1,4 +1,4 @@
-import type { RouterStatusPayload, WifiStatusPayload } from "../api";
+import type { RouterStatusPayload, WanExposure, WifiStatusPayload } from "../api";
 
 interface Props {
   routerStatus: RouterStatusPayload | null;
@@ -81,6 +81,51 @@ function signalMeta(dbm: number | null): { label: string; cls: string } {
   };
 }
 
+function wanExposureMeta(
+  classification: WanExposure | undefined,
+  label: string | undefined,
+  hint: string | undefined
+): { label: string; hint: string; cls: string; hintCls: string } {
+  switch (classification) {
+    case "public":
+      return {
+        label: label || "Public",
+        hint:
+          hint ||
+          "Publicly routable IPv4 held by router; inbound WireGuard and port forwarding are supported.",
+        cls: "bg-[var(--success)]/15 text-[var(--success)] border-[var(--success)]/30",
+        hintCls: "text-[var(--muted)]",
+      };
+    case "cgnat":
+      return {
+        label: label || "CGNAT",
+        hint:
+          hint ||
+          "Carrier-grade NAT (RFC 6598); inbound WireGuard and port forwarding are blocked.",
+        cls: "bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30",
+        hintCls: "text-[var(--warning)]/90",
+      };
+    case "private":
+      return {
+        label: label || "Double-NAT",
+        hint:
+          hint ||
+          "Private WAN IP (RFC 1918) behind another router; inbound WireGuard and port forwarding require upstream forwarding or bridge mode.",
+        cls: "bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30",
+        hintCls: "text-[var(--warning)]/90",
+      };
+    default:
+      return {
+        label: label || "Unknown",
+        hint:
+          hint ||
+          "WAN IPv4 is missing or non-routable; inbound reachability cannot be determined.",
+        cls: "bg-[var(--bg)] text-[var(--muted)] border-[var(--border)]",
+        hintCls: "text-[var(--muted)]",
+      };
+  }
+}
+
 function wifiEventBadge(eventType: string): string {
   const lower = eventType.toLowerCase();
   if (lower.includes("fail") || lower.includes("reject") || lower.includes("deauth")) {
@@ -105,6 +150,11 @@ export function RouterHealthPanel({
 }: Props) {
   const latest = routerStatus?.latest ?? null;
   const hasTelemetry = Boolean(routerStatus?.has_telemetry && latest);
+  const wanExposure = wanExposureMeta(
+    latest?.wan_exposure,
+    latest?.wan_exposure_label,
+    latest?.wan_exposure_hint
+  );
   const wanProbes = routerStatus?.wan_probes ?? null;
   const wgPeers = routerStatus?.wireguard_peers ?? [];
   const wifiClients = wifi?.clients ?? [];
@@ -281,9 +331,20 @@ export function RouterHealthPanel({
                   {latest!.wan_up === true ? "UP" : latest!.wan_up === false ? "DOWN" : "UNKNOWN"}
                 </span>
               </div>
-              <div className="mono text-xs font-medium truncate">
-                {latest!.wan_ip || "No IP"}
+              <div className="flex items-center justify-between gap-2">
+                <span className="mono text-xs font-medium truncate">
+                  {latest!.wan_ip || "No IP"}
+                </span>
+                <span
+                  title={wanExposure.hint}
+                  className={`px-1.5 py-0.5 rounded-full text-[11px] font-medium border shrink-0 ${wanExposure.cls}`}
+                >
+                  {wanExposure.label}
+                </span>
               </div>
+              <p className={`text-[11px] leading-snug ${wanExposure.hintCls}`}>
+                {wanExposure.hint}
+              </p>
               <div className="text-xs text-[var(--muted)] mono truncate">
                 gw: {latest!.wan_gateway || "-"}
                 {latest!.wan_proto ? ` • ${latest!.wan_proto}` : ""}

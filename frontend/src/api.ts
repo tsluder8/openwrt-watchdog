@@ -106,6 +106,8 @@ export interface RouterInterfaceStats {
   tx_bytes_sec: number | null;
 }
 
+export type WanExposure = "public" | "cgnat" | "private" | "unknown";
+
 export interface RouterSnapshot {
   timestamp: string;
   router_name: string;
@@ -120,6 +122,9 @@ export interface RouterSnapshot {
   temp_c: number | null;
   wan_up: boolean | null;
   wan_ip: string;
+  wan_exposure?: WanExposure;
+  wan_exposure_label?: string;
+  wan_exposure_hint?: string;
   wan_gateway: string;
   wan_proto: string;
   wan_device: string;
