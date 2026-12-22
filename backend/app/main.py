@@ -34,6 +34,7 @@ from app.ingest import (
     ingest_router_telemetry,
     ingest_syslog_lines,
 )
+from app.mcp import create_mcp_router, is_mcp_enabled
 from app.rules import (
     RULE_CATEGORIES,
     VALID_NOTIFY_CATEGORIES,
@@ -627,6 +628,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "simulator_enabled": cfg.enable_simulator,
             "wan_probe_enabled": cfg.enable_wan_probe,
             "release_check_enabled": cfg.enable_release_check,
+            "mcp_enabled": is_mcp_enabled(cfg),
             "last_syslog_at": snap["last_syslog_at"],
             "last_lease_sync_at": snap["last_lease_sync_at"],
             "last_telemetry_at": snap["last_telemetry_at"],
@@ -1142,6 +1144,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="NETWORK_CONTEXT.md not found")
         return ctx_file.read_text(encoding="utf-8")
 
+    app.include_router(
+        create_mcp_router(
+            db=db,
+            cfg=cfg,
+            collector_stats=collector_stats,
+            release_checker=release_checker,
+        )
+    )
+
     # Serve built React frontend if present (Podman / production build)
     if cfg.frontend_dist.exists():
         dist_root = cfg.frontend_dist.resolve()
@@ -1157,6 +1168,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 or "\x00" in full_path
                 or full_path == "api"
                 or full_path.startswith("api/")
+                or full_path == "mcp"
+                or full_path.startswith("mcp/")
             ):
                 raise HTTPException(status_code=404, detail="Not found")
             if full_path:

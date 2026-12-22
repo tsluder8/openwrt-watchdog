@@ -32,6 +32,9 @@ class Settings:
     syslog_tz: str = ""
     enable_release_check: bool = False
     release_check_cache_ttl_seconds: int = 24 * 3600
+    enable_mcp: bool = False
+    mcp_token: str = ""
+    mcp_rate_limit_per_minute: int = 60
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -79,6 +82,13 @@ class Settings:
         enable_release_check = os.environ.get(
             "WATCHDOG_ENABLE_RELEASE_CHECK", "0"
         ).strip().lower() in ("1", "true", "yes", "on")
+        enable_mcp = os.environ.get(
+            "WATCHDOG_ENABLE_MCP", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        mcp_token = os.environ.get("WATCHDOG_MCP_TOKEN", "").strip()
+        mcp_rate_limit_per_minute = max(
+            1, int(os.environ.get("WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE", "60"))
+        )
         return cls(
             db_path=Path(os.environ.get("WATCHDOG_DB_PATH", str(default_db))),
             syslog_host=os.environ.get("WATCHDOG_SYSLOG_HOST", "0.0.0.0"),
@@ -114,4 +124,7 @@ class Settings:
             syslog_tz=os.environ.get("WATCHDOG_SYSLOG_TZ", "").strip(),
             enable_release_check=enable_release_check,
             release_check_cache_ttl_seconds=release_check_cache_ttl,
+            enable_mcp=enable_mcp,
+            mcp_token=mcp_token,
+            mcp_rate_limit_per_minute=mcp_rate_limit_per_minute,
         )

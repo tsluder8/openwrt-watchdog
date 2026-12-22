@@ -69,7 +69,7 @@ SECRET_RES: list[tuple[str, re.Pattern[str]]] = [
     (
         "Hardcoded Watchdog token",
         re.compile(
-            r"\bWATCHDOG_(?:ADMIN|INGEST)_TOKEN\s*=\s*['\"]?(?!<|\$|\{|\s|test|dummy|example|changeme|placeholder)[A-Za-z0-9._-]{16,}"
+            r"\bWATCHDOG_(?:ADMIN|INGEST|MCP)_TOKEN\s*=\s*['\"]?(?!<|\$|\{|\s|test|dummy|example|changeme|placeholder)[A-Za-z0-9._-]{16,}"
         ),
     ),
 ]
