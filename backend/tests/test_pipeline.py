@@ -193,6 +193,7 @@ def test_spa_path_traversal_blocked(tmp_path: Path) -> None:
     dist_dir.mkdir()
     (dist_dir / "index.html").write_text("<html>SPA</html>", encoding="utf-8")
     (dist_dir / "favicon.ico").write_text("icon-bytes", encoding="utf-8")
+    (dist_dir / "manifest.webmanifest").write_text("{}", encoding="utf-8")
 
     secret_file = tmp_path / "secret.txt"
     secret_file.write_text("TOP_SECRET_CONTENT", encoding="utf-8")
@@ -212,8 +213,12 @@ def test_spa_path_traversal_blocked(tmp_path: Path) -> None:
     )
     app = create_app(settings)
     with TestClient(app) as client:
-        assert client.get("/").text == "<html>SPA</html>"
+        r_index = client.get("/")
+        assert r_index.text == "<html>SPA</html>"
+        assert r_index.headers["cache-control"] == "no-cache"
         assert client.get("/favicon.ico").text == "icon-bytes"
+        r_manifest = client.get("/manifest.webmanifest")
+        assert r_manifest.headers["content-type"].startswith("application/manifest+json")
 
         # Leading double-slash (pathlib absolute-path override)
         r_abs = client.get(f"http://testserver//{str(secret_file).lstrip('/')}")

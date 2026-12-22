@@ -1037,7 +1037,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raise HTTPException(status_code=404, detail="Not found")
                 if candidate.is_file():
                     return FileResponse(candidate)
-            return FileResponse(dist_root / "index.html")
+            # Revalidate the shell so clients pick up new asset/icon URLs after a deploy.
+            return FileResponse(
+                dist_root / "index.html", headers={"Cache-Control": "no-cache"}
+            )
 
     return app
 
