@@ -8,6 +8,7 @@ __pycache__/
 # Node / Frontend
 frontend/node_modules/
 frontend/dist/
+*.tsbuildinfo
 
 # Local runtime data & secrets
 data/
