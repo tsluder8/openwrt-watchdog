@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings
 from app.db import WatchdogDB
+from app.enrichment import OpenWrtReleaseChecker
 from app.explain import (
     attach_uri_nonce,
     build_alert_prompt,
@@ -332,6 +333,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     collector_stats.seed_from_db(db)
     admin_sessions = AdminSessionStore()
     login_limiter = LoginRateLimiter()
+    release_checker = OpenWrtReleaseChecker(
+        enabled=cfg.enable_release_check,
+        cache_ttl_seconds=cfg.release_check_cache_ttl_seconds,
+    )
 
     def _guard_admin(request: Request) -> None:
         enforce_csrf_protection(request, allowed_origins=cfg.cors_origins)
@@ -586,6 +591,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db = db
     app.state.settings = cfg
     app.state.collector_stats = collector_stats
+    app.state.release_checker = release_checker
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
@@ -620,6 +626,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "admin_auth_enabled": bool(cfg.admin_token),
             "simulator_enabled": cfg.enable_simulator,
             "wan_probe_enabled": cfg.enable_wan_probe,
+            "release_check_enabled": cfg.enable_release_check,
             "last_syslog_at": snap["last_syslog_at"],
             "last_lease_sync_at": snap["last_lease_sync_at"],
             "last_telemetry_at": snap["last_telemetry_at"],
@@ -964,7 +971,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/router/status", dependencies=[Depends(_guard_admin)])
     def router_status() -> dict[str, Any]:
-        return db.get_router_status()
+        status = db.get_router_status()
+        latest = status.get("latest")
+        openwrt_version = (
+            str(latest.get("openwrt_version") or "")
+            if isinstance(latest, dict)
+            else ""
+        )
+        status["release_status"] = app.state.release_checker.check(openwrt_version)
+        return status
 
     @app.get("/api/wifi", dependencies=[Depends(_guard_admin)])
     def wifi_status() -> dict[str, Any]:

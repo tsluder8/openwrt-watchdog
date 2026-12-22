@@ -1,4 +1,9 @@
-import type { RouterStatusPayload, WanExposure, WifiStatusPayload } from "../api";
+import type {
+  RouterReleaseStatus,
+  RouterStatusPayload,
+  WanExposure,
+  WifiStatusPayload,
+} from "../api";
 
 interface Props {
   routerStatus: RouterStatusPayload | null;
@@ -147,6 +152,38 @@ function wanExposureMeta(
   }
 }
 
+function releaseStatusMeta(
+  releaseStatus: RouterReleaseStatus | undefined
+): { label: string; hint: string; cls: string } | null {
+  if (!releaseStatus) return null;
+  switch (releaseStatus.status) {
+    case "supported":
+      return {
+        label: releaseStatus.label || "Supported",
+        hint:
+          releaseStatus.hint ||
+          "OpenWrt release series is currently supported.",
+        cls: "bg-[var(--success)]/15 text-[var(--success)] border-[var(--success)]/30",
+      };
+    case "eol":
+      return {
+        label: releaseStatus.label || "EOL",
+        hint:
+          releaseStatus.hint ||
+          "OpenWrt release series is end-of-life and no longer receives security updates.",
+        cls: "bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30",
+      };
+    default:
+      return {
+        label: releaseStatus.label || "Unknown",
+        hint:
+          releaseStatus.hint ||
+          "OpenWrt release support status could not be determined.",
+        cls: "bg-[var(--bg)] text-[var(--muted)] border-[var(--border)]",
+      };
+  }
+}
+
 function wifiEventBadge(eventType: string): string {
   const lower = eventType.toLowerCase();
   if (lower.includes("fail") || lower.includes("reject") || lower.includes("deauth")) {
@@ -176,6 +213,7 @@ export function RouterHealthPanel({
     latest?.wan_exposure_label,
     latest?.wan_exposure_hint
   );
+  const releasePill = releaseStatusMeta(routerStatus?.release_status);
   const wanProbes = routerStatus?.wan_probes ?? null;
   const wanOutages = routerStatus?.wan_outages ?? [];
   const wanOutages24hCount = routerStatus?.wan_outages_24h_count ?? 0;
@@ -253,8 +291,21 @@ export function RouterHealthPanel({
               <div className="text-sm font-semibold truncate">
                 {latest!.router_name || "OpenWrt Router"}
               </div>
-              <div className="text-xs text-[var(--muted)] truncate">
-                {latest!.openwrt_version || "OpenWrt"}
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className="text-xs text-[var(--muted)] truncate"
+                  title={latest!.openwrt_version || "OpenWrt"}
+                >
+                  {latest!.openwrt_version || "OpenWrt"}
+                </span>
+                {releasePill && (
+                  <span
+                    title={releasePill.hint}
+                    className={`px-1.5 py-0.5 rounded-full text-[11px] font-medium border shrink-0 ${releasePill.cls}`}
+                  >
+                    {releasePill.label}
+                  </span>
+                )}
               </div>
               <div className="pt-1 text-xs flex items-center justify-between border-t border-[var(--border)]/60">
                 <span className="text-[var(--muted)]">Uptime</span>

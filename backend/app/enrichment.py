@@ -1,11 +1,24 @@
 from __future__ import annotations
 
 import ipaddress
+import json
+import logging
 import math
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
 
 from app.oui_data import OUI_VENDORS
+
+logger = logging.getLogger(__name__)
 
 _WAN_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")  # privacy-ok (RFC 6598)
 _WAN_RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
@@ -547,3 +560,466 @@ def classify_wan_exposure(wan_ip: str | None) -> dict[str, str]:
         "label": label,
         "hint": hint,
     }
+
+
+OPENWRT_VERSIONS_JSON_URL = "https://downloads.openwrt.org/.versions.json"
+OPENWRT_RELEASES_INDEX_URL = "https://downloads.openwrt.org/releases/"
+OPENWRT_RELEASE_CACHE_TTL_SECONDS = 24 * 3600
+OPENWRT_RELEASE_ERROR_RETRY_SECONDS = 15 * 60
+_OPENWRT_RELEASE_MAX_BYTES = 512 * 1024
+_OPENWRT_RELEASE_TIMEOUT_SECONDS = 5.0
+
+_OPENWRT_SNAPSHOT_RE = re.compile(r"snapshot", re.IGNORECASE)
+_OPENWRT_RC_RE = re.compile(r"(?:^|[\s\-_~.+])rc\d*(?:$|[\s\-_~.+])", re.IGNORECASE)
+_OPENWRT_VERSION_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(?P<major>\d{2})\.(?P<minor>0[1-9]|1[0-2])(?:\.(?P<patch>\d+))?(?P<suffix>[-_~][A-Za-z0-9._-]+)?(?![0-9.])"
+)
+_OPENWRT_PRERELEASE_SUFFIX_RE = re.compile(
+    r"^[-_~](?:rc\d*|alpha\d*|beta\d*|dev\w*|snapshot\w*)",
+    re.IGNORECASE,
+)
+_OPENWRT_STABLE_SEMVER_RE = re.compile(
+    r"^(?P<major>\d{2})\.(?P<minor>0[1-9]|1[0-2])\.(?P<patch>\d+)$"
+)
+_OPENWRT_RELEASES_HREF_RE = re.compile(
+    r"""href=["'](?:[^"']*/)?(?P<ver>\d{2}\.(?:0[1-9]|1[0-2])\.\d+(?:-[^"'/]+)?)/?["']""",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class OpenWrtReleaseCatalog:
+    supported_series: tuple[str, ...]
+    known_series: tuple[str, ...]
+    latest_stable: str | None
+    latest_by_series: dict[str, str]
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Redirect blocked ({code})",
+            headers,
+            fp,
+        )
+
+
+_RELEASE_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _series_sort_key(series: str) -> tuple[int, int]:
+    major_s, minor_s = series.split(".", 1)
+    return (int(major_s), int(minor_s))
+
+
+def _parse_stable_semver(version: str | None) -> tuple[int, int, int] | None:
+    raw = (version or "").strip()
+    m = _OPENWRT_STABLE_SEMVER_RE.fullmatch(raw)
+    if not m:
+        return None
+    major = int(m.group("major"))
+    if major < 10:
+        return None
+    return (major, int(m.group("minor")), int(m.group("patch")))
+
+
+def parse_openwrt_series(version: str | None) -> str | None:
+    """Extract the OpenWrt ``major.minor`` release series from ``openwrt_version``.
+
+    Returns ``None`` for missing values, ``SNAPSHOT`` builds, release candidates
+    (``-rcN``), or unrecognized version strings.
+    """
+    raw = (version or "").strip()
+    if not raw:
+        return None
+    if _OPENWRT_SNAPSHOT_RE.search(raw) or _OPENWRT_RC_RE.search(raw):
+        return None
+    m = _OPENWRT_VERSION_RE.search(raw)
+    if not m:
+        return None
+    suffix = m.group("suffix") or ""
+    if suffix and _OPENWRT_PRERELEASE_SUFFIX_RE.search(suffix):
+        return None
+    major = int(m.group("major"))
+    if major < 10:
+        return None
+    return f"{m.group('major')}.{m.group('minor')}"
+
+
+def parse_openwrt_versions_json(raw_text: str) -> OpenWrtReleaseCatalog | None:
+    """Parse OpenWrt's official ``.versions.json`` metadata payload."""
+    try:
+        payload = json.loads(raw_text)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    stable_raw = str(payload.get("stable_version") or "").strip()
+    oldstable_raw = str(payload.get("oldstable_version") or "").strip()
+    versions_raw = payload.get("versions_list")
+
+    latest_by_series: dict[str, tuple[tuple[int, int, int], str]] = {}
+
+    def _record_version(ver_str: str) -> str | None:
+        parsed_semver = _parse_stable_semver(ver_str)
+        if parsed_semver is not None:
+            series = f"{parsed_semver[0]:02d}.{parsed_semver[1]:02d}"
+            prev = latest_by_series.get(series)
+            if prev is None or parsed_semver > prev[0]:
+                latest_by_series[series] = (parsed_semver, ver_str)
+            return series
+        return parse_openwrt_series(ver_str)
+
+    supported_set: set[str] = set()
+    known_set: set[str] = set()
+
+    stable_series = _record_version(stable_raw) if stable_raw else None
+    if stable_series:
+        supported_set.add(stable_series)
+        known_set.add(stable_series)
+
+    oldstable_series = _record_version(oldstable_raw) if oldstable_raw else None
+    if oldstable_series:
+        supported_set.add(oldstable_series)
+        known_set.add(oldstable_series)
+
+    if isinstance(versions_raw, list):
+        for item in versions_raw:
+            if not isinstance(item, str):
+                continue
+            s = _record_version(item.strip())
+            if s:
+                known_set.add(s)
+
+    if not supported_set:
+        return None
+
+    supported_sorted = tuple(
+        sorted(supported_set, key=_series_sort_key, reverse=True)
+    )
+    known_sorted = tuple(sorted(known_set, key=_series_sort_key, reverse=True))
+    latest_map = {series: ver for series, (_, ver) in latest_by_series.items()}
+
+    latest_stable: str | None = None
+    if stable_raw and _parse_stable_semver(stable_raw) is not None:
+        latest_stable = stable_raw
+    elif supported_sorted[0] in latest_map:
+        latest_stable = latest_map[supported_sorted[0]]
+
+    return OpenWrtReleaseCatalog(
+        supported_series=supported_sorted,
+        known_series=known_sorted,
+        latest_stable=latest_stable,
+        latest_by_series=latest_map,
+    )
+
+
+def parse_openwrt_releases_html(
+    html: str, *, supported_series_count: int = 2
+) -> OpenWrtReleaseCatalog | None:
+    """Parse ``https://downloads.openwrt.org/releases/`` HTML directory index."""
+    if not html:
+        return None
+
+    latest_by_series: dict[str, tuple[tuple[int, int, int], str]] = {}
+    for match in _OPENWRT_RELEASES_HREF_RE.finditer(html):
+        ver = match.group("ver").strip()
+        semver = _parse_stable_semver(ver)
+        if semver is None:
+            continue
+        series = f"{semver[0]:02d}.{semver[1]:02d}"
+        prev = latest_by_series.get(series)
+        if prev is None or semver > prev[0]:
+            latest_by_series[series] = (semver, ver)
+
+    if not latest_by_series:
+        return None
+
+    known_sorted = tuple(
+        sorted(latest_by_series.keys(), key=_series_sort_key, reverse=True)
+    )
+    keep_n = max(1, int(supported_series_count))
+    supported_sorted = known_sorted[:keep_n]
+    latest_map = {series: ver for series, (_, ver) in latest_by_series.items()}
+
+    return OpenWrtReleaseCatalog(
+        supported_series=supported_sorted,
+        known_series=known_sorted,
+        latest_stable=latest_map.get(supported_sorted[0]),
+        latest_by_series=latest_map,
+    )
+
+
+def classify_openwrt_release(
+    openwrt_version: str | None,
+    catalog: OpenWrtReleaseCatalog | None,
+    *,
+    enabled: bool = True,
+    checked_at: str | None = None,
+    fetch_error: str | None = None,
+) -> dict[str, Any]:
+    """Classify a router's OpenWrt release series as ``supported``, ``eol``, or ``unknown``.
+
+    Never reports ``unknown``, disabled, or offline states as ``supported``.
+    """
+    series = parse_openwrt_series(openwrt_version)
+
+    if not enabled:
+        return {
+            "status": "unknown",
+            "label": "Check off",
+            "hint": (
+                "Host-side OpenWrt release support check is disabled "
+                "(set WATCHDOG_ENABLE_RELEASE_CHECK=1 to enable)."
+            ),
+            "series": series,
+            "latest_stable": None,
+            "supported_series": [],
+            "enabled": False,
+            "checked_at": None,
+            "source": "disabled",
+        }
+
+    if series is None:
+        return {
+            "status": "unknown",
+            "label": "Unknown",
+            "hint": (
+                "OpenWrt release series could not be determined from this version "
+                "(snapshot, release candidate, or unrecognized format)."
+            ),
+            "series": None,
+            "latest_stable": catalog.latest_stable if catalog else None,
+            "supported_series": list(catalog.supported_series) if catalog else [],
+            "enabled": True,
+            "checked_at": checked_at,
+            "source": "unparsed",
+        }
+
+    if catalog is None or not catalog.supported_series:
+        reason = f" ({fetch_error})" if fetch_error else ""
+        return {
+            "status": "unknown",
+            "label": "Unknown",
+            "hint": (
+                "Could not verify OpenWrt release support status from "
+                f"downloads.openwrt.org{reason}."
+            ),
+            "series": series,
+            "latest_stable": None,
+            "supported_series": [],
+            "enabled": True,
+            "checked_at": checked_at,
+            "source": "error",
+        }
+
+    supported_list = list(catalog.supported_series)
+    latest_stable = catalog.latest_stable
+    latest_in_series = catalog.latest_by_series.get(series)
+
+    if series in catalog.supported_series:
+        if series == catalog.supported_series[0]:
+            detail = f" (latest: {latest_stable})" if latest_stable else ""
+            hint = f"OpenWrt {series} is the current supported stable series{detail}."
+        else:
+            parts: list[str] = []
+            if latest_in_series:
+                parts.append(f"latest in series: {latest_in_series}")
+            if latest_stable:
+                parts.append(f"current stable: {latest_stable}")
+            detail = f" ({'; '.join(parts)})" if parts else ""
+            hint = f"OpenWrt {series} is a supported release series{detail}."
+        return {
+            "status": "supported",
+            "label": "Supported",
+            "hint": hint,
+            "series": series,
+            "latest_stable": latest_stable,
+            "supported_series": supported_list,
+            "enabled": True,
+            "checked_at": checked_at,
+            "source": "upstream",
+        }
+
+    min_supported_key = min(_series_sort_key(s) for s in catalog.supported_series)
+    if _series_sort_key(series) < min_supported_key or series in catalog.known_series:
+        supported_str = ", ".join(supported_list)
+        latest_note = f"; latest stable: {latest_stable}" if latest_stable else ""
+        return {
+            "status": "eol",
+            "label": "EOL",
+            "hint": (
+                f"OpenWrt {series} is end-of-life and no longer receives security "
+                f"updates (supported: {supported_str}{latest_note})."
+            ),
+            "series": series,
+            "latest_stable": latest_stable,
+            "supported_series": supported_list,
+            "enabled": True,
+            "checked_at": checked_at,
+            "source": "upstream",
+        }
+
+    latest_note = f" (latest stable: {latest_stable})" if latest_stable else ""
+    return {
+        "status": "unknown",
+        "label": "Unknown",
+        "hint": (
+            f"OpenWrt {series} is not listed among published stable release "
+            f"series{latest_note}."
+        ),
+        "series": series,
+        "latest_stable": latest_stable,
+        "supported_series": supported_list,
+        "enabled": True,
+        "checked_at": checked_at,
+        "source": "upstream",
+    }
+
+
+def _default_fetch_release_url(url: str, timeout: float) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        raise ValueError(f"Disallowed release check URL: {url}")
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "openwrt-watchdog/0.3",
+            "Accept": "application/json, text/html",
+        },
+        method="GET",
+    )
+    with _RELEASE_OPENER.open(req, timeout=timeout) as resp:
+        data = resp.read(_OPENWRT_RELEASE_MAX_BYTES + 1)
+    if len(data) > _OPENWRT_RELEASE_MAX_BYTES:
+        raise ValueError("Upstream release metadata exceeded size limit")
+    return data.decode("utf-8", errors="replace")
+
+
+class OpenWrtReleaseChecker:
+    """Opt-in host-side OpenWrt release / EOL checker with 24h in-memory caching.
+
+    Makes zero outbound network requests when ``enabled`` is ``False`` (default)
+    or when the router version cannot be parsed into a stable ``major.minor`` series.
+    """
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        cache_ttl_seconds: int = OPENWRT_RELEASE_CACHE_TTL_SECONDS,
+        error_retry_seconds: int = OPENWRT_RELEASE_ERROR_RETRY_SECONDS,
+        versions_url: str = OPENWRT_VERSIONS_JSON_URL,
+        releases_url: str = OPENWRT_RELEASES_INDEX_URL,
+        timeout_seconds: float = _OPENWRT_RELEASE_TIMEOUT_SECONDS,
+        fetcher: Callable[[str, float], str] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.enabled = bool(enabled)
+        self.cache_ttl_seconds = max(1, int(cache_ttl_seconds))
+        self.error_retry_seconds = max(1, int(error_retry_seconds))
+        self._versions_url = versions_url
+        self._releases_url = releases_url
+        self._timeout_seconds = max(0.5, float(timeout_seconds))
+        self._fetcher = fetcher or _default_fetch_release_url
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._cached_catalog: OpenWrtReleaseCatalog | None = None
+        self._cached_at_mono: float | None = None
+        self._cached_checked_at: str | None = None
+        self._last_error: str | None = None
+        self._last_error_mono: float | None = None
+
+    def _fetch_catalog(self) -> tuple[OpenWrtReleaseCatalog | None, str | None]:
+        errors: list[str] = []
+        candidates: list[tuple[str, str]] = []
+        if self._versions_url:
+            candidates.append((self._versions_url, "auto"))
+        if self._releases_url and self._releases_url != self._versions_url:
+            candidates.append((self._releases_url, "html"))
+
+        for url, mode in candidates:
+            try:
+                body = self._fetcher(url, self._timeout_seconds)
+            except Exception as exc:
+                errors.append(str(exc) or exc.__class__.__name__)
+                continue
+
+            catalog: OpenWrtReleaseCatalog | None = None
+            if mode == "auto":
+                catalog = parse_openwrt_versions_json(body)
+                if catalog is None:
+                    catalog = parse_openwrt_releases_html(body)
+            else:
+                catalog = parse_openwrt_releases_html(body)
+
+            if catalog is not None:
+                return catalog, None
+            errors.append("unrecognized release metadata format")
+
+        return None, (errors[-1] if errors else "upstream lookup failed")
+
+    def _get_catalog(
+        self,
+    ) -> tuple[OpenWrtReleaseCatalog | None, str | None, str | None]:
+        with self._lock:
+            now = self._clock()
+            if (
+                self._cached_catalog is not None
+                and self._cached_at_mono is not None
+                and (now - self._cached_at_mono) < self.cache_ttl_seconds
+            ):
+                return self._cached_catalog, self._cached_checked_at, None
+
+            if (
+                self._cached_catalog is None
+                and self._last_error_mono is not None
+                and (now - self._last_error_mono) < self.error_retry_seconds
+            ):
+                return None, self._cached_checked_at, self._last_error
+
+            catalog, err = self._fetch_catalog()
+            checked_at = (
+                datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+            )
+            if catalog is not None:
+                self._cached_catalog = catalog
+                self._cached_at_mono = now
+                self._cached_checked_at = checked_at
+                self._last_error = None
+                self._last_error_mono = None
+                return catalog, checked_at, None
+
+            # Never retain an expired catalog across an offline refresh failure.
+            self._cached_catalog = None
+            self._cached_at_mono = None
+            self._cached_checked_at = checked_at
+            self._last_error = err or "upstream unavailable"
+            self._last_error_mono = now
+            logger.debug("OpenWrt release status lookup failed: %s", self._last_error)
+            return None, checked_at, self._last_error
+
+    def check(self, openwrt_version: str | None) -> dict[str, Any]:
+        if not self.enabled:
+            return classify_openwrt_release(openwrt_version, None, enabled=False)
+
+        series = parse_openwrt_series(openwrt_version)
+        if series is None:
+            return classify_openwrt_release(
+                openwrt_version,
+                self._cached_catalog,
+                enabled=True,
+                checked_at=self._cached_checked_at,
+            )
+
+        catalog, checked_at, fetch_error = self._get_catalog()
+        return classify_openwrt_release(
+            openwrt_version,
+            catalog,
+            enabled=True,
+            checked_at=checked_at,
+            fetch_error=fetch_error,
+        )
