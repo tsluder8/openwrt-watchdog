@@ -212,6 +212,14 @@ CREATE TABLE IF NOT EXISTS wan_probes (
     error TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS wan_outages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    duration_s INTEGER,
+    targets_down TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
@@ -232,6 +240,8 @@ CREATE INDEX IF NOT EXISTS idx_router_snapshots_ts ON router_snapshots(timestamp
 CREATE INDEX IF NOT EXISTS idx_wifi_events_ts ON wifi_events(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wifi_events_type_ts ON wifi_events(event_type, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wan_probes_ts ON wan_probes(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_wan_outages_started ON wan_outages(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wan_outages_open ON wan_outages(ended_at);
 """
 
 
@@ -2186,6 +2196,7 @@ class WatchdogDB:
                 )
                 telemetry_stale = telemetry_age_seconds > 600
 
+        outage_summary = self.get_wan_outage_summary(hours=24, limit=20)
         return {
             "has_telemetry": latest is not None,
             "latest": latest,
@@ -2194,6 +2205,8 @@ class WatchdogDB:
             "history_24h": history,
             "wireguard_peers": [dict(r) for r in wg_rows],
             "wan_probes": self.get_wan_probe_summary(hours=24),
+            "wan_outages": outage_summary["recent"],
+            "wan_outages_24h_count": outage_summary["count_24h"],
         }
 
     def replace_wifi_clients(
@@ -2513,6 +2526,155 @@ class WatchdogDB:
             "recent": recent,
         }
 
+    @staticmethod
+    def _hydrate_wan_outage(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        raw_targets = str(d.get("targets_down") or "").strip()
+        targets: list[str] = []
+        if raw_targets:
+            if raw_targets.startswith("["):
+                try:
+                    parsed = json.loads(raw_targets)
+                    if isinstance(parsed, list):
+                        targets = [str(t).strip() for t in parsed if str(t).strip()]
+                except json.JSONDecodeError:
+                    targets = [t.strip() for t in raw_targets.split(",") if t.strip()]
+            else:
+                targets = [t.strip() for t in raw_targets.split(",") if t.strip()]
+        d["targets_down"] = targets
+        return d
+
+    @staticmethod
+    def _serialize_targets_down(targets_down: Sequence[str]) -> str:
+        return ",".join(
+            sorted({str(t).strip() for t in targets_down if str(t).strip()})
+        )
+
+    def open_wan_outage(
+        self,
+        *,
+        started_at: str | None = None,
+        targets_down: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        ts = started_at or utc_now_iso()
+        targets_str = self._serialize_targets_down(targets_down)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO wan_outages (started_at, ended_at, duration_s, targets_down)
+                VALUES (?, NULL, NULL, ?)
+                """,
+                (ts, targets_str),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM wan_outages WHERE id = ?", (int(cur.lastrowid),)
+            ).fetchone()
+            return self._hydrate_wan_outage(row)
+
+    def update_wan_outage_targets(
+        self, outage_id: int, targets_down: Sequence[str]
+    ) -> dict[str, Any] | None:
+        targets_str = self._serialize_targets_down(targets_down)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE wan_outages SET targets_down = ? WHERE id = ?",
+                (targets_str, outage_id),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM wan_outages WHERE id = ?", (outage_id,)
+            ).fetchone()
+            return self._hydrate_wan_outage(row) if row else None
+
+    def close_wan_outage(
+        self, outage_id: int, *, ended_at: str | None = None
+    ) -> dict[str, Any] | None:
+        end_ts = ended_at or utc_now_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM wan_outages WHERE id = ?", (outage_id,)
+            ).fetchone()
+            if existing is None:
+                return None
+            if existing["ended_at"] is not None:
+                return self._hydrate_wan_outage(existing)
+            start_dt = _parse_iso_dt(str(existing["started_at"]))
+            end_dt = _parse_iso_dt(end_ts)
+            if start_dt is not None and end_dt is not None:
+                duration_s = max(0, int(round((end_dt - start_dt).total_seconds())))
+            else:
+                duration_s = 0
+            self._conn.execute(
+                "UPDATE wan_outages SET ended_at = ?, duration_s = ? WHERE id = ?",
+                (end_ts, duration_s, outage_id),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM wan_outages WHERE id = ?", (outage_id,)
+            ).fetchone()
+            return self._hydrate_wan_outage(row) if row else None
+
+    def get_open_wan_outage(self) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wan_outages WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            return self._hydrate_wan_outage(row) if row else None
+
+    def get_latest_failed_wan_probe_timestamp(
+        self, *, since_iso: str | None = None
+    ) -> str | None:
+        with self._lock:
+            if since_iso:
+                row = self._conn.execute(
+                    """
+                    SELECT MAX(timestamp) AS ts FROM wan_probes
+                    WHERE success = 0 AND timestamp >= ?
+                    """,
+                    (since_iso,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT MAX(timestamp) AS ts FROM wan_probes WHERE success = 0"
+                ).fetchone()
+            return str(row["ts"]) if row and row["ts"] else None
+
+    def list_wan_outages(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM wan_outages
+                ORDER BY (ended_at IS NULL) DESC, started_at DESC, id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [self._hydrate_wan_outage(r) for r in rows]
+
+    def get_wan_outage_summary(
+        self, hours: int = 24, limit: int = 20
+    ) -> dict[str, Any]:
+        since_iso = (utc_now() - timedelta(hours=hours)).isoformat()
+        with self._lock:
+            count_row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM wan_outages
+                WHERE started_at >= ? OR ended_at IS NULL OR ended_at >= ?
+                """,
+                (since_iso, since_iso),
+            ).fetchone()
+            rows = self._conn.execute(
+                """
+                SELECT * FROM wan_outages
+                ORDER BY (ended_at IS NULL) DESC, started_at DESC, id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return {
+            "count_24h": int(count_row["cnt"]) if count_row else 0,
+            "recent": [self._hydrate_wan_outage(r) for r in rows],
+        }
+
     def get_settings(self) -> dict[str, Any]:
         merged = dict(DEFAULT_APP_SETTINGS)
         with self._lock:
@@ -2588,6 +2750,10 @@ class WatchdogDB:
             ).rowcount
             extra_deleted += self._conn.execute(
                 "DELETE FROM wan_probes WHERE timestamp < ?", (cutoff,)
+            ).rowcount
+            extra_deleted += self._conn.execute(
+                "DELETE FROM wan_outages WHERE ended_at IS NOT NULL AND ended_at < ?",
+                (cutoff,),
             ).rowcount
             if deleted > 0 or extra_deleted > 0:
                 self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")

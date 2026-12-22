@@ -436,19 +436,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
             async def _wan_probe_loop() -> None:
                 try:
-                    from app.wan_probe import probe_wan_once
+                    from app.wan_probe import (
+                        SLEEP_RESUME_GRACE_SECONDS,
+                        SLEEP_RESUME_JUMP_THRESHOLD_S,
+                        WanOutageTracker,
+                        probe_wan_once,
+                    )
                 except ImportError:
                     logger.warning(
                         "WAN probe enabled but app.wan_probe module is unavailable"
                     )
                     return
+                outage_tracker = await asyncio.to_thread(
+                    WanOutageTracker,
+                    db,
+                    probe_interval_seconds=probe_interval,
+                )
+                _app.state.wan_outage_tracker = outage_tracker
                 while True:
                     try:
+                        wall_before_probe = time.time()
+                        mono_before_probe = time.monotonic()
                         results = await asyncio.to_thread(
                             probe_wan_once, probe_targets
                         )
+                        probe_wall_jump = (time.time() - wall_before_probe) - (
+                            time.monotonic() - mono_before_probe
+                        )
+                        if probe_wall_jump > SLEEP_RESUME_JUMP_THRESHOLD_S:
+                            logger.info(
+                                "Detected host sleep/resume during WAN probe (%.0fs jump); delaying %.0fs for network settle",
+                                probe_wall_jump,
+                                SLEEP_RESUME_GRACE_SECONDS,
+                            )
+                            await asyncio.to_thread(
+                                outage_tracker.on_sleep_resume,
+                                grace_seconds=SLEEP_RESUME_GRACE_SECONDS,
+                            )
+                            await asyncio.sleep(SLEEP_RESUME_GRACE_SECONDS)
+                            continue
                         if results:
                             await asyncio.to_thread(db.insert_wan_probes, results)
+                            await asyncio.to_thread(
+                                outage_tracker.process_sweep, results
+                            )
                     except asyncio.CancelledError:
                         raise
                     except Exception:
@@ -460,12 +491,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     wall_jump = (time.time() - wall_before) - (
                         time.monotonic() - mono_before
                     )
-                    if wall_jump > 30.0:
+                    if wall_jump > SLEEP_RESUME_JUMP_THRESHOLD_S:
                         logger.info(
-                            "Detected host sleep/resume (%.0fs jump); delaying WAN probe 15s for network settle",
+                            "Detected host sleep/resume (%.0fs jump); delaying WAN probe %.0fs for network settle",
                             wall_jump,
+                            SLEEP_RESUME_GRACE_SECONDS,
                         )
-                        await asyncio.sleep(15)
+                        await asyncio.to_thread(
+                            outage_tracker.on_sleep_resume,
+                            grace_seconds=SLEEP_RESUME_GRACE_SECONDS,
+                        )
+                        await asyncio.sleep(SLEEP_RESUME_GRACE_SECONDS)
 
             wan_probe_task = asyncio.create_task(_wan_probe_loop())
             logger.info(

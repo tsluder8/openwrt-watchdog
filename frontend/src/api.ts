@@ -178,6 +178,14 @@ export interface WanProbeSummary {
   recent: WanProbeSample[];
 }
 
+export interface WanOutage {
+  id: number;
+  started_at: string;
+  ended_at: string | null;
+  duration_s: number | null;
+  targets_down: string[];
+}
+
 export interface RouterStatusPayload {
   has_telemetry: boolean;
   latest: RouterSnapshot | null;
@@ -186,6 +194,8 @@ export interface RouterStatusPayload {
   history_24h: RouterHistoryPoint[];
   wireguard_peers: WireGuardPeer[];
   wan_probes: WanProbeSummary;
+  wan_outages?: WanOutage[];
+  wan_outages_24h_count?: number;
 }
 
 export interface WifiClient {

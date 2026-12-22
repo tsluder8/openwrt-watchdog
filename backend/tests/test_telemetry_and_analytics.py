@@ -31,7 +31,7 @@ from app.ingest import (
 from app.main import create_app, create_ingest_app
 from app.oui_data import OUI_VENDORS
 from app.rules import _build_webhook_request
-from app.wan_probe import probe_wan_once
+from app.wan_probe import WanOutageTracker, probe_wan_once
 
 
 def _make_settings(
@@ -1315,15 +1315,116 @@ def test_pruning_removes_old_telemetry_wifi_events_and_wan_probes(
             ]
         )
 
+        old_outage = db.open_wan_outage(
+            started_at=(utc_now() - timedelta(days=20, minutes=5)).isoformat(),
+            targets_down=["1.1.1.1:53", "9.9.9.9:53"],
+        )
+        db.close_wan_outage(old_outage["id"], ended_at=old_ts)
+
+        recent_outage = db.open_wan_outage(
+            started_at=(utc_now() - timedelta(days=1, minutes=3)).isoformat(),
+            targets_down=["1.1.1.1:53", "9.9.9.9:53"],
+        )
+        db.close_wan_outage(recent_outage["id"], ended_at=recent_ts)
+
+        open_outage = db.open_wan_outage(
+            started_at=old_ts,
+            targets_down=["1.1.1.1:53", "9.9.9.9:53"],
+        )
+
         db.prune_old_records(14)
 
         with sqlite3.connect(str(tmp_path / "prune_new_tables.db")) as conn:
             snaps = conn.execute("SELECT router_name FROM router_snapshots").fetchall()
             wifi_evs = conn.execute("SELECT mac FROM wifi_events").fetchall()
             probes = conn.execute("SELECT timestamp FROM wan_probes").fetchall()
+            outages = conn.execute(
+                "SELECT id, ended_at FROM wan_outages ORDER BY id ASC"
+            ).fetchall()
 
         assert [r[0] for r in snaps] == ["RecentRouter"]
         assert [r[0] for r in wifi_evs] == ["aa:bb:cc:dd:ee:02"]
         assert [r[0] for r in probes] == [recent_ts]
+        assert outages == [(recent_outage["id"], recent_ts), (open_outage["id"], None)]
     finally:
         db.close()
+
+
+def test_wan_outage_lifecycle_and_router_status_payload(tmp_path: Path) -> None:
+    now = utc_now()
+    with _make_client(tmp_path) as client:
+        db: WatchdogDB = client.app.state.db  # type: ignore[attr-defined]
+        tracker = WanOutageTracker(db, probe_interval_seconds=60)
+
+        def _sweep(offset_s: int, s1: bool, s2: bool) -> list[dict[str, Any]]:
+            ts = (now + timedelta(seconds=offset_s)).isoformat()
+            return [
+                {
+                    "timestamp": ts,
+                    "target": "1.1.1.1:53",
+                    "success": s1,
+                    "latency_ms": 11.0 if s1 else None,
+                    "error": "" if s1 else "timeout",
+                },
+                {
+                    "timestamp": ts,
+                    "target": "9.9.9.9:53",
+                    "success": s2,
+                    "latency_ms": 14.0 if s2 else None,
+                    "error": "" if s2 else "timeout",
+                },
+            ]
+
+        # Seed a closed historical outage older than 24h (excluded from 24h count, kept in recent list)
+        old_start = (now - timedelta(hours=36)).isoformat()
+        old_end = (now - timedelta(hours=35, minutes=57)).isoformat()
+        old_row = db.open_wan_outage(
+            started_at=old_start, targets_down=["1.1.1.1:53", "9.9.9.9:53"]
+        )
+        db.close_wan_outage(old_row["id"], ended_at=old_end)
+
+        # 1. Healthy sweep and partial single-target failure do NOT open an outage
+        assert tracker.process_sweep(_sweep(-600, True, True)) is None
+        assert tracker.process_sweep(_sweep(-540, False, True)) is None
+        assert tracker.open_outage is None
+
+        # 2. Consecutive all-target failures open exactly ONE outage
+        opened = tracker.process_sweep(_sweep(-480, False, False))
+        assert opened is not None
+        assert opened["ended_at"] is None
+        assert opened["duration_s"] is None
+        assert opened["targets_down"] == ["1.1.1.1:53", "9.9.9.9:53"]
+
+        still_open = tracker.process_sweep(_sweep(-420, False, False))
+        assert still_open is not None
+        assert still_open["id"] == opened["id"]
+        assert still_open["ended_at"] is None
+
+        # 3. Any target recovering closes the outage with accurate duration
+        closed = tracker.process_sweep(_sweep(-360, True, False))
+        assert closed is not None
+        assert closed["id"] == opened["id"]
+        assert closed["ended_at"] == (now + timedelta(seconds=-360)).isoformat()
+        assert closed["duration_s"] == 120
+        assert tracker.open_outage is None
+
+        # 4. A second ongoing outage stays open and sorts first in /api/router/status
+        ongoing = tracker.process_sweep(_sweep(-60, False, False))
+        assert ongoing is not None
+        assert ongoing["ended_at"] is None
+
+        resp = client.get("/api/router/status")
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert payload["wan_outages_24h_count"] == 2
+        outages = payload["wan_outages"]
+        assert len(outages) == 3
+        # Ongoing outage appears first, followed by newest closed, then older >24h outage
+        assert outages[0]["id"] == ongoing["id"]
+        assert outages[0]["ended_at"] is None
+        assert outages[0]["duration_s"] is None
+        assert outages[0]["targets_down"] == ["1.1.1.1:53", "9.9.9.9:53"]
+        assert outages[1]["id"] == closed["id"]
+        assert outages[1]["duration_s"] == 120
+        assert outages[2]["id"] == old_row["id"]
+        assert outages[2]["duration_s"] == 180
