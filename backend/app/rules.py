@@ -25,6 +25,8 @@ from app.enrichment import analyze_domain, is_randomized_mac
 from app.webpush import maybe_notify_webpush
 
 if TYPE_CHECKING:
+    from app.cache import SingleFlightTTLCache
+    from app.sse import SSEHub
     from app.wan_probe import WanOutageTracker
 
 try:
@@ -338,6 +340,21 @@ def _dispatch_alert_notifications(
     )
 
 
+def _emit_alert_sse(
+    sse_hub: SSEHub | None,
+    alert: dict[str, Any],
+    *,
+    read_cache: SingleFlightTTLCache | None = None,
+) -> None:
+    if read_cache is not None:
+        read_cache.invalidate("overview")
+    if sse_hub is not None:
+        sse_hub.publish(
+            "alert",
+            reason=str(alert.get("rule_id") or "alert"),
+        )
+
+
 def send_test_webhook(
     webhook_url: str, webhook_format: str = "generic"
 ) -> dict[str, Any]:
@@ -417,6 +434,8 @@ def evaluate_new_device(
     *,
     webhook_url: str = "",
     webhook_format: str = "generic",
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> dict[str, Any] | None:
     mac = device["mac"]
     if db.is_muted(rule_id="new_device", client_mac=mac):
@@ -448,6 +467,7 @@ def evaluate_new_device(
     )
     if is_new:
         _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
+    _emit_alert_sse(sse_hub, alert, read_cache=read_cache)
     return alert
 
 
@@ -457,6 +477,8 @@ def evaluate_wifi_event(
     *,
     webhook_url: str = "",
     webhook_format: str = "generic",
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> dict[str, Any] | None:
     ev_type = str(wifi_event.get("event_type") or "")
     if ev_type not in ("psk_mismatch", "auth_failed"):
@@ -502,6 +524,7 @@ def evaluate_wifi_event(
     )
     if is_new:
         _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
+    _emit_alert_sse(sse_hub, alert, read_cache=read_cache)
     return alert
 
 
@@ -512,6 +535,8 @@ def evaluate_dns_query(
     *,
     webhook_url: str = "",
     webhook_format: str = "generic",
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> list[dict[str, Any]]:
     created_alerts: list[dict[str, Any]] = []
     ts = str(query_row["timestamp"])
@@ -606,6 +631,8 @@ def evaluate_dns_query(
                 _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     if action != "query" or not domain:
+        for alert in created_alerts:
+            _emit_alert_sse(sse_hub, alert, read_cache=read_cache)
         return created_alerts
 
     analysis = analyze_domain(domain)
@@ -861,6 +888,8 @@ def evaluate_dns_query(
                 if is_new:
                     _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
+    for alert in created_alerts:
+        _emit_alert_sse(sse_hub, alert, read_cache=read_cache)
     return created_alerts
 
 
@@ -873,6 +902,8 @@ def evaluate_wan_down(
     timestamp: str | None = None,
     webhook_url: str = "",
     webhook_format: str = "generic",
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> dict[str, Any] | None:
     """Trigger a suspicious ``wan_down`` alert after N consecutive all-target failed sweeps."""
     settings = _load_rule_settings(db)
@@ -910,6 +941,7 @@ def evaluate_wan_down(
     )
     if is_new:
         _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
+    _emit_alert_sse(sse_hub, alert, read_cache=read_cache)
     return alert
 
 
@@ -920,25 +952,30 @@ def process_wan_probe_sweep(
     *,
     webhook_url: str = "",
     webhook_format: str = "generic",
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Update ``WanOutageTracker`` and evaluate ``wan_down`` on one completed probe sweep."""
     outage_event = tracker.process_sweep(results)
-    if tracker.consecutive_failed_sweeps <= 0 or tracker.open_outage is None:
-        return outage_event, None
-
-    latest_ts = max(
-        (str(r.get("timestamp") or "") for r in results if str(r.get("timestamp") or "")),
-        default=utc_now_iso(),
-    )
-    alert = evaluate_wan_down(
-        db,
-        consecutive_failed_sweeps=tracker.consecutive_failed_sweeps,
-        targets_down=tracker.open_outage.get("targets_down") or [],
-        outage=tracker.open_outage,
-        timestamp=latest_ts,
-        webhook_url=webhook_url,
-        webhook_format=webhook_format,
-    )
+    alert: dict[str, Any] | None = None
+    if tracker.consecutive_failed_sweeps > 0 and tracker.open_outage is not None:
+        latest_ts = max(
+            (str(r.get("timestamp") or "") for r in results if str(r.get("timestamp") or "")),
+            default=utc_now_iso(),
+        )
+        alert = evaluate_wan_down(
+            db,
+            consecutive_failed_sweeps=tracker.consecutive_failed_sweeps,
+            targets_down=tracker.open_outage.get("targets_down") or [],
+            outage=tracker.open_outage,
+            timestamp=latest_ts,
+            webhook_url=webhook_url,
+            webhook_format=webhook_format,
+            sse_hub=sse_hub,
+            read_cache=read_cache,
+        )
+    if sse_hub is not None and results:
+        sse_hub.publish("telemetry", reason="wan_probe")
     return outage_event, alert
 
 
@@ -948,6 +985,8 @@ def evaluate_router_health(
     *,
     webhook_url: str = "",
     webhook_format: str = "generic",
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate sustained router SoC temperature and available RAM health rules."""
     created_alerts: list[dict[str, Any]] = []
@@ -1063,6 +1102,8 @@ def evaluate_router_health(
             if is_new:
                 _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
+    for alert in created_alerts:
+        _emit_alert_sse(sse_hub, alert, read_cache=read_cache)
     return created_alerts
 
 
@@ -1072,6 +1113,8 @@ def evaluate_weak_wifi_signals(
     timestamp: str | None = None,
     webhook_url: str = "",
     webhook_format: str = "generic",
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> list[dict[str, Any]]:
     """Flag associated Wi-Fi clients persistently below dBm threshold (<= 1 alert / 24h / client)."""
     created_alerts: list[dict[str, Any]] = []
@@ -1162,5 +1205,6 @@ def evaluate_weak_wifi_signals(
         created_alerts.append(alert)
         if is_new:
             _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
+        _emit_alert_sse(sse_hub, alert, read_cache=read_cache)
 
     return created_alerts

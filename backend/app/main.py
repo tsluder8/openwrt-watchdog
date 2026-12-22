@@ -13,7 +13,7 @@ from typing import Any
 import uvicorn
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
@@ -59,6 +59,14 @@ from app.security import (
     verify_secret,
 )
 from app.simulator import run_simulation
+from app.sse import (
+    EVENT_ALERT,
+    EVENT_LEASES,
+    EVENT_TELEMETRY,
+    SSE_RESPONSE_HEADERS,
+    SSECapacityError,
+    SSEHub,
+)
 from app.webpush import (
     VALID_PUSH_NOTIFY_LEVELS,
     build_test_push_payload,
@@ -306,6 +314,7 @@ def create_ingest_app(
     allowed_networks: tuple[IPNetwork, ...] = (),
     collector_stats: CollectorStats | None = None,
     read_cache: SingleFlightTTLCache | None = None,
+    sse_hub: SSEHub | None = None,
 ) -> FastAPI:
     """Dedicated minimal FastAPI app for LAN-facing router ingestion only."""
     ingest_app = FastAPI(
@@ -338,17 +347,15 @@ def create_ingest_app(
 
     @ingest_app.post("/api/ingest/leases", dependencies=[Depends(_guard_ingest)])
     def ingest_leases_only(body: LeasesPayload) -> dict[str, Any]:
-        res = ingest_dhcp_leases(
+        return ingest_dhcp_leases(
             db,
             body.content,
             webhook_url=cfg.webhook_url,
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
+            sse_hub=sse_hub,
+            read_cache=read_cache,
         )
-        if read_cache is not None:
-            read_cache.invalidate(CACHE_KEY_OVERVIEW)
-            read_cache.invalidate_prefix(CACHE_PREFIX_ANALYTICS)
-        return res
 
     @ingest_app.post("/api/ingest/syslog", dependencies=[Depends(_guard_ingest)])
     def ingest_syslog_only(body: SyslogPayload) -> dict[str, Any]:
@@ -359,6 +366,8 @@ def create_ingest_app(
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
             syslog_tz=cfg.syslog_tz,
+            sse_hub=sse_hub,
+            read_cache=read_cache,
         )
         if read_cache is not None:
             read_cache.clear()
@@ -367,17 +376,16 @@ def create_ingest_app(
     @ingest_app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])
     async def ingest_telemetry_only(request: Request) -> dict[str, Any]:
         payload = await _parse_bounded_telemetry(request)
-        res = await asyncio.to_thread(
+        return await asyncio.to_thread(
             ingest_router_telemetry,
             db,
             payload.model_dump(exclude_none=True),
             webhook_url=cfg.webhook_url,
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
+            sse_hub=sse_hub,
+            read_cache=read_cache,
         )
-        if read_cache is not None:
-            read_cache.clear()
-        return res
 
     return ingest_app
 
@@ -396,6 +404,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cache_ttl_seconds=cfg.release_check_cache_ttl_seconds,
     )
     read_cache = SingleFlightTTLCache(ttl_seconds=cfg.read_cache_ttl_seconds)
+    sse_hub = SSEHub(
+        max_clients=cfg.max_sse_clients,
+        heartbeat_seconds=cfg.sse_heartbeat_seconds,
+        min_interval_seconds=cfg.sse_min_event_interval_seconds,
+    )
 
     def _guard_admin(request: Request) -> None:
         enforce_csrf_protection(request, allowed_origins=cfg.cors_origins)
@@ -482,6 +495,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             webhook_format=cfg.webhook_format,
                             stats=collector_stats,
                             syslog_tz=cfg.syslog_tz,
+                            sse_hub=_app.state.sse_hub,
+                            read_cache=_app.state.read_cache,
                         )
                     except Exception:
                         logger.exception("Failed to ingest queued syslog batch")
@@ -497,6 +512,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         queue=syslog_queue,
                         stats=collector_stats,
                         syslog_tz=cfg.syslog_tz,
+                        sse_hub=_app.state.sse_hub,
+                        read_cache=_app.state.read_cache,
                     ),
                     local_addr=(cfg.syslog_host, cfg.syslog_port),
                 )
@@ -566,6 +583,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 results,
                                 webhook_url=cfg.webhook_url,
                                 webhook_format=cfg.webhook_format,
+                                sse_hub=_app.state.sse_hub,
+                                read_cache=_app.state.read_cache,
                             )
                     except asyncio.CancelledError:
                         raise
@@ -604,6 +623,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 allowed_networks,
                 collector_stats=collector_stats,
                 read_cache=_app.state.read_cache,
+                sse_hub=_app.state.sse_hub,
             )
             ingest_config = uvicorn.Config(
                 ingest_subapp,
@@ -622,6 +642,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
 
         yield
+        _app.state.sse_hub.shutdown()
         if wan_probe_task is not None:
             wan_probe_task.cancel()
             try:
@@ -657,6 +678,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.collector_stats = collector_stats
     app.state.release_checker = release_checker
     app.state.read_cache = read_cache
+    app.state.sse_hub = sse_hub
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
@@ -739,6 +761,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         existing_session = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
         if existing_session:
             admin_sessions.revoke(existing_session)
+            app.state.sse_hub.disconnect_session(existing_session)
         session_id = admin_sessions.issue()
         response.set_cookie(
             key=ADMIN_SESSION_COOKIE,
@@ -763,6 +786,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         existing_session = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
         if existing_session:
             admin_sessions.revoke(existing_session)
+            app.state.sse_hub.disconnect_session(existing_session)
         response.delete_cookie(
             key=ADMIN_SESSION_COOKIE,
             path="/api",
@@ -774,6 +798,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "admin_auth_enabled": bool(cfg.admin_token),
             "authenticated": not bool(cfg.admin_token),
         }
+
+    @app.get("/api/stream", dependencies=[Depends(_guard_admin)])
+    async def event_stream(request: Request) -> StreamingResponse:
+        session_id = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip() or None
+        try:
+            subscriber = app.state.sse_hub.subscribe(session_id=session_id)
+        except SSECapacityError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=str(exc),
+                headers={"Retry-After": "10"},
+            ) from exc
+        return StreamingResponse(
+            subscriber.iter_sse(request=request),
+            media_type="text/event-stream",
+            headers=dict(SSE_RESPONSE_HEADERS),
+        )
 
     @app.get("/api/overview", dependencies=[Depends(_guard_admin)])
     def overview() -> dict[str, Any]:
@@ -820,6 +861,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         eff_severity = severity or (body.severity if body else None)
         count = db.ack_all_alerts(severity=eff_severity)
         app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+        app.state.sse_hub.publish(EVENT_ALERT, reason="ack_all")
         return {"acknowledged": count}
 
     @app.post("/api/alerts/{alert_id}/ack", dependencies=[Depends(_guard_admin)])
@@ -828,6 +870,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if alert is None:
             raise HTTPException(status_code=404, detail="Alert not found")
         app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+        app.state.sse_hub.publish(EVENT_ALERT, reason="ack")
         return alert
 
     @app.post("/api/alerts/{alert_id}/reopen", dependencies=[Depends(_guard_admin)])
@@ -836,6 +879,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if alert is None:
             raise HTTPException(status_code=404, detail="Alert not found")
         app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+        app.state.sse_hub.publish(EVENT_ALERT, reason="reopen")
         return alert
 
     @app.get("/api/alerts/{alert_id}/explain", dependencies=[Depends(_guard_admin)])
@@ -859,6 +903,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             reason=body.reason,
         )
         app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+        app.state.sse_hub.publish(EVENT_ALERT, reason="mute_created")
         return rule
 
     @app.delete("/api/mutes/{mute_id}", dependencies=[Depends(_guard_admin)])
@@ -867,6 +912,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not ok:
             raise HTTPException(status_code=404, detail="Mute rule not found")
         app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+        app.state.sse_hub.publish(EVENT_ALERT, reason="mute_deleted")
         return {"deleted": True}
 
     @app.get("/api/devices", dependencies=[Depends(_guard_admin)])
@@ -894,6 +940,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Device not found")
         app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
         app.state.read_cache.invalidate_prefix(CACHE_PREFIX_ANALYTICS)
+        app.state.sse_hub.publish(EVENT_LEASES, reason="device_updated")
         return updated
 
     @app.delete("/api/devices/{mac}", dependencies=[Depends(_guard_admin)])
@@ -903,6 +950,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Device not found")
         app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
         app.state.read_cache.invalidate_prefix(CACHE_PREFIX_ANALYTICS)
+        app.state.sse_hub.publish(EVENT_LEASES, reason="device_deleted")
         return {"deleted": True, "mac": mac.strip().lower()}
 
     @app.get("/api/devices/{mac}/explain", dependencies=[Depends(_guard_admin)])
@@ -1286,16 +1334,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/ingest/leases", dependencies=[Depends(_guard_ingest)])
     def ingest_leases_endpoint(body: LeasesPayload) -> dict[str, Any]:
-        res = ingest_dhcp_leases(
+        return ingest_dhcp_leases(
             db,
             body.content,
             webhook_url=cfg.webhook_url,
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
+            sse_hub=app.state.sse_hub,
+            read_cache=app.state.read_cache,
         )
-        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
-        app.state.read_cache.invalidate_prefix(CACHE_PREFIX_ANALYTICS)
-        return res
 
     @app.post("/api/ingest/syslog", dependencies=[Depends(_guard_ingest)])
     def ingest_syslog_endpoint(body: SyslogPayload) -> dict[str, Any]:
@@ -1306,6 +1353,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
             syslog_tz=cfg.syslog_tz,
+            sse_hub=app.state.sse_hub,
+            read_cache=app.state.read_cache,
         )
         app.state.read_cache.clear()
         return res
@@ -1313,16 +1362,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])
     async def ingest_telemetry_endpoint(request: Request) -> dict[str, Any]:
         payload = await _parse_bounded_telemetry(request)
-        res = await asyncio.to_thread(
+        return await asyncio.to_thread(
             ingest_router_telemetry,
             db,
             payload.model_dump(exclude_none=True),
             webhook_url=cfg.webhook_url,
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
+            sse_hub=app.state.sse_hub,
+            read_cache=app.state.read_cache,
         )
-        app.state.read_cache.clear()
-        return res
 
     @app.post("/api/simulate", dependencies=[Depends(_guard_admin)])
     def simulate() -> dict[str, Any]:
@@ -1333,6 +1382,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         collector_stats.record_syslog(int(res.get("syslog", {}).get("ingested", 0)))
         collector_stats.record_telemetry()
         app.state.read_cache.clear()
+        app.state.sse_hub.publish(EVENT_LEASES, reason="simulate")
+        app.state.sse_hub.publish(EVENT_TELEMETRY, reason="simulate")
+        app.state.sse_hub.publish(EVENT_ALERT, reason="simulate")
         return res
 
     @app.get(

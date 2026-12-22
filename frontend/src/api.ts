@@ -641,6 +641,7 @@ async function fetchText(
 }
 
 export const api = {
+  streamUrl: "/api/stream",
   getHealth: () =>
     fetchJson<HealthStatus>("/api/health", undefined, {
       notifyOnUnauthorized: false,

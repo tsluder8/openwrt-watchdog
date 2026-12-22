@@ -8,7 +8,7 @@ import re
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.db import WatchdogDB, utc_now, utc_now_iso
@@ -21,6 +21,10 @@ from app.rules import (
     evaluate_wifi_event,
 )
 from app.security import IPNetwork, is_ip_allowed
+
+if TYPE_CHECKING:
+    from app.cache import SingleFlightTTLCache
+    from app.sse import SSEHub
 
 logger = logging.getLogger(__name__)
 
@@ -465,6 +469,8 @@ def ingest_dhcp_leases(
     webhook_url: str = "",
     webhook_format: str = "generic",
     stats: CollectorStats | None = None,
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> dict[str, Any]:
     parsed = parse_dhcp_leases(content)
     new_devices = 0
@@ -485,11 +491,21 @@ def ingest_dhcp_leases(
         if is_new:
             new_devices += 1
             if evaluate_new_device(
-                db, device, webhook_url=webhook_url, webhook_format=webhook_format
+                db,
+                device,
+                webhook_url=webhook_url,
+                webhook_format=webhook_format,
+                sse_hub=sse_hub,
+                read_cache=read_cache,
             ):
                 alerts_created += 1
     if stats is not None:
         stats.record_leases(seen_at)
+    if read_cache is not None:
+        read_cache.invalidate("overview")
+        read_cache.invalidate_prefix("analytics:")
+    if sse_hub is not None:
+        sse_hub.publish("leases", reason="leases_sync")
     return {
         "leases_processed": len(parsed),
         "new_devices": new_devices,
@@ -506,6 +522,8 @@ def ingest_syslog_lines(
     webhook_format: str = "generic",
     stats: CollectorStats | None = None,
     syslog_tz: str = "",
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> dict[str, int]:
     ingested = 0
     wifi_ingested = 0
@@ -541,6 +559,8 @@ def ingest_syslog_lines(
                 is_new_domain,
                 webhook_url=webhook_url,
                 webhook_format=webhook_format,
+                sse_hub=sse_hub,
+                read_cache=read_cache,
             )
             alerts_created += len(alerts)
             continue
@@ -585,12 +605,16 @@ def ingest_syslog_lines(
                 ev_row,
                 webhook_url=webhook_url,
                 webhook_format=webhook_format,
+                sse_hub=sse_hub,
+                read_cache=read_cache,
             )
             if alert is not None:
                 alerts_created += 1
 
     if stats is not None and ingested > 0:
         stats.record_syslog(ingested, at=latest_ts)
+    if sse_hub is not None and (wifi_ingested > 0 or wifi_roaming_count > 0):
+        sse_hub.publish("telemetry", reason="wifi_event")
     return {
         "ingested": ingested,
         "wifi_events": wifi_ingested,
@@ -1701,6 +1725,8 @@ def ingest_router_telemetry(
     webhook_url: str = "",
     webhook_format: str = "generic",
     stats: CollectorStats | None = None,
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> dict[str, Any]:
     ts = timestamp or str(payload.get("timestamp") or "") or utc_now_iso()
 
@@ -1780,6 +1806,8 @@ def ingest_router_telemetry(
         snapshot,
         webhook_url=webhook_url,
         webhook_format=webhook_format,
+        sse_hub=sse_hub,
+        read_cache=read_cache,
     )
     alerts_created += len(health_alerts)
     for mac, ips in neighbors.items():
@@ -1799,7 +1827,12 @@ def ingest_router_telemetry(
         if is_new:
             new_devices += 1
             if evaluate_new_device(
-                db, device, webhook_url=webhook_url, webhook_format=webhook_format
+                db,
+                device,
+                webhook_url=webhook_url,
+                webhook_format=webhook_format,
+                sse_hub=sse_hub,
+                read_cache=read_cache,
             ):
                 alerts_created += 1
 
@@ -1852,6 +1885,8 @@ def ingest_router_telemetry(
                 timestamp=ts,
                 webhook_url=webhook_url,
                 webhook_format=webhook_format,
+                sse_hub=sse_hub,
+                read_cache=read_cache,
             )
             alerts_created += len(wifi_signal_alerts)
 
@@ -1875,6 +1910,12 @@ def ingest_router_telemetry(
 
     if stats is not None:
         stats.record_telemetry(ts)
+    if read_cache is not None:
+        read_cache.clear()
+    if sse_hub is not None:
+        sse_hub.publish("telemetry", reason="telemetry")
+        if new_devices > 0 or wired_ports_mapped > 0:
+            sse_hub.publish("leases", reason="telemetry_devices")
 
     return {
         "snapshot_id": snapshot["id"],
@@ -1901,6 +1942,8 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
         webhook_format: str = "generic",
         stats: CollectorStats | None = None,
         syslog_tz: str = "",
+        sse_hub: SSEHub | None = None,
+        read_cache: SingleFlightTTLCache | None = None,
     ) -> None:
         self.db = db
         self.webhook_url = webhook_url
@@ -1909,6 +1952,8 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
         self.queue = queue
         self.stats = stats
         self.syslog_tz = syslog_tz
+        self.sse_hub = sse_hub
+        self.read_cache = read_cache
         self._dropped_count = 0
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
@@ -1942,6 +1987,8 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
                     webhook_format=self.webhook_format,
                     stats=self.stats,
                     syslog_tz=self.syslog_tz,
+                    sse_hub=self.sse_hub,
+                    read_cache=self.read_cache,
                 )
         except Exception:
             logger.exception("Failed to process syslog UDP datagram from %s", addr)
