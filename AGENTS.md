@@ -25,7 +25,7 @@ Project-specific guide for coding agents working in `openwrt-watchdog` (public r
 - Keep SQLite schema changes backwards-compatible and update `NETWORK_CONTEXT.md` whenever tables, columns, or anomaly rules change.
 - Always open `data/watchdog.db` read-only (`sqlite3 -readonly`) when inspecting live data outside the backend process.
 - Keep deterministic rules fast and zero-dependency; avoid introducing local LLM runtimes.
-- When finishing a task, always recommend merging/pushing changes with `origin`.
+- When finishing a task, always recommend merging/pushing changes with `origin`, and after changes are merged into `main`, always recommend pulling `main` in the primary checkout and rebuilding/restarting the live Podman container via `systemd --user` (preserving existing `WATCHDOG_*` environment settings).
 
 ## Restarting the Live Container (Required)
 - Agent threads run inside a T3 Code `systemd` scope; any `conmon` spawned there (via `podman run`, `podman start`, `podman restart`, or `./scripts/run-podman.sh`) **dies when the thread ends or the agent server restarts**, leaving stale "Up" state with nothing listening.
