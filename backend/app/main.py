@@ -113,6 +113,7 @@ class TelemetryPayload(BaseModel):
     eth_ports_raw: str | None = Field(default=None, max_length=32_768)
     wan_status_raw: str | None = Field(default=None, max_length=65_536)
     neighbors_raw: str | None = Field(default=None, max_length=262_144)
+    bridge_fdb_raw: str | None = Field(default=None, max_length=262_144)
     odhcpd_raw: str | None = Field(default=None, max_length=131_072)
     wifi_raw: str | None = Field(default=None, max_length=262_144)
     wireguard_raw: str | None = Field(default=None, max_length=65_536)
@@ -129,6 +130,7 @@ class TelemetryPayload(BaseModel):
     interfaces: list[dict[str, Any]] | None = None
     eth_ports: list[dict[str, Any]] | None = None
     neighbors: list[dict[str, Any]] | None = None
+    bridge_fdb: list[dict[str, Any]] | None = None
     wifi_clients: list[dict[str, Any]] | None = None
     wireguard_peers: list[dict[str, Any]] | None = None
 

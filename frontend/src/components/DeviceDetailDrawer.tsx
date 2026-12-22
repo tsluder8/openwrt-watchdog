@@ -113,20 +113,44 @@ export function DeviceDetailDrawer({
           {/* Connection & Lease Metadata */}
           <div className="grid grid-cols-2 gap-2 text-xs">
             <div className="p-2.5 rounded-md bg-[var(--card)] border border-[var(--border)]">
-              <div className="text-[var(--muted)] text-[11px]">Wi-Fi Association</div>
+              <div className="text-[var(--muted)] text-[11px]">
+                {dev.wifi_ssid || dev.wifi_iface ? "Wi-Fi Association" : "Connection / Port"}
+              </div>
               <div className="mt-0.5 mono font-medium truncate">
                 {dev.wifi_ssid || dev.wifi_iface ? (
                   <>
                     {dev.wifi_ssid || dev.wifi_iface}
                     {dev.wifi_signal != null ? ` (${dev.wifi_signal} dBm)` : ""}
                   </>
+                ) : dev.wired_port ? (
+                  <span
+                    className="inline-flex items-center gap-1.5 flex-wrap"
+                    title={
+                      dev.wired_port_is_switch
+                        ? `Wired behind unmanaged switch on ${dev.wired_port} (${dev.wired_port_device_count ?? 2} devices)`
+                        : `Wired on bridge port ${dev.wired_port}`
+                    }
+                  >
+                    <span>{dev.wired_port}</span>
+                    {dev.wired_port_is_switch && (dev.wired_port_device_count ?? 0) > 1 && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] bg-[var(--primary)]/15 text-[var(--primary)] border border-[var(--primary)]/30">
+                        switch, {dev.wired_port_device_count} devices
+                      </span>
+                    )}
+                  </span>
                 ) : (
                   <span className="text-[var(--muted)] font-normal">Wired / Not associated</span>
                 )}
               </div>
-              {dev.wifi_iface && (
+              {dev.wifi_iface ? (
                 <div className="text-[11px] text-[var(--muted)] mono">{dev.wifi_iface}</div>
-              )}
+              ) : dev.wired_port ? (
+                <div className="text-[11px] text-[var(--muted)]">
+                  {dev.wired_port_is_switch
+                    ? `Unmanaged switch (${dev.wired_port_device_count ?? 2} MACs on port)`
+                    : "Direct wired bridge port"}
+                </div>
+              ) : null}
             </div>
             <div className="p-2.5 rounded-md bg-[var(--card)] border border-[var(--border)]">
               <div className="text-[var(--muted)] text-[11px]">DHCP Lease Expiry</div>

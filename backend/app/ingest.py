@@ -949,6 +949,189 @@ def _parse_neighbors(
     return by_mac
 
 
+_FDB_SKIP_FLAGS = {"permanent", "self", "local"}
+_WIFI_BRIDGE_PORT_RE = re.compile(
+    r"^(?:phy[^-\s]*-ap\S*|phy[^-\s]*-sta\S*|phy[^-\s]*-mesh\S*|wlan\S*|ath\S*|ra\S*|wl\d\S*|wlp\S*|wifi\d\S*|apcli\S*)$",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_unicast_fdb_mac(mac: str) -> bool:
+    mac_l = (mac or "").strip().lower()
+    if not MAC_RE.fullmatch(mac_l):
+        return False
+    if mac_l in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+        return False
+    # Reject multicast/broadcast MACs (I/G bit = LSB of first octet is 1)
+    first_octet = int(mac_l[:2], 16)
+    return (first_octet & 1) == 0
+
+
+def _is_ignored_bridge_port(
+    port: str,
+    *,
+    master: str = "",
+    wifi_ifaces: set[str] | None = None,
+) -> bool:
+    clean = (port or "").strip()
+    if not clean or not _ETH_PORT_NAME_RE.fullmatch(clean):
+        return True
+    low = clean.lower()
+    if low == "lo" or low.startswith("br-"):
+        return True
+    if master and low == master.strip().lower():
+        return True
+    if wifi_ifaces and low in wifi_ifaces:
+        return True
+    if _WIFI_BRIDGE_PORT_RE.match(clean):
+        return True
+    return False
+
+
+def _parse_bridge_fdb(
+    raw: str | None,
+    structured: list[dict[str, Any]] | None = None,
+    *,
+    wifi_ifaces: Sequence[str] | set[str] | None = None,
+) -> dict[str, str]:
+    """Parse passive bridge FDB output (`bridge fdb show`, `brctl showmacs`, or structured list).
+
+    Returns a mapping ``{normalized_mac: wired_port}`` containing only valid unicast
+    non-permanent/non-self/non-local entries on physical wired bridge ports.
+    """
+    wifi_set = {str(i).strip().lower() for i in (wifi_ifaces or ()) if str(i).strip()}
+    port_map: dict[int, str] = {}
+    brctl_rows: list[tuple[str, str, float | None]] = []
+    by_mac: dict[str, str] = {}
+
+    for raw_line in (raw or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+
+        # Optional sysfs port_no -> ifname header emitted for `brctl showmacs` fallback:
+        # `PORTMAP\t0x1\tlan1`
+        if parts[0].upper() == "PORTMAP" and len(parts) >= 3:
+            try:
+                pno = int(parts[1], 0)
+            except ValueError:
+                continue
+            pname = parts[2].strip()[:32]
+            if pname and _ETH_PORT_NAME_RE.fullmatch(pname):
+                port_map[pno] = pname
+            continue
+
+        # Skip `brctl showmacs` header line: `port no mac addr is local? ageing timer`
+        if parts[0].lower() == "port" and len(parts) >= 2 and parts[1].lower() == "no":
+            continue
+
+        # Format 1: `bridge fdb show` -> `<mac> dev <iface> [vlan <id>] [master <br>] [flags...]`
+        if MAC_RE.fullmatch(parts[0]):
+            mac_l = parts[0].lower()
+            if not _is_valid_unicast_fdb_mac(mac_l):
+                continue
+            port = ""
+            master = ""
+            skip_entry = False
+            idx = 1
+            while idx < len(parts):
+                tok = parts[idx].lower()
+                if tok == "dev" and idx + 1 < len(parts):
+                    port = parts[idx + 1].strip()
+                    idx += 2
+                    continue
+                if tok == "master" and idx + 1 < len(parts):
+                    master = parts[idx + 1].strip()
+                    idx += 2
+                    continue
+                if tok in ("vlan", "dst", "via", "src_vni", "vni", "port", "nhid") and idx + 1 < len(parts):
+                    idx += 2
+                    continue
+                if tok in _FDB_SKIP_FLAGS:
+                    skip_entry = True
+                    break
+                idx += 1
+            if skip_entry or not port:
+                continue
+            if _is_ignored_bridge_port(port, master=master, wifi_ifaces=wifi_set):
+                continue
+            by_mac[mac_l] = port[:32]
+            continue
+
+        # Format 2: `brctl showmacs <bridge>` -> `<port_no_or_name> <mac> <yes|no> [ageing]`
+        if len(parts) >= 3 and MAC_RE.fullmatch(parts[1]):
+            mac_l = parts[1].lower()
+            if not _is_valid_unicast_fdb_mac(mac_l):
+                continue
+            is_local = parts[2].strip().lower()
+            if is_local in ("yes", "true", "1", "local", "permanent", "self"):
+                continue
+            ageing: float | None = None
+            if len(parts) >= 4:
+                try:
+                    ageing = float(parts[3])
+                except ValueError:
+                    ageing = None
+            brctl_rows.append((parts[0].strip(), mac_l, ageing))
+
+    # Resolve `brctl showmacs` rows after collecting all PORTMAP lines
+    brctl_best_age: dict[str, float] = {}
+    for port_tok, mac_l, ageing in brctl_rows:
+        try:
+            pno = int(port_tok, 0)
+            port = port_map.get(pno, f"port{pno}")
+        except ValueError:
+            port = port_tok
+        if _is_ignored_bridge_port(port, wifi_ifaces=wifi_set):
+            continue
+        if ageing is not None and mac_l in brctl_best_age and ageing >= brctl_best_age[mac_l]:
+            continue
+        if ageing is not None:
+            brctl_best_age[mac_l] = ageing
+        by_mac[mac_l] = port[:32]
+
+    if isinstance(structured, list):
+        for item in structured:
+            if not isinstance(item, dict):
+                continue
+            mac_raw = str(item.get("mac") or item.get("lladdr") or "").strip().lower()
+            if not _is_valid_unicast_fdb_mac(mac_raw):
+                continue
+            if (
+                item.get("is_local")
+                or item.get("local")
+                or item.get("permanent")
+                or item.get("self")
+            ):
+                continue
+            raw_flags = item.get("flags") or item.get("state") or []
+            if isinstance(raw_flags, str):
+                flag_tokens = {f.strip().lower() for f in raw_flags.split() if f.strip()}
+            elif isinstance(raw_flags, (list, tuple, set)):
+                flag_tokens = {str(f).strip().lower() for f in raw_flags if str(f).strip()}
+            else:
+                flag_tokens = set()
+            if flag_tokens & _FDB_SKIP_FLAGS:
+                continue
+            port = str(
+                item.get("port")
+                or item.get("wired_port")
+                or item.get("dev")
+                or item.get("iface")
+                or item.get("interface")
+                or ""
+            ).strip()
+            master = str(item.get("master") or "").strip()
+            if _is_ignored_bridge_port(port, master=master, wifi_ifaces=wifi_set):
+                continue
+            by_mac[mac_raw] = port[:32]
+
+    return by_mac
+
+
 def _parse_odhcpd(raw: str) -> list[tuple[str, str]]:
     """Parse /tmp/hosts/odhcpd (hosts lines or odhcpd lease comments) into (hostname, ipv6)."""
     results: list[tuple[str, str]] = []
@@ -1415,11 +1598,17 @@ def ingest_router_telemetry(
                 )
 
     wifi_count = 0
+    current_wifi_ifaces: set[str] = set()
     if payload.get("wifi_raw") is not None or payload.get("wifi_clients") is not None:
         wifi_clients = _parse_wifi_raw(
             payload.get("wifi_raw"),
             payload.get("wifi_clients"),
         )
+        current_wifi_ifaces = {
+            str(c.get("iface") or "").strip().lower()
+            for c in wifi_clients
+            if str(c.get("iface") or "").strip()
+        }
         wifi_count = db.replace_wifi_clients(wifi_clients, updated_at=ts)
         wifi_signal_alerts = evaluate_weak_wifi_signals(
             db,
@@ -1428,6 +1617,16 @@ def ingest_router_telemetry(
             webhook_format=webhook_format,
         )
         alerts_created += len(wifi_signal_alerts)
+
+    wired_ports_mapped = 0
+    if payload.get("bridge_fdb_raw") is not None or payload.get("bridge_fdb") is not None:
+        known_wifi_ifaces = current_wifi_ifaces | db.get_active_wifi_ifaces()
+        fdb_map = _parse_bridge_fdb(
+            payload.get("bridge_fdb_raw"),
+            payload.get("bridge_fdb"),
+            wifi_ifaces=known_wifi_ifaces,
+        )
+        wired_ports_mapped = db.update_wired_ports(fdb_map, updated_at=ts)
 
     wg_count = 0
     if payload.get("wireguard_raw") is not None or payload.get("wireguard_peers") is not None:
@@ -1447,6 +1646,7 @@ def ingest_router_telemetry(
         "neighbors_processed": len(neighbors),
         "new_devices": new_devices,
         "wifi_clients": wifi_count,
+        "wired_ports_mapped": wired_ports_mapped,
         "wireguard_peers": wg_count,
         "alerts_created": alerts_created,
     }

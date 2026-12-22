@@ -63,6 +63,8 @@ export function DeviceRoster({
         (d.ipv6 || "").toLowerCase().includes(q) ||
         d.vendor.toLowerCase().includes(q) ||
         (d.wifi_ssid || "").toLowerCase().includes(q) ||
+        (d.wired_port || "").toLowerCase().includes(q) ||
+        (Boolean(d.wired_port_is_switch) && "switch".includes(q)) ||
         (d.notes || "").toLowerCase().includes(q)
       );
     });
@@ -130,7 +132,7 @@ export function DeviceRoster({
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           type="text"
-          placeholder="Filter name, MAC, IP, SSID, vendor, notes..."
+          placeholder="Filter name, MAC, IP, SSID, port, vendor, notes..."
           className="w-full sm:w-72 text-xs px-3 py-1.5 rounded-md bg-[var(--card)] border border-[var(--border)] text-[var(--fg)] placeholder:text-[var(--muted)] focus:outline-none focus:border-[var(--primary)]"
         />
       </div>
@@ -154,7 +156,7 @@ export function DeviceRoster({
                     onClick={() => toggleSort("device")}
                     className="hover:text-[var(--fg)] cursor-pointer"
                   >
-                    Device &amp; Wi-Fi{sortIndicator("device")}
+                    Device &amp; Link{sortIndicator("device")}
                   </button>
                 </th>
                 <th className="py-2.5 px-3 font-medium">Category</th>
@@ -238,6 +240,25 @@ export function DeviceRoster({
                           >
                             {d.wifi_ssid ? `${d.wifi_ssid} ` : ""}
                             {d.wifi_signal} dBm
+                          </span>
+                        )}
+                        {!d.wifi_iface && d.wifi_signal == null && d.wired_port && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[11px] bg-[var(--bg)] border mono ${
+                              d.wired_port_is_switch
+                                ? "border-[var(--primary)]/40 text-[var(--primary)]"
+                                : "border-[var(--border)] text-[var(--fg)]"
+                            }`}
+                            title={
+                              d.wired_port_is_switch
+                                ? `Wired behind unmanaged switch on ${d.wired_port} (${d.wired_port_device_count ?? 2} devices)`
+                                : `Wired on bridge port ${d.wired_port}`
+                            }
+                          >
+                            {d.wired_port}
+                            {d.wired_port_is_switch && (d.wired_port_device_count ?? 0) > 1
+                              ? ` (switch, ${d.wired_port_device_count} devices)`
+                              : ""}
                           </span>
                         )}
                       </div>

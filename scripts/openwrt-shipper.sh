@@ -206,6 +206,51 @@ collect_eth_ports() {
   done
 }
 
+# Strictly passive kernel bridge FDB read (zero flash writes, no active probes).
+# Prefers `bridge fdb show`, falls back to `brctl showmacs` + sysfs port_no map,
+# and emits empty output if neither tool is installed.
+collect_bridge_fdb() {
+  if command -v bridge >/dev/null 2>&1; then
+    bridge fdb show 2>/dev/null | awk '
+      {
+        for (i = 1; i <= NF; i++) {
+          if ($i == "permanent" || $i == "self" || $i == "local") next
+        }
+        print
+      }
+    ' || true
+  elif command -v brctl >/dev/null 2>&1; then
+    _br="br-lan"
+    if [ ! -d "/sys/class/net/${_br}/brif" ]; then
+      _br=""
+      for _d in /sys/class/net/*/brif; do
+        [ -d "${_d}" ] || continue
+        _br="${_d#/sys/class/net/}"
+        _br="${_br%/brif}"
+        break
+      done
+    fi
+    if [ -n "${_br}" ] && [ -d "/sys/class/net/${_br}/brif" ]; then
+      for _p in /sys/class/net/"${_br}"/brif/*; do
+        [ -e "${_p}" ] || continue
+        _pif="${_p##*/}"
+        _pno=""
+        if [ -r "${_p}/port_no" ]; then
+          _pno="$(cat "${_p}/port_no" 2>/dev/null || true)"
+        fi
+        if [ -n "${_pno}" ]; then
+          printf 'PORTMAP\t%s\t%s\n' "${_pno}" "${_pif}"
+        fi
+      done
+      brctl showmacs "${_br}" 2>/dev/null | awk '
+        NR == 1 && tolower($1) == "port" { next }
+        tolower($3) == "yes" { next }
+        { print }
+      ' || true
+    fi
+  fi
+}
+
 # Strictly passive connected-station reads only (NEVER active Wi-Fi scans).
 collect_wifi() {
   _has_iwinfo=0
@@ -252,6 +297,7 @@ build_telemetry_payload() {
   collect_eth_ports | write_json_field ',' 'eth_ports_raw'
   { if command -v ubus >/dev/null 2>&1; then ubus -t 3 call network.interface.wan status 2>/dev/null || true; fi; } | write_json_field ',' 'wan_status_raw'
   { if command -v ip >/dev/null 2>&1; then ip neigh show 2>/dev/null || true; fi; } | write_json_field ',' 'neighbors_raw'
+  collect_bridge_fdb | write_json_field ',' 'bridge_fdb_raw'
   { if [ -r /tmp/hosts/odhcpd ]; then cat /tmp/hosts/odhcpd 2>/dev/null || true; fi; } | write_json_field ',' 'odhcpd_raw'
   collect_wifi | write_json_field ',' 'wifi_raw'
   # Only emit WireGuard peer rows with preshared key redacted (never transmit interface private keys or PSKs)

@@ -124,6 +124,14 @@ export interface RouterEthPort {
   degraded: boolean;
   degraded_reasons: string[];
   degraded_reason: string;
+  wired_device_count?: number;
+  is_switch?: boolean;
+}
+
+export interface RouterWiredPortSummary {
+  port: string;
+  device_count: number;
+  is_switch: boolean;
 }
 
 export type WanExposure = "public" | "cgnat" | "private" | "unknown";
@@ -248,6 +256,7 @@ export interface RouterStatusPayload {
   has_telemetry: boolean;
   latest: RouterSnapshot | null;
   eth_ports?: RouterEthPort[];
+  wired_ports?: RouterWiredPortSummary[];
   telemetry_age_seconds?: number | null;
   telemetry_stale?: boolean;
   history_24h: RouterHistoryPoint[];
@@ -333,6 +342,9 @@ export interface DeviceSummary {
   wifi_iface: string;
   wifi_ssid: string;
   wifi_signal: number | null;
+  wired_port?: string;
+  wired_port_device_count?: number;
+  wired_port_is_switch?: boolean;
   last_neighbor_at: string;
   discovery_source: string;
   queries_24h: number;
