@@ -19,3 +19,4 @@ Project-specific guide for coding agents working in `openwrt-dashboard`.
 - Keep SQLite schema changes backwards-compatible and update `NETWORK_CONTEXT.md` whenever tables, columns, or anomaly rules change.
 - Always open `data/watchdog.db` read-only (`sqlite3 -readonly`) when inspecting live data outside the backend process.
 - Keep deterministic rules fast and zero-dependency; avoid introducing local LLM runtimes.
+- When finishing a task, always recommend merging/pushing changes with `origin`.
