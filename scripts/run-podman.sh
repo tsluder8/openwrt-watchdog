@@ -94,6 +94,9 @@ podman create \
   -e "WATCHDOG_WAN_PROBE_INTERVAL_SECONDS=${WATCHDOG_WAN_PROBE_INTERVAL_SECONDS:-60}" \
   -e "WATCHDOG_WAN_PROBE_TARGETS=${WATCHDOG_WAN_PROBE_TARGETS:-1.1.1.1:53,9.9.9.9:53}" \
   -e "WATCHDOG_ENABLE_RELEASE_CHECK=${WATCHDOG_ENABLE_RELEASE_CHECK:-0}" \
+  -e "WATCHDOG_ENABLE_MCP=${WATCHDOG_ENABLE_MCP:-0}" \
+  -e "WATCHDOG_MCP_TOKEN=${WATCHDOG_MCP_TOKEN:-}" \
+  -e "WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE=${WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE:-60}" \
   -e "WATCHDOG_SYSLOG_TZ=${WATCHDOG_SYSLOG_TZ:-}" \
   -e "WATCHDOG_INGEST_PORT=8081" \
   -e "WATCHDOG_INGEST_TOKEN=${INGEST_TOKEN}" \
@@ -123,6 +126,9 @@ fi
 echo "==> Running! Dashboard (localhost-only): http://${HTTP_BIND}:${HTTP_PORT}"
 if [[ -n "${WATCHDOG_CORS_ORIGINS:-}" ]]; then
   echo "==> Trusted CORS / Proxy origins:        ${WATCHDOG_CORS_ORIGINS}"
+fi
+if [[ "${WATCHDOG_ENABLE_MCP:-0}" == "1" && -n "${WATCHDOG_MCP_TOKEN:-}" ]]; then
+  echo "==> Read-only MCP endpoint:              http://${HTTP_BIND}:${HTTP_PORT}/mcp (bearer token required)"
 fi
 echo "==> Authenticated OpenWrt Ingest API:    http://<HOST_LAN_IP>:${INGEST_PORT}/api/ingest/{leases,telemetry}"
 echo "==> Ingest token stored at (0600):       $TOKEN_FILE"

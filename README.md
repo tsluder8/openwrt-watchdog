@@ -93,6 +93,9 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_WAN_PROBE_INTERVAL_SECONDS` | `60` | Interval in seconds between host-side WAN probe sweeps (minimum `10`). |
 | `WATCHDOG_WAN_PROBE_TARGETS` | `1.1.1.1:53,9.9.9.9:53` | Comma-separated `host:port` TCP targets probed from the Watchdog host. |
 | `WATCHDOG_ENABLE_RELEASE_CHECK` | `0` | Opt-in host-side OpenWrt release / EOL support check against `downloads.openwrt.org` (cached 24h in memory; makes zero external requests when disabled). |
+| `WATCHDOG_ENABLE_MCP` | `0` | Opt-in read-only MCP JSON-RPC / Streamable HTTP endpoint at `/mcp` (`1` to enable; fails closed with `404` unless a dedicated `WATCHDOG_MCP_TOKEN` is also set). |
+| `WATCHDOG_MCP_TOKEN` | *(empty)* | Dedicated bearer secret required for `/mcp` (`Authorization: Bearer <token>`). Must differ from `WATCHDOG_ADMIN_TOKEN` and `WATCHDOG_INGEST_TOKEN`; browser session cookies are strictly rejected. |
+| `WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE` | `60` | Per-IP sliding-window request limit for `/mcp` (returns HTTP `429` with `Retry-After` when exceeded). |
 | `WATCHDOG_SYSLOG_TZ` | *(empty)* | Optional IANA timezone (e.g. `America/Denver`) for parsing RFC 3164 syslog timestamps; when unset, RFC 5424 ISO timestamps are parsed and RFC 3164 lines use collector UTC ingest time. |
 | `WATCHDOG_HTTP_PORT` / `WATCHDOG_INGEST_PORT` / `WATCHDOG_SYSLOG_PORT` | `8080` / `8081` / `5514` | Override host port mappings in `scripts/run-podman.sh`. |
 
@@ -173,6 +176,35 @@ Every alert, device profile, DNS log entry, and filtered log slice includes an *
 3. The handler rewrites container paths (`/app/...`) to your host checkout, passes the sanitized prompt (with untrusted LAN telemetry isolated inside `<untrusted_network_data>` tags) to your agent (`WATCHDOG_AGENT_CMD`, default `agy -i`) in a terminal (`xdg-terminal-exec`, `ghostty`, or `alacritty`), and directs the agent to query `data/watchdog.db` strictly with `sqlite3 -readonly`.
 
 Optional handler environment variables: `WATCHDOG_AGENT_CMD` (default `agy`), `WATCHDOG_API_BASE_URL` (default `http://127.0.0.1:8080`), and `WATCHDOG_ADMIN_TOKEN` (when admin auth is enabled).
+
+### Opt-In Read-Only MCP Endpoint (`/mcp`)
+For AI assistants that do not have direct local `sqlite3` access (for example, remote clients over your private Tailscale tailnet), Watchdog includes a **disabled-by-default**, strictly read-only Model Context Protocol (MCP) JSON-RPC 2.0 / Streamable HTTP endpoint at `POST /mcp`:
+
+- **Fail-closed & dedicated bearer auth:** Returns `404` unless both `WATCHDOG_ENABLE_MCP=1` and a dedicated `WATCHDOG_MCP_TOKEN` (distinct from `WATCHDOG_ADMIN_TOKEN` and `WATCHDOG_INGEST_TOKEN`) are configured. Only `Authorization: Bearer <WATCHDOG_MCP_TOKEN>` is accepted (constant-time comparison); browser session cookies are strictly rejected.
+- **Rate limiting & audit logging:** Enforces a per-IP sliding-window limit (`WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE`, default `60` req/min → `429`) and emits structured JSON audit logs (`app.mcp.audit`) for every RPC/tool call without logging bearer tokens.
+- **Read-only tools & prompt-injection isolation:** Exposes 8 read-only tools — `overview`, `list_alerts`, `list_devices`, `get_device_detail`, `dns_analytics`, `query_dns_logs`, `router_status`, and `wan_probes` — with untrusted LAN strings sanitized and wrapped inside `<untrusted_network_data>` boundaries consistent with `backend/app/explain.py`. Zero mutation tools exist.
+
+Enable in Podman:
+```bash
+WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" \
+WATCHDOG_ENABLE_MCP=1 \
+WATCHDOG_MCP_TOKEN="<dedicated-32-byte-secret>" \
+./scripts/run-podman.sh
+```
+
+Example MCP client configuration (local or over Tailscale Serve):
+```json
+{
+  "mcpServers": {
+    "openwrt-watchdog": {
+      "url": "https://watchdog-host.tail12345.ts.net/mcp",
+      "headers": {
+        "Authorization": "Bearer <WATCHDOG_MCP_TOKEN>"
+      }
+    }
+  }
+}
+```
 
 ---
 
