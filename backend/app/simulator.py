@@ -182,7 +182,7 @@ def run_simulation(db: WatchdogDB) -> dict[str, Any]:
     suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=4))
     for idx in range(12):
         qid += 1
-        dom = f"telemetry-{idx}-{suffix}.smarttv-metrics.net"
+        dom = f"telemetry-{suffix}.smarttv-metrics-{idx}.net"
         lines.append(
             f"<30>Dec 21 19:45:01 OpenWrt dnsmasq[1234]: {qid} 192.168.1.44/49100 query[A] {dom} from 192.168.1.44"
         )

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -12,7 +13,15 @@ from typing import TYPE_CHECKING, Any
 
 from app.baselines import compute_spike_threshold, compute_z_score
 from app.db import WatchdogDB, utc_now_iso
-from app.enrichment import analyze_domain
+from app.domain_heuristics import (
+    assess_suspicious_domain,
+    is_benign_infra_domain,
+    is_local_or_reverse_domain,
+    is_tunneling_parent_exempt,
+    is_tunneling_subdomain,
+    summarize_new_domain_burst,
+)
+from app.enrichment import analyze_domain, is_randomized_mac
 
 if TYPE_CHECKING:
     from app.wan_probe import WanOutageTracker
@@ -35,6 +44,7 @@ _WEBHOOK_EXECUTOR = ThreadPoolExecutor(
 
 NEW_DOMAIN_BURST_THRESHOLD = 10
 NEW_DOMAIN_BURST_SUSPICIOUS = 25
+NEW_DOMAIN_BURST_WARMUP_MINUTES = 60
 QUERY_SPIKE_FLOOR = 60
 QUERY_SPIKE_MULTIPLIER = 4.0
 NXDOMAIN_BURST_THRESHOLD = 15
@@ -352,16 +362,34 @@ def send_test_webhook(
 
 
 def _is_tunneling_subdomain(domain: str, apex: str) -> bool:
-    if not apex or domain == apex or not domain.endswith("." + apex):
-        return False
-    prefix = domain[: -(len(apex) + 1)]
-    if not prefix:
-        return False
-    if prefix.count(".") >= 1 and len(prefix) >= 12:
-        return True
-    if len(prefix) >= 22:
-        return True
-    return False
+    return is_tunneling_subdomain(domain, apex)
+
+
+def _client_burst_context(
+    db: WatchdogDB,
+    client_mac: str | None,
+    client_ip: str | None,
+    ts_iso: str,
+) -> tuple[bool, bool]:
+    """Return ``(is_ephemeral_identity, is_newly_seen)`` for new_domain_burst."""
+    is_ephemeral_identity = (not client_mac) or is_randomized_mac(client_mac)
+    if not client_mac:
+        return is_ephemeral_identity, True
+    dev = db.get_device(client_mac)
+    if not dev:
+        return is_ephemeral_identity, True
+    first_seen = str(dev.get("first_seen") or "")
+    if not first_seen:
+        return is_ephemeral_identity, True
+    try:
+        dt_now = datetime.fromisoformat(ts_iso)
+        dt_first = datetime.fromisoformat(first_seen)
+        is_newly_seen = (dt_now - dt_first) < timedelta(
+            minutes=NEW_DOMAIN_BURST_WARMUP_MINUTES
+        )
+    except ValueError:
+        is_newly_seen = False
+    return is_ephemeral_identity, is_newly_seen
 
 
 def evaluate_new_device(
@@ -585,16 +613,11 @@ def evaluate_dns_query(
             _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
     # Rule D: Suspicious TLD or high-entropy DGA-like domain
-    if (analysis["is_high_risk_tld"] or analysis["is_high_entropy"]) and not db.is_muted(
+    suspicious_eval = assess_suspicious_domain(domain, base_analysis=analysis)
+    if suspicious_eval["should_alert"] and not db.is_muted(
         rule_id="suspicious_domain", client_mac=client_mac, domain=domain
     ):
-        reasons: list[str] = []
-        if analysis["is_high_risk_tld"]:
-            reasons.append(f"uncommon/high-risk TLD (.{analysis['tld']})")
-        if analysis["is_high_entropy"]:
-            reasons.append(
-                f"high-entropy label ({analysis['entropy']} bits, len {len(str(analysis['longest_label']))})"
-            )
+        reasons = list(suspicious_eval["reasons"])
         alert, is_new = db.create_or_rollup_alert(
             severity="suspicious",
             rule_id="suspicious_domain",
@@ -609,7 +632,7 @@ def evaluate_dns_query(
             evidence={
                 "domain": domain,
                 "query_type": query_row.get("query_type"),
-                "analysis": analysis,
+                "analysis": suspicious_eval["analysis"],
                 "query_id": query_row.get("id"),
                 "raw_line": query_row.get("raw_line"),
             },
@@ -619,32 +642,65 @@ def evaluate_dns_query(
         if is_new:
             _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
-    # Rule E: Burst of newly seen domains within 10 minutes
-    if is_new_domain and client_key and not db.is_muted(
-        rule_id="new_domain_burst", client_mac=client_mac, domain=domain
+    # Rule E: Burst of newly seen non-benign registrable parent domains within 10 minutes
+    if (
+        is_new_domain
+        and client_key
+        and not is_local_or_reverse_domain(domain)
+        and not is_benign_infra_domain(domain)
+        and not db.is_muted(
+            rule_id="new_domain_burst", client_mac=client_mac, domain=domain
+        )
     ):
         ten_min_ago = _minutes_ago_iso(ts, 10)
         recent_new = db.get_recent_new_domains(client_key, ten_min_ago)
-        if len(recent_new) >= new_dom_threshold:
+        burst = summarize_new_domain_burst(recent_new)
+        non_benign_count = len(burst["non_benign_parents"])
+        risky_count = len(burst["risky_parents"])
+        is_ephemeral_identity, is_newly_seen = _client_burst_context(
+            db, client_mac, client_ip, ts
+        )
+        lacks_baseline = is_ephemeral_identity or is_newly_seen
+        effective_threshold = (
+            math.ceil(new_dom_threshold * 1.5)
+            if is_ephemeral_identity
+            else new_dom_threshold
+        )
+        if non_benign_count >= effective_threshold:
+            is_risk_corroborated = (
+                non_benign_count >= new_dom_suspicious and risky_count >= 2
+            )
+            is_established_extreme = (
+                (not lacks_baseline)
+                and non_benign_count >= new_dom_suspicious
+                and (risky_count >= 1 or non_benign_count >= new_dom_suspicious * 2)
+            )
             severity = (
                 "suspicious"
-                if len(recent_new) >= new_dom_suspicious
+                if (is_risk_corroborated or is_established_extreme)
                 else "worth_a_look"
             )
             alert, is_new = db.create_or_rollup_alert(
                 severity=severity,
                 rule_id="new_domain_burst",
-                title=f"{label} queried {len(recent_new)} newly seen domains in 10 min",
+                title=f"{label} queried {non_benign_count} newly seen parent domains in 10 min",
                 summary=(
-                    f"Device {label} ({client_ip}) contacted {len(recent_new)} previously unseen "
-                    "domains in a 10-minute window. Often caused by telemetry bursts, new apps, or scanning."
+                    f"Device {label} ({client_ip}) contacted {non_benign_count} previously unseen "
+                    f"non-infrastructure parent domains ({burst['raw_count']} raw hostnames) in a "
+                    "10-minute window. Often caused by telemetry bursts, new apps, or scanning."
                 ),
                 client_mac=client_mac,
                 client_ip=client_ip,
                 evidence={
-                    "new_domain_count": len(recent_new),
+                    "new_domain_count": non_benign_count,
+                    "unique_parent_count": len(burst["unique_parents"]),
+                    "non_benign_parent_count": non_benign_count,
+                    "raw_new_domain_count": burst["raw_count"],
+                    "risky_parent_count": risky_count,
+                    "lacks_baseline": lacks_baseline,
                     "domain_tag": analysis.get("tag") or "",
-                    "sample_domains": recent_new[:20],
+                    "sample_parents": burst["non_benign_parents"][:20],
+                    "sample_domains": burst["sample_non_benign_domains"][:20],
                     "window_minutes": 10,
                 },
                 created_at=ts,
@@ -711,10 +767,10 @@ def evaluate_dns_query(
         rule_id="dns_tunneling", client_mac=client_mac, domain=domain
     ):
         tunnel_triggered = False
-        is_exempt = bool(analysis.get("is_entropy_exempt", False)) or domain.endswith(
-            (".arpa", ".local")
-        )
         apex = str(analysis.get("apex_domain") or extract_apex_domain(domain))
+        is_exempt = bool(analysis.get("is_entropy_exempt", False)) or is_tunneling_parent_exempt(
+            domain, apex
+        )
 
         if (
             is_new_domain
@@ -724,7 +780,12 @@ def evaluate_dns_query(
         ):
             ten_min_ago = _minutes_ago_iso(ts, 10)
             recent_subs = db.get_recent_subdomains(client_key, apex, ten_min_ago)
-            deep_subs = [s for s in recent_subs if _is_tunneling_subdomain(s, apex)]
+            deep_subs = [
+                s
+                for s in recent_subs
+                if not is_tunneling_parent_exempt(s, apex)
+                and _is_tunneling_subdomain(s, apex)
+            ]
             if len(deep_subs) >= tunnel_subdomains:
                 tunnel_triggered = True
                 alert, is_new = db.create_or_rollup_alert(
@@ -750,7 +811,7 @@ def evaluate_dns_query(
                 if is_new:
                     _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
-        if not tunnel_triggered and query_type in ("TXT", "NULL"):
+        if not tunnel_triggered and not is_exempt and query_type in ("TXT", "NULL"):
             five_min_ago = _minutes_ago_iso(ts, 5)
             txt_count = db.count_recent_qtype(
                 client_mac=client_mac,
