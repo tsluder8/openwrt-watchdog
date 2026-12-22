@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import urllib.error
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -10,6 +13,9 @@ from app.db import WatchdogDB
 from app.enrichment import analyze_domain
 
 logger = logging.getLogger(__name__)
+_WEBHOOK_EXECUTOR = ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="watchdog-webhook"
+)
 
 NEW_DOMAIN_BURST_THRESHOLD = 10
 NEW_DOMAIN_BURST_SUSPICIOUS = 25
@@ -36,28 +42,49 @@ def _device_label(db: WatchdogDB, client_mac: str | None, client_ip: str | None)
     return client_ip or "unknown-client"
 
 
-def _maybe_notify_webhook(webhook_url: str, alert: dict[str, Any]) -> None:
-    if not webhook_url or alert.get("severity") not in ("suspicious", "worth_a_look"):
-        return
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, f"Webhook redirect blocked ({code})", headers, fp
+        )
+
+
+_WEBHOOK_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _send_webhook_sync(webhook_url: str, payload: bytes) -> None:
     try:
-        payload = json.dumps(
-            {
-                "id": alert["id"],
-                "severity": alert["severity"],
-                "rule_id": alert["rule_id"],
-                "title": alert["title"],
-                "summary": alert["summary"],
-            }
-        ).encode("utf-8")
         req = urllib.request.Request(
             webhook_url,
             data=payload,
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        urllib.request.urlopen(req, timeout=3)
+        _WEBHOOK_OPENER.open(req, timeout=3)
     except Exception:
         logger.debug("Optional webhook notification failed", exc_info=True)
+
+
+def _maybe_notify_webhook(webhook_url: str, alert: dict[str, Any]) -> None:
+    if not webhook_url or alert.get("severity") not in ("suspicious", "worth_a_look"):
+        return
+    parsed = urllib.parse.urlparse(webhook_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        logger.warning("Ignoring webhook URL with disallowed scheme: %s", parsed.scheme)
+        return
+    payload = json.dumps(
+        {
+            "id": alert["id"],
+            "severity": alert["severity"],
+            "rule_id": alert["rule_id"],
+            "title": alert["title"],
+            "summary": alert["summary"],
+        }
+    ).encode("utf-8")
+    try:
+        _WEBHOOK_EXECUTOR.submit(_send_webhook_sync, webhook_url, payload)
+    except Exception:
+        logger.debug("Failed to enqueue webhook notification", exc_info=True)
 
 
 def evaluate_new_device(

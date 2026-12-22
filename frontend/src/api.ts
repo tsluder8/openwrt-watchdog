@@ -110,7 +110,10 @@ export interface LogFilters {
 
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "X-Requested-With": "fetch",
+    },
     ...init,
   });
   if (!res.ok) {

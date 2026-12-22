@@ -179,6 +179,24 @@ class WatchdogDB:
         ts = seen_at or utc_now_iso()
         clean_host = "" if hostname in ("*", "-", "") else hostname.strip()
         with self._lock:
+            if ip:
+                stale_holders = self._conn.execute(
+                    "SELECT mac FROM devices WHERE ip = ? AND mac != ?",
+                    (ip, mac_norm),
+                ).fetchall()
+                for holder in stale_holders:
+                    old_mac = str(holder["mac"])
+                    self._conn.execute(
+                        "UPDATE devices SET ip = '' WHERE mac = ?", (old_mac,)
+                    )
+                    self.record_device_event(
+                        old_mac,
+                        "ip_released",
+                        ip,
+                        f"Reassigned to {mac_norm}",
+                        ts,
+                    )
+
             existing = self._conn.execute(
                 "SELECT * FROM devices WHERE mac = ?", (mac_norm,)
             ).fetchone()
@@ -593,21 +611,60 @@ class WatchdogDB:
                 ).fetchone()
 
             if existing is not None:
+                try:
+                    prev_evidence = json.loads(existing["evidence_json"] or "{}")
+                except json.JSONDecodeError:
+                    prev_evidence = {}
+                if not isinstance(prev_evidence, dict):
+                    prev_evidence = {}
+
+                seen_domains: list[str] = []
+                for cand in prev_evidence.get("seen_domains") or []:
+                    if isinstance(cand, str) and cand and cand not in seen_domains:
+                        seen_domains.append(cand)
+                for key in ("first_domain", "domain", "latest_domain"):
+                    val = prev_evidence.get(key)
+                    if isinstance(val, str) and val and val not in seen_domains:
+                        seen_domains.append(val)
+
+                new_ev = dict(evidence or {})
+                has_unseen_domain = False
+                for key in ("domain", "latest_domain"):
+                    val = new_ev.get(key)
+                    if isinstance(val, str) and val and val not in seen_domains:
+                        has_unseen_domain = True
+                        if len(seen_domains) < 25:
+                            seen_domains.append(val)
+
+                if seen_domains:
+                    new_ev["seen_domains"] = seen_domains
+                    new_ev.setdefault("first_domain", seen_domains[0])
+
+                sev_rank = {"normal": 0, "worth_a_look": 1, "suspicious": 2}
+                merged_severity = (
+                    severity
+                    if sev_rank.get(severity, 0) > sev_rank.get(existing["severity"], 0)
+                    else existing["severity"]
+                )
+                merged_evidence_str = json.dumps(new_ev, sort_keys=True)
+
                 self._conn.execute(
                     """
                     UPDATE alerts
                     SET hit_count = hit_count + 1,
                         last_seen_at = ?,
+                        severity = ?,
                         summary = ?,
                         evidence_json = ?
                     WHERE id = ?
                     """,
-                    (ts, summary, evidence_str, existing["id"]),
+                    (ts, merged_severity, summary, merged_evidence_str, existing["id"]),
                 )
                 row = self._conn.execute(
                     "SELECT * FROM alerts WHERE id = ?", (existing["id"],)
                 ).fetchone()
-                return self._hydrate_alert(row), False
+                should_notify = rule_id == "suspicious_domain" and has_unseen_domain
+                return self._hydrate_alert(row), should_notify
 
             cur = self._conn.execute(
                 """
@@ -889,36 +946,63 @@ class WatchdogDB:
                 }
             )
 
+        start_epoch = start.timestamp()
+        bucket_secs = (total_minutes * 60.0) / bucket_count
+
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT timestamp, action, rcode FROM dns_queries
+                SELECT
+                    CAST((CAST(strftime('%s', timestamp) AS REAL) - ?) / ? AS INTEGER) AS bucket_idx,
+                    SUM(
+                        CASE
+                            WHEN UPPER(rcode) IN ('NXDOMAIN', 'SERVFAIL', 'REFUSED') THEN 1
+                            ELSE 0
+                        END
+                    ) AS error_cnt,
+                    SUM(
+                        CASE
+                            WHEN UPPER(rcode) NOT IN ('NXDOMAIN', 'SERVFAIL', 'REFUSED')
+                                 AND (LOWER(action) = 'blocked' OR UPPER(rcode) = 'BLOCKED')
+                            THEN 1
+                            ELSE 0
+                        END
+                    ) AS blocked_cnt,
+                    SUM(
+                        CASE
+                            WHEN UPPER(rcode) NOT IN ('NXDOMAIN', 'SERVFAIL', 'REFUSED')
+                                 AND NOT (LOWER(action) = 'blocked' OR UPPER(rcode) = 'BLOCKED')
+                                 AND LOWER(action) = 'cached'
+                            THEN 1
+                            ELSE 0
+                        END
+                    ) AS cached_cnt,
+                    SUM(
+                        CASE
+                            WHEN UPPER(rcode) NOT IN ('NXDOMAIN', 'SERVFAIL', 'REFUSED')
+                                 AND NOT (LOWER(action) = 'blocked' OR UPPER(rcode) = 'BLOCKED')
+                                 AND LOWER(action) != 'cached'
+                            THEN 1
+                            ELSE 0
+                        END
+                    ) AS forwarded_cnt
+                FROM dns_queries
                 WHERE timestamp >= ?
-                ORDER BY timestamp ASC
+                  AND strftime('%s', timestamp) IS NOT NULL
+                GROUP BY bucket_idx
                 """,
-                (start.isoformat(),),
+                (start_epoch, bucket_secs, start.isoformat()),
             ).fetchall()
 
-        total_secs = total_minutes * 60
         for r in rows:
-            try:
-                ts = datetime.fromisoformat(r["timestamp"])
-            except ValueError:
+            raw_idx = r["bucket_idx"]
+            if raw_idx is None or int(raw_idx) < 0:
                 continue
-            delta = (ts - start).total_seconds()
-            if delta < 0:
-                continue
-            idx = min(int((delta / total_secs) * bucket_count), bucket_count - 1)
-            rcode = (r["rcode"] or "").upper()
-            action = (r["action"] or "").lower()
-            if rcode in ("NXDOMAIN", "SERVFAIL", "REFUSED"):
-                buckets[idx]["error"] += 1
-            elif action == "blocked" or rcode == "BLOCKED":
-                buckets[idx]["blocked"] += 1
-            elif action == "cached":
-                buckets[idx]["cached"] += 1
-            else:
-                buckets[idx]["forwarded"] += 1
+            idx = min(int(raw_idx), bucket_count - 1)
+            buckets[idx]["error"] += int(r["error_cnt"] or 0)
+            buckets[idx]["blocked"] += int(r["blocked_cnt"] or 0)
+            buckets[idx]["cached"] += int(r["cached_cnt"] or 0)
+            buckets[idx]["forwarded"] += int(r["forwarded_cnt"] or 0)
         return buckets
 
     def get_overview(self) -> dict[str, Any]:
@@ -1013,6 +1097,21 @@ class WatchdogDB:
                 "DELETE FROM dns_queries WHERE timestamp < ?", (cutoff,)
             )
             deleted = cur.rowcount
-            if deleted > 0:
+            extra_deleted = 0
+            extra_deleted += self._conn.execute(
+                "DELETE FROM device_domains WHERE last_seen < ?", (cutoff,)
+            ).rowcount
+            extra_deleted += self._conn.execute(
+                "DELETE FROM device_events WHERE created_at < ?", (cutoff,)
+            ).rowcount
+            extra_deleted += self._conn.execute(
+                "DELETE FROM alerts WHERE status = 'acknowledged' AND last_seen_at < ?",
+                (cutoff,),
+            ).rowcount
+            extra_deleted += self._conn.execute(
+                "DELETE FROM mute_rules WHERE expires_at IS NOT NULL AND expires_at < ?",
+                (cutoff,),
+            ).rowcount
+            if deleted > 0 or extra_deleted > 0:
                 self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
             return deleted

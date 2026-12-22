@@ -30,6 +30,10 @@ export function ExplainModal({ payload, onClose, onNotify }: Props) {
   };
 
   const launchAgent = () => {
+    if (!payload.uri.startsWith("openwrt-explain://")) {
+      onNotify("Blocked invalid agent URI scheme");
+      return;
+    }
     window.location.href = payload.uri;
     onNotify("Triggered Omarchy agent URI handler");
   };

@@ -12,8 +12,9 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra` ov
 - `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, local domain tagging, Shannon entropy.
 - `backend/app/rules.py` — Deterministic anomaly detection rules + mute/allowlist checks + optional webhook.
 - `backend/app/explain.py` — Generates Markdown investigation prompts & `openwrt-explain://` URIs (alerts, devices, logs, filtered slices).
-- `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP simulator (`POST /api/simulate`).
-- `backend/app/main.py` — FastAPI REST API + static React frontend hosting (`:8080`).
+- `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP simulator (`POST /api/simulate`, disabled by default in Podman via `WATCHDOG_ENABLE_SIMULATOR=0`).
+- `backend/app/security.py` — Constant-time bearer token verification and IP/CIDR allowlist enforcement.
+- `backend/app/main.py` — Localhost-bound FastAPI REST API + static React frontend hosting (`127.0.0.1:8080`) and dedicated token-authenticated LAN ingest server (`:8081`).
 
 ---
 
@@ -35,12 +36,12 @@ Known LAN devices keyed by normalized lowercase MAC address (`aa:bb:cc:dd:ee:ff`
 | `trusted` | INTEGER | `0` = unverified, `1` = trusted |
 
 ### `device_events`
-Lifecycle & presence history (`joined`, `ip_changed`, `hostname_changed`).
+Lifecycle & presence history (`joined`, `ip_changed`, `ip_released`, `hostname_changed`).
 | Column | Type | Description |
 |---|---|---|
 | `id` | INTEGER PK | Auto-increment ID |
 | `mac` | TEXT | Device MAC |
-| `event_type` | TEXT | `joined`, `ip_changed`, `hostname_changed` |
+| `event_type` | TEXT | `joined`, `ip_changed`, `ip_released`, `hostname_changed` |
 | `old_value` / `new_value` | TEXT | Before/after values |
 | `created_at` | TEXT | ISO-8601 UTC timestamp |
 

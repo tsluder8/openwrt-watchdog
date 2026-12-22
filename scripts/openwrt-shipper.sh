@@ -1,28 +1,51 @@
 #!/bin/sh
 # OpenWrt helper script: enables dnsmasq log-queries=extra, forwards syslog to your
-# ThinkPad Watchdog container, and ships /tmp/dhcp.leases.
+# ThinkPad Watchdog container, and ships /tmp/dhcp.leases with bearer-token auth.
 #
 # Usage on OpenWrt:
-#   WATCHDOG_HOST=192.168.1.20 sh openwrt-shipper.sh --setup
-#   WATCHDOG_HOST=192.168.1.20 sh openwrt-shipper.sh --push-leases
+#   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --setup
+#   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --push-leases
+#
+# Tip: store secrets in /root/.watchdog-env (chmod 600) so cron does not expose
+# WATCHDOG_INGEST_TOKEN in crontab or process lists.
 
 set -eu
 
+if [ -f /root/.watchdog-env ]; then
+  # shellcheck disable=SC1091
+  . /root/.watchdog-env
+fi
+
 WATCHDOG_HOST="${WATCHDOG_HOST:-192.168.1.20}"
-WATCHDOG_HTTP_PORT="${WATCHDOG_HTTP_PORT:-8080}"
+WATCHDOG_INGEST_PORT="${WATCHDOG_INGEST_PORT:-8081}"
 WATCHDOG_SYSLOG_PORT="${WATCHDOG_SYSLOG_PORT:-5514}"
+WATCHDOG_INGEST_TOKEN="${WATCHDOG_INGEST_TOKEN:-}"
 
 push_leases() {
   if [ ! -f /tmp/dhcp.leases ]; then
     echo "No /tmp/dhcp.leases found" >&2
     exit 1
   fi
-  # JSON-escape newlines minimally using awk so no jq/python is required on OpenWrt
-  PAYLOAD="$(awk '{gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "%s\\n", $0}' /tmp/dhcp.leases)"
+  if [ -z "${WATCHDOG_INGEST_TOKEN}" ]; then
+    echo "ERROR: WATCHDOG_INGEST_TOKEN is required (copy from data/.ingest_token on the host)" >&2
+    exit 1
+  fi
+  # JSON-escape backslashes, quotes, and control chars into a 0600 temp file (avoids ARG_MAX / ps exposure)
+  umask 077
+  TMP_PAYLOAD="$(mktemp /tmp/watchdog-leases.XXXXXX)"
+  trap 'rm -f "$TMP_PAYLOAD"' EXIT INT TERM
+  {
+    printf '{"content":"'
+    awk '{gsub(/[\001-\037]/," "); gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "%s\\n", $0}' /tmp/dhcp.leases
+    printf '"}'
+  } > "$TMP_PAYLOAD"
   wget -q -O - --timeout=5 \
     --header="Content-Type: application/json" \
-    --post-data="{\"content\":\"${PAYLOAD}\"}" \
-    "http://${WATCHDOG_HOST}:${WATCHDOG_HTTP_PORT}/api/ingest/leases"
+    --header="Authorization: Bearer ${WATCHDOG_INGEST_TOKEN}" \
+    --post-file="${TMP_PAYLOAD}" \
+    "http://${WATCHDOG_HOST}:${WATCHDOG_INGEST_PORT}/api/ingest/leases"
+  rm -f "$TMP_PAYLOAD"
+  trap - EXIT INT TERM
   echo ""
 }
 
@@ -48,15 +71,19 @@ setup_openwrt() {
 
   echo "==> Pushing initial /tmp/dhcp.leases..."
   push_leases
-  echo "==> Done! Add a cron entry to sync DHCP leases every 5 minutes:"
-  echo "*/5 * * * * WATCHDOG_HOST=${WATCHDOG_HOST} /root/openwrt-shipper.sh --push-leases >/dev/null 2>&1"
+  echo "==> Done! Save credentials in /root/.watchdog-env (chmod 600):"
+  echo "    WATCHDOG_HOST=${WATCHDOG_HOST}"
+  echo "    WATCHDOG_INGEST_PORT=${WATCHDOG_INGEST_PORT}"
+  echo "    WATCHDOG_INGEST_TOKEN=<token from data/.ingest_token>"
+  echo "==> Then add a cron entry to sync DHCP leases every 5 minutes:"
+  echo "    */5 * * * * /root/openwrt-shipper.sh --push-leases >/dev/null 2>&1"
 }
 
 case "${1:-}" in
   --setup) setup_openwrt ;;
   --push-leases) push_leases ;;
   *)
-    echo "Usage: WATCHDOG_HOST=<thinkpad-ip> $0 [--setup | --push-leases]"
+    echo "Usage: WATCHDOG_HOST=<thinkpad-ip> WATCHDOG_INGEST_TOKEN=<token> $0 [--setup | --push-leases]"
     exit 1
     ;;
 esac

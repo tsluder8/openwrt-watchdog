@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 from app.db import WatchdogDB, utc_now_iso
 from app.enrichment import analyze_domain, infer_default_category, lookup_oui_vendor
 from app.rules import evaluate_dns_query, evaluate_new_device
+from app.security import IPNetwork, is_ip_allowed
 
 logger = logging.getLogger(__name__)
+
+MAX_SYSLOG_DATAGRAM_BYTES = 8192
+MAX_SYSLOG_LINE_CHARS = 2048
+MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
 
 # Optional `log-queries=extra` prefix: `<query_id> <client_ip>/<client_port>`
 EXTRA_PREFIX = r"(?:(?P<qid>\d+)\s+(?P<extra_ip>[0-9a-fA-F:.]+)/(?P<extra_port>\d+)\s+)?"
@@ -59,7 +65,7 @@ def _infer_rcode(action: str, reply: str) -> str:
 
 
 def parse_dnsmasq_line(line: str) -> ParsedDnsLine | None:
-    raw = line.strip()
+    raw = line.strip()[:MAX_SYSLOG_LINE_CHARS]
     if not raw or "dnsmasq" not in raw:
         return None
 
@@ -125,12 +131,18 @@ def parse_dhcp_leases(content: str) -> list[dict[str, str]]:
         if len(parts) < 4:
             continue
         expiry, mac, ip, hostname = parts[0], parts[1], parts[2], parts[3]
+        if not MAC_RE.fullmatch(mac):
+            continue
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            continue
         leases.append(
             {
                 "expiry": expiry,
                 "mac": mac.lower(),
                 "ip": ip,
-                "hostname": "" if hostname == "*" else hostname,
+                "hostname": "" if hostname == "*" else hostname[:120],
             }
         )
     return leases
@@ -208,15 +220,41 @@ def ingest_syslog_lines(
 
 
 class SyslogUDPProtocol(asyncio.DatagramProtocol):
-    def __init__(self, db: WatchdogDB, webhook_url: str = "") -> None:
+    def __init__(
+        self,
+        db: WatchdogDB,
+        webhook_url: str = "",
+        allowed_networks: Sequence[IPNetwork] = (),
+        queue: asyncio.Queue[list[str]] | None = None,
+    ) -> None:
         self.db = db
         self.webhook_url = webhook_url
+        self.allowed_networks = tuple(allowed_networks)
+        self.queue = queue
+        self._dropped_count = 0
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        if self.allowed_networks and not is_ip_allowed(addr[0], self.allowed_networks):
+            logger.debug("Dropped unauthorized syslog UDP datagram from %s", addr[0])
+            return
         try:
-            text = data.decode("utf-8", errors="replace")
-            lines = [ln for ln in text.splitlines() if ln.strip()]
-            if lines:
+            text = data[:MAX_SYSLOG_DATAGRAM_BYTES].decode("utf-8", errors="replace")
+            lines = [
+                ln[:MAX_SYSLOG_LINE_CHARS] for ln in text.splitlines() if ln.strip()
+            ]
+            if not lines:
+                return
+            if self.queue is not None:
+                try:
+                    self.queue.put_nowait(lines)
+                except asyncio.QueueFull:
+                    self._dropped_count += 1
+                    if self._dropped_count == 1 or self._dropped_count % 100 == 0:
+                        logger.warning(
+                            "Syslog ingest queue full; dropped %d datagrams",
+                            self._dropped_count,
+                        )
+            else:
                 ingest_syslog_lines(self.db, lines, webhook_url=self.webhook_url)
         except Exception:
             logger.exception("Failed to process syslog UDP datagram from %s", addr)

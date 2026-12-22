@@ -17,6 +17,14 @@ class Settings:
     api_base_url: str
     webhook_url: str
     prune_interval_seconds: int = 6 * 3600
+    ingest_host: str = "0.0.0.0"
+    ingest_port: int = 0
+    ingest_token: str = ""
+    admin_token: str = ""
+    allowed_ingest_ips: tuple[str, ...] = ()
+    cors_origins: tuple[str, ...] = ()
+    enable_simulator: bool = True
+    allow_unauthenticated_ingest: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -28,6 +36,14 @@ class Settings:
         )
         default_db = repo_root / "data" / "watchdog.db"
         default_dist = repo_root / "frontend" / "dist"
+        raw_allowed = os.environ.get("WATCHDOG_ALLOWED_INGEST_IPS", "")
+        allowed_ips = tuple(
+            item.strip() for item in raw_allowed.split(",") if item.strip()
+        )
+        raw_cors = os.environ.get("WATCHDOG_CORS_ORIGINS", "")
+        cors_origins = tuple(
+            item.strip().rstrip("/") for item in raw_cors.split(",") if item.strip()
+        )
         return cls(
             db_path=Path(os.environ.get("WATCHDOG_DB_PATH", str(default_db))),
             syslog_host=os.environ.get("WATCHDOG_SYSLOG_HOST", "0.0.0.0"),
@@ -45,4 +61,15 @@ class Settings:
                 "WATCHDOG_API_BASE_URL", "http://localhost:8080"
             ),
             webhook_url=os.environ.get("WATCHDOG_WEBHOOK_URL", "").strip(),
+            ingest_host=os.environ.get("WATCHDOG_INGEST_HOST", "0.0.0.0"),
+            ingest_port=int(os.environ.get("WATCHDOG_INGEST_PORT", "0")),
+            ingest_token=os.environ.get("WATCHDOG_INGEST_TOKEN", "").strip(),
+            admin_token=os.environ.get("WATCHDOG_ADMIN_TOKEN", "").strip(),
+            allowed_ingest_ips=allowed_ips,
+            cors_origins=cors_origins,
+            enable_simulator=os.environ.get("WATCHDOG_ENABLE_SIMULATOR", "1") == "1",
+            allow_unauthenticated_ingest=os.environ.get(
+                "WATCHDOG_ALLOW_UNAUTHENTICATED_INGEST", "0"
+            )
+            == "1",
         )
