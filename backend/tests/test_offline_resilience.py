@@ -19,6 +19,7 @@ from app.ingest import (
     parse_syslog_timestamp,
 )
 from app.main import create_app
+from app.wan_probe import WanOutageTracker
 
 
 def _make_settings(tmp_path: Path, *, syslog_tz: str = "") -> Settings:
@@ -318,3 +319,181 @@ def test_openwrt_shipper_syntax_and_offline_short_circuit(tmp_path: Path) -> Non
     finally:
         if created_leases:
             leases_path.unlink(missing_ok=True)
+
+
+def _wan_sweep(ts: datetime, ok: bool) -> list[dict[str, Any]]:
+    iso = ts.isoformat()
+    return [
+        {
+            "timestamp": iso,
+            "target": "1.1.1.1:53",
+            "success": ok,
+            "latency_ms": 10.5 if ok else None,
+            "error": "" if ok else "timeout",
+        },
+        {
+            "timestamp": iso,
+            "target": "9.9.9.9:53",
+            "success": ok,
+            "latency_ms": 15.2 if ok else None,
+            "error": "" if ok else "timeout",
+        },
+    ]
+
+
+def test_wan_outage_tracker_reloads_open_outage_across_collector_restart(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "watchdog.db"
+    t0 = datetime(2026, 12, 22, 10, 0, 0, tzinfo=timezone.utc)
+
+    # First collector run: two failing sweeps open an outage and leave it open on shutdown
+    db1 = WatchdogDB(db_path)
+    try:
+        tracker1 = WanOutageTracker(db1, probe_interval_seconds=60)
+        s0 = _wan_sweep(t0, False)
+        db1.insert_wan_probes(s0)
+        opened = tracker1.process_sweep(s0)
+        assert opened is not None
+        assert opened["ended_at"] is None
+
+        s1 = _wan_sweep(t0 + timedelta(seconds=60), False)
+        db1.insert_wan_probes(s1)
+        still_open = tracker1.process_sweep(s1)
+        assert still_open is not None
+        assert still_open["id"] == opened["id"]
+    finally:
+        db1.close()
+
+    # Simulated brief collector restart: tracker reloads open outage (ended_at IS NULL)
+    db2 = WatchdogDB(db_path)
+    try:
+        tracker2 = WanOutageTracker(db2, probe_interval_seconds=60)
+        assert tracker2.open_outage is not None
+        assert tracker2.open_outage["id"] == opened["id"]
+
+        # Continued failure within max_gap_seconds keeps same row open (no duplicate)
+        s2 = _wan_sweep(t0 + timedelta(seconds=120), False)
+        db2.insert_wan_probes(s2)
+        continued = tracker2.process_sweep(s2)
+        assert continued is not None
+        assert continued["id"] == opened["id"]
+        assert continued["ended_at"] is None
+
+        # Recovery closes the reloaded outage with full 180s duration
+        s3 = _wan_sweep(t0 + timedelta(seconds=180), True)
+        db2.insert_wan_probes(s3)
+        closed = tracker2.process_sweep(s3)
+        assert closed is not None
+        assert closed["id"] == opened["id"]
+        assert closed["ended_at"] == (t0 + timedelta(seconds=180)).isoformat()
+        assert closed["duration_s"] == 180
+        assert len(db2.list_wan_outages()) == 1
+    finally:
+        db2.close()
+
+
+def test_wan_outage_sleep_resume_grace_and_long_offline_gap_cap(
+    tmp_path: Path,
+) -> None:
+    db = WatchdogDB(tmp_path / "watchdog.db")
+    try:
+        t0 = datetime(2026, 12, 22, 8, 0, 0, tzinfo=timezone.utc)
+        tracker = WanOutageTracker(db, probe_interval_seconds=60)
+
+        # 1. Pre-sleep 60s outage followed by a 4-hour host sleep/resume jump
+        for offset in (0, 60):
+            sweep = _wan_sweep(t0 + timedelta(seconds=offset), False)
+            db.insert_wan_probes(sweep)
+            tracker.process_sweep(sweep)
+        assert tracker.open_outage is not None
+
+        resume_time = t0 + timedelta(hours=4)
+        closed_on_resume = tracker.on_sleep_resume(
+            resume_at=resume_time.isoformat(), grace_seconds=15.0
+        )
+        assert closed_on_resume is not None
+        # Capped at last pre-sleep failed sweep (t0 + 60s), NOT stretched to 4 hours!
+        assert closed_on_resume["ended_at"] == (t0 + timedelta(seconds=60)).isoformat()
+        assert closed_on_resume["duration_s"] == 60
+        assert tracker.open_outage is None
+
+        # 2. Failed sweep inside 15s post-resume grace window must NOT open a false outage
+        assert tracker.process_sweep(_wan_sweep(resume_time + timedelta(seconds=5), False)) is None
+        assert tracker.open_outage is None
+        assert len(db.list_wan_outages()) == 1
+
+        # 3. Failed sweep AFTER grace window ends opens a fresh outage
+        post_grace = resume_time + timedelta(seconds=20)
+        s_post = _wan_sweep(post_grace, False)
+        db.insert_wan_probes(s_post)
+        new_outage = tracker.process_sweep(s_post)
+        assert new_outage is not None
+        assert new_outage["started_at"] == post_grace.isoformat()
+
+        # 4. Simulated ungraceful 3-hour collector downtime while outage was open:
+        #    a fresh tracker reloads it and caps it at post_grace instead of 3 hours.
+        tracker_restarted = WanOutageTracker(db, probe_interval_seconds=60)
+        assert tracker_restarted.open_outage is not None
+        after_downtime = post_grace + timedelta(hours=3)
+        capped = tracker_restarted.process_sweep(_wan_sweep(after_downtime, True))
+        assert capped is not None
+        assert capped["id"] == new_outage["id"]
+        assert capped["ended_at"] == post_grace.isoformat()
+        assert capped["duration_s"] == 0
+        assert tracker_restarted.open_outage is None
+    finally:
+        db.close()
+
+
+def test_wan_probe_lifespan_loop_tracks_outage_in_router_status(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import app.wan_probe as wan_probe_mod
+
+    now = utc_now()
+    sweeps = [
+        _wan_sweep(now, False),
+        _wan_sweep(now + timedelta(seconds=10), True),
+    ]
+    call_idx = 0
+
+    def _fake_probe_wan_once(_targets: Any, timeout_s: float = 2.0) -> list[dict[str, Any]]:
+        nonlocal call_idx
+        idx = min(call_idx, len(sweeps) - 1)
+        call_idx += 1
+        return sweeps[idx]
+
+    monkeypatch.setattr(wan_probe_mod, "probe_wan_once", _fake_probe_wan_once)
+
+    repo_root = Path(__file__).resolve().parents[2]
+    settings = Settings(
+        db_path=tmp_path / "watchdog.db",
+        syslog_host="127.0.0.1",
+        syslog_port=0,
+        enable_syslog=False,
+        retention_days=14,
+        repo_root=repo_root,
+        frontend_dist=tmp_path / "nonexistent-dist",
+        api_base_url="http://localhost:8080",
+        webhook_url="",
+        enable_wan_probe=True,
+        wan_probe_interval_seconds=60,
+    )
+
+    with TestClient(create_app(settings)) as client:
+        # Wait briefly for the first async probe sweep inside lifespan to finish
+        import time
+
+        deadline = time.monotonic() + 3.0
+        status: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            status = client.get("/api/router/status").json()
+            if status.get("wan_outages"):
+                break
+            time.sleep(0.05)
+
+        assert status["wan_outages_24h_count"] == 1
+        assert len(status["wan_outages"]) == 1
+        assert status["wan_outages"][0]["ended_at"] is None
+        assert status["wan_outages"][0]["targets_down"] == ["1.1.1.1:53", "9.9.9.9:53"]

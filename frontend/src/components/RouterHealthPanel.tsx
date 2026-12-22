@@ -56,6 +56,27 @@ function formatAgeSeconds(seconds: number | null | undefined): string {
   return `${Math.floor(h / 24)}d ago`;
 }
 
+function formatDuration(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "-";
+  const total = Math.round(seconds);
+  if (total < 60) return `${total}s`;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
+function formatOutageTimestamp(iso: string): string {
+  return iso.replace("T", " ").slice(0, 19);
+}
+
+function computeOngoingDurationSeconds(startedAt: string): number | null {
+  const startedMs = Date.parse(startedAt);
+  if (!Number.isFinite(startedMs)) return null;
+  return Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+}
+
 function signalMeta(dbm: number | null): { label: string; cls: string } {
   if (dbm == null) {
     return {
@@ -156,6 +177,9 @@ export function RouterHealthPanel({
     latest?.wan_exposure_hint
   );
   const wanProbes = routerStatus?.wan_probes ?? null;
+  const wanOutages = routerStatus?.wan_outages ?? [];
+  const wanOutages24hCount = routerStatus?.wan_outages_24h_count ?? 0;
+  const activeOutage = wanOutages.find((o) => o.ended_at == null) ?? null;
   const wgPeers = routerStatus?.wireguard_peers ?? [];
   const wifiClients = wifi?.clients ?? [];
   const wifiEvents = wifi?.events ?? [];
@@ -433,7 +457,21 @@ export function RouterHealthPanel({
             </p>
           </div>
           {wanProbes && wanProbes.overall_uptime_pct != null ? (
-            <div className="flex items-center gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {activeOutage && (
+                <span className="px-2 py-0.5 rounded-full font-medium border bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30">
+                  Outage ongoing
+                </span>
+              )}
+              <span
+                className={`px-2 py-0.5 rounded-full font-medium mono tabular-nums border ${
+                  wanOutages24hCount > 0
+                    ? "bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30"
+                    : "bg-[var(--bg)] text-[var(--muted)] border-[var(--border)]"
+                }`}
+              >
+                {wanOutages24hCount} {wanOutages24hCount === 1 ? "outage" : "outages"} (24h)
+              </span>
               <span
                 className={`px-2 py-0.5 rounded-full font-medium mono tabular-nums border ${
                   wanProbes.overall_uptime_pct >= 99
@@ -447,6 +485,23 @@ export function RouterHealthPanel({
               </span>
               <span className="mono tabular-nums text-[var(--muted)]">
                 avg {wanProbes.avg_latency_ms != null ? `${wanProbes.avg_latency_ms} ms` : "-"}
+              </span>
+            </div>
+          ) : wanOutages.length > 0 || wanOutages24hCount > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {activeOutage && (
+                <span className="px-2 py-0.5 rounded-full font-medium border bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30">
+                  Outage ongoing
+                </span>
+              )}
+              <span
+                className={`px-2 py-0.5 rounded-full font-medium mono tabular-nums border ${
+                  wanOutages24hCount > 0
+                    ? "bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30"
+                    : "bg-[var(--bg)] text-[var(--muted)] border-[var(--border)]"
+                }`}
+              >
+                {wanOutages24hCount} {wanOutages24hCount === 1 ? "outage" : "outages"} (24h)
               </span>
             </div>
           ) : (
@@ -517,6 +572,78 @@ export function RouterHealthPanel({
               <span>
                 {recentProbes[recentProbes.length - 1]?.timestamp.replace("T", " ").slice(11, 19)}
               </span>
+            </div>
+          </div>
+        )}
+
+        {wanOutages.length > 0 && (
+          <div className="pt-2 border-t border-[var(--border)]/70 space-y-2">
+            <div className="flex items-center justify-between">
+              <h4 className="text-xs font-semibold">Recent WAN Outages</h4>
+              <span className="text-[11px] text-[var(--muted)] mono">
+                {wanOutages.length} recorded
+              </span>
+            </div>
+            <div className="overflow-x-auto max-h-60 overflow-y-auto rounded-md border border-[var(--border)]">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[var(--border)] bg-[var(--bg)]/60 text-[var(--muted)]">
+                    <th className="py-1.5 px-3 font-medium">Started (UTC)</th>
+                    <th className="py-1.5 px-3 font-medium">Ended (UTC)</th>
+                    <th className="py-1.5 px-3 font-medium text-right">Duration</th>
+                    <th className="py-1.5 px-3 font-medium">Targets Down</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border)]/60">
+                  {wanOutages.map((outage) => {
+                    const isOngoing = outage.ended_at == null;
+                    const ongoingSecs = isOngoing
+                      ? computeOngoingDurationSeconds(outage.started_at)
+                      : null;
+                    return (
+                      <tr
+                        key={outage.id}
+                        className={
+                          isOngoing
+                            ? "bg-[var(--error)]/5 hover:bg-[var(--error)]/10"
+                            : "hover:bg-[var(--bg)]/50"
+                        }
+                      >
+                        <td
+                          className="py-2 px-3 mono whitespace-nowrap"
+                          title={outage.started_at}
+                        >
+                          {formatOutageTimestamp(outage.started_at)}
+                        </td>
+                        <td
+                          className="py-2 px-3 mono whitespace-nowrap"
+                          title={outage.ended_at ?? "Ongoing outage"}
+                        >
+                          {isOngoing ? (
+                            <span className="px-1.5 py-0.5 rounded-full text-[11px] font-medium border bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30">
+                              Ongoing
+                            </span>
+                          ) : (
+                            formatOutageTimestamp(outage.ended_at!)
+                          )}
+                        </td>
+                        <td className="py-2 px-3 text-right mono tabular-nums whitespace-nowrap font-medium">
+                          {isOngoing
+                            ? ongoingSecs != null
+                              ? `${formatDuration(ongoingSecs)}+`
+                              : "Ongoing"
+                            : formatDuration(outage.duration_s)}
+                        </td>
+                        <td className="py-2 px-3 mono text-[var(--muted)]">
+                          {outage.targets_down.length > 0
+                            ? outage.targets_down.join(", ")
+                            : "-"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
           </div>
         )}

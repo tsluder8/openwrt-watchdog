@@ -7,11 +7,11 @@
 This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) and `hostapd` Wi-Fi events over UDP syslog (`:5514`), `/tmp/dhcp.leases` snapshots (`/api/ingest/leases`), passive router/Wi-Fi/WireGuard/ARP/IPv6 telemetry (`/api/ingest/telemetry`), and host-side TCP WAN latency probes into a local **SQLite** database (`./data/watchdog.db`, WAL mode) running inside a Podman container on the host ThinkPad. Because `./data/` is bind-mounted from the host, inspect the SQLite database directly in **read-only mode** (`sqlite3 -readonly data/watchdog.db`).
 
 ### Repository Layout
-- `backend/app/db.py` — SQLite schema, backwards-compatible migrations, WAL config, timeline/DNS analytics aggregation, router/Wi-Fi/WAN probe storage, `app_settings`, mute rules, alert roll-up, and retention pruning.
+- `backend/app/db.py` — SQLite schema, backwards-compatible migrations, WAL config, timeline/DNS analytics aggregation, router/Wi-Fi/WAN probe & outage storage, `app_settings`, mute rules, alert roll-up, and retention pruning.
 - `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `/tmp/hosts/odhcpd`, `wg`).
 - `backend/app/oui_data.py` — Offline IEEE OUI vendor prefix table (zero external dependencies).
 - `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, default device category inference, local domain tagging/threat heuristics, Shannon entropy, CDN/reverse-DNS high-entropy exemptions, and host-side WAN IPv4 exposure classification (`public`, `cgnat`, `private`, `unknown`).
-- `backend/app/wan_probe.py` — Zero-router-load ThinkPad-side TCP connect WAN latency and reachability probe (no raw ICMP sockets; compatible with rootless Podman `--cap-drop=ALL`).
+- `backend/app/wan_probe.py` — Zero-router-load ThinkPad-side TCP connect WAN latency/reachability probe and `WanOutageTracker` discrete outage episode state machine (no raw ICMP sockets; compatible with rootless Podman `--cap-drop=ALL`).
 - `backend/app/rules.py` — 9 deterministic anomaly detection rules + `app_settings` threshold loading + mute/allowlist checks + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`).
 - `backend/app/explain.py` — Generates Markdown investigation prompts & `openwrt-explain://` URIs (alerts, devices, logs, filtered slices).
 - `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP + router/Wi-Fi telemetry simulator (`POST /api/simulate`, disabled by default in Podman via `WATCHDOG_ENABLE_SIMULATOR=0`).
@@ -155,6 +155,16 @@ Host-side (ThinkPad) TCP connect WAN reachability and latency probes from `backe
 | `latency_ms` | REAL | TCP handshake round-trip time in milliseconds (nullable on failure) |
 | `error` | TEXT | Failure reason (`timeout`, socket error, or empty) |
 
+### `wan_outages`
+Discrete WAN outage episodes derived on the host from consecutive failed `wan_probes` sweeps where every configured target fails simultaneously (`WanOutageTracker` in `backend/app/wan_probe.py`). Closed rows are pruned by `WATCHDOG_RETENTION_DAYS`, and `/api/router/status` exposes `wan_outages` (recent episodes, newest first with any open episode at the top) and `wan_outages_24h_count`.
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment ID |
+| `started_at` | TEXT | ISO-8601 UTC timestamp of the first all-failed probe sweep |
+| `ended_at` | TEXT | ISO-8601 UTC timestamp when reachability recovered (or `NULL` while ongoing; capped at last pre-sleep/pre-gap failure across host sleep or long collector downtime) |
+| `duration_s` | INTEGER | Outage duration in whole seconds once closed (`NULL` while ongoing) |
+| `targets_down` | TEXT | Comma-separated sorted list of failing `host:port` targets (hydrated to a string list in `/api/router/status`) |
+
 ### `app_settings`
 Runtime-configurable rule thresholds and webhook overrides managed via the Settings UI (`GET`/`PATCH /api/settings`).
 | Column | Type | Description |
@@ -186,6 +196,7 @@ Thresholds below show built-in defaults; all numeric thresholds (plus webhook UR
 
 - **Fire-and-forget UDP logging:** OpenWrt `logread` streams `dnsmasq` and `hostapd` logs over UDP `:5514` (`log_proto='udp'`) and resumes automatically when the ThinkPad wakes or rejoins the LAN. Logs and telemetry during host downtime are dropped (not buffered/replayed).
 - **Timeline & telemetry gap markers:** `/api/timeline` includes `collector_online` per bucket (true when any `dns_queries`, `router_snapshots`, or `wan_probes` row exists in that window), and `/api/router/status` exposes `telemetry_age_seconds` / `telemetry_stale` (`> 600s`) while omitting instantaneous `rx_bps`/`tx_bps` when consecutive snapshots are more than 10 minutes apart.
+- **WAN outage sleep/resume & restart handling:** `WanOutageTracker` reloads any open `wan_outages` row (`ended_at IS NULL`) across collector restarts, caps pre-sleep/pre-gap outages at their last observed failed sweep instead of stretching them across host sleep or long collector downtime, and honors a 15-second post-resume settle grace window after wall-clock jumps (`> 30s`).
 - **Syslog timestamps:** `ingest_syslog_lines()` parses RFC 5424/ISO-8601 timestamps with explicit timezone offsets into UTC; RFC 3164 timestamps are parsed only when `WATCHDOG_SYSLOG_TZ` is configured (otherwise collector UTC ingest time is used).
 
 ---
@@ -232,6 +243,12 @@ SELECT timestamp, target, error
 FROM wan_probes
 WHERE success = 0
 ORDER BY timestamp DESC LIMIT 20;
+
+-- Discrete WAN outage episodes (recent & ongoing)
+SELECT id, started_at, COALESCE(ended_at, 'ONGOING') AS ended_at,
+       duration_s, targets_down
+FROM wan_outages
+ORDER BY (ended_at IS NULL) DESC, started_at DESC LIMIT 20;
 
 -- Connected Wi-Fi clients with device names and signal strength
 SELECT w.mac, COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.hostname, ''), w.mac) AS device,
