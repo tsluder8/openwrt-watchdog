@@ -150,3 +150,39 @@ def test_end_to_end_simulation_rules_mutes_and_explain(tmp_path: Path) -> None:
         ctx = client.get("/api/context")
         assert ctx.status_code == 200
         assert "NETWORK_CONTEXT.md" in ctx.text
+
+
+def test_retention_pruning_on_startup(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    from app.db import WatchdogDB, utc_now
+
+    db_path = tmp_path / "watchdog.db"
+    db = WatchdogDB(db_path)
+    old_ts = (utc_now() - timedelta(days=20)).isoformat()
+    recent_ts = (utc_now() - timedelta(days=2)).isoformat()
+    db.insert_dns_query(
+        timestamp=old_ts,
+        client_ip="192.168.1.20",
+        client_mac=None,
+        query_type="A",
+        domain="old.example.com",
+        action="query",
+    )
+    db.insert_dns_query(
+        timestamp=recent_ts,
+        client_ip="192.168.1.20",
+        client_mac=None,
+        query_type="A",
+        domain="recent.example.com",
+        action="query",
+    )
+    db.close()
+
+    with _make_client(tmp_path) as client:
+        health = client.get("/api/health").json()
+        assert health["retention_days"] == 14
+        logs = client.get("/api/logs").json()
+        domains = [row["domain"] for row in logs]
+        assert "recent.example.com" in domains
+        assert "old.example.com" not in domains

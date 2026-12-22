@@ -66,6 +66,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         transport: asyncio.BaseTransport | None = None
+        prune_task: asyncio.Task[None] | None = None
+
+        async def _prune_once() -> None:
+            try:
+                deleted = await asyncio.to_thread(
+                    db.prune_old_records, cfg.retention_days
+                )
+                if deleted:
+                    logger.info(
+                        "Pruned %d dns_queries older than %d days",
+                        deleted,
+                        cfg.retention_days,
+                    )
+            except Exception:
+                logger.exception("Failed to prune old dns_queries")
+
+        async def _prune_loop() -> None:
+            while True:
+                await asyncio.sleep(cfg.prune_interval_seconds)
+                await _prune_once()
+
+        if cfg.retention_days > 0:
+            await _prune_once()
+            if cfg.prune_interval_seconds > 0:
+                prune_task = asyncio.create_task(_prune_loop())
+
         if cfg.enable_syslog:
             loop = asyncio.get_running_loop()
             try:
@@ -85,6 +111,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     cfg.syslog_port,
                 )
         yield
+        if prune_task is not None:
+            prune_task.cancel()
+            try:
+                await prune_task
+            except asyncio.CancelledError:
+                pass
         if transport is not None:
             transport.close()
         db.close()
@@ -107,6 +139,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": "ok",
             "db_path": str(cfg.db_path),
             "syslog_port": cfg.syslog_port,
+            "retention_days": cfg.retention_days,
         }
 
     @app.get("/api/overview")

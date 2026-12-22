@@ -1005,9 +1005,14 @@ class WatchdogDB:
             }
 
     def prune_old_records(self, retention_days: int) -> int:
+        if retention_days <= 0:
+            return 0
         cutoff = (utc_now() - timedelta(days=retention_days)).isoformat()
         with self._lock:
             cur = self._conn.execute(
                 "DELETE FROM dns_queries WHERE timestamp < ?", (cutoff,)
             )
-            return cur.rowcount
+            deleted = cur.rowcount
+            if deleted > 0:
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+            return deleted

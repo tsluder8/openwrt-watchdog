@@ -16,6 +16,7 @@ class Settings:
     frontend_dist: Path
     api_base_url: str
     webhook_url: str
+    prune_interval_seconds: int = 6 * 3600
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -33,6 +34,9 @@ class Settings:
             syslog_port=int(os.environ.get("WATCHDOG_SYSLOG_PORT", "5514")),
             enable_syslog=os.environ.get("WATCHDOG_ENABLE_SYSLOG", "1") == "1",
             retention_days=int(os.environ.get("WATCHDOG_RETENTION_DAYS", "14")),
+            prune_interval_seconds=int(
+                os.environ.get("WATCHDOG_PRUNE_INTERVAL_SECONDS", str(6 * 3600))
+            ),
             repo_root=repo_root,
             frontend_dist=Path(
                 os.environ.get("WATCHDOG_FRONTEND_DIST", str(default_dist))

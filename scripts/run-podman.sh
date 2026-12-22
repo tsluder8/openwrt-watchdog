@@ -24,6 +24,7 @@ podman run -d \
   -p "0.0.0.0:${HTTP_PORT}:8080/tcp" \
   -p "0.0.0.0:${SYSLOG_PORT}:5514/udp" \
   -v "$REPO_ROOT/data:/app/data:Z" \
+  -e "WATCHDOG_RETENTION_DAYS=${WATCHDOG_RETENTION_DAYS:-14}" \
   -e "WATCHDOG_WEBHOOK_URL=${WATCHDOG_WEBHOOK_URL:-}" \
   "$IMAGE_NAME"
 
