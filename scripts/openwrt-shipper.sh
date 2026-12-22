@@ -19,7 +19,7 @@ push_leases() {
   fi
   # JSON-escape newlines minimally using awk so no jq/python is required on OpenWrt
   PAYLOAD="$(awk '{gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "%s\\n", $0}' /tmp/dhcp.leases)"
-  wget -q -O - \
+  wget -q -O - --timeout=5 \
     --header="Content-Type: application/json" \
     --post-data="{\"content\":\"${PAYLOAD}\"}" \
     "http://${WATCHDOG_HOST}:${WATCHDOG_HTTP_PORT}/api/ingest/leases"
@@ -31,8 +31,10 @@ setup_openwrt() {
   uci set dhcp.@dnsmasq[0].logqueries='1'
   uci commit dhcp
 
-  if ! grep -q '^log-queries=extra' /etc/dnsmasq.conf 2>/dev/null; then
-    echo 'log-queries=extra' >> /etc/dnsmasq.conf
+  if ! grep -q -- '--log-queries=extra' /etc/init.d/dnsmasq 2>/dev/null; then
+    if ! grep -q '^log-queries=extra' /etc/dnsmasq.conf 2>/dev/null; then
+      echo 'log-queries=extra' >> /etc/dnsmasq.conf
+    fi
   fi
 
   uci set system.@system[0].log_ip="${WATCHDOG_HOST}"
@@ -40,8 +42,9 @@ setup_openwrt() {
   uci set system.@system[0].log_proto='udp'
   uci commit system
 
-  /etc/init.d/dnsmasq restart
+  # Restart logd before dnsmasq so dnsmasq's ujail bind-mounts the fresh /dev/log socket.
   /etc/init.d/log restart
+  /etc/init.d/dnsmasq restart
 
   echo "==> Pushing initial /tmp/dhcp.leases..."
   push_leases
