@@ -1,34 +1,38 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 700" width="1280" height="700" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 770" width="1320" height="770" role="img" aria-labelledby="title desc">
   <title id="title">OpenWrt Network Watchdog Hardened Architecture</title>
-  <desc id="desc">Architecture diagram showing OpenWrt dnsmasq UDP syslog (:5514, IP-allowlisted) and bearer-authenticated DHCP lease ingestion (:8081) into a hardened non-root read-only Podman container, host SQLite WAL storage in ./data (0700) with 0600 files, localhost-only dashboard and management API (127.0.0.1:8080), and one-time-nonce openwrt-explain:// handoff for read-only AI investigation via NETWORK_CONTEXT.md.</desc>
+  <desc id="desc">Architecture diagram showing OpenWrt dnsmasq and hostapd UDP syslog (:5514, IP-allowlisted) and bearer-authenticated DHCP lease plus passive router telemetry ingestion (:8081) into a systemd-managed hardened non-root read-only Podman container with 9 deterministic anomaly rules and host-side TCP WAN probes, host SQLite WAL storage in ./data (0700) with 12 tables and 0600 files, localhost-only dashboard and PWA (127.0.0.1:8080, optional Tailscale Serve), and one-time-nonce openwrt-explain:// handoff for read-only AI investigation via NETWORK_CONTEXT.md.</desc>
 
   <defs>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif; }
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
       .title { font-size: 20px; font-weight: 700; fill: #f0f6fc; letter-spacing: -0.3px; }
-      .subtitle { font-size: 12.5px; fill: #8b949e; }
-      .section-label { font-size: 10.5px; font-weight: 700; letter-spacing: 0.85px; }
-      .card-title { font-size: 14px; font-weight: 700; fill: #f0f6fc; }
-      .sub-title { font-size: 13px; font-weight: 600; fill: #e6edf3; }
-      .body { font-size: 11.2px; fill: #9aa4b2; }
-      .body-bright { font-size: 11.2px; fill: #d0d7de; }
-      .chip-text { font-size: 9.8px; font-weight: 600; }
-      .table-chip { font-size: 9px; font-weight: 600; }
-      .edge-label { font-size: 9.6px; font-weight: 600; }
-      .edge-sub { font-size: 9.3px; font-weight: 500; fill: #8b949e; }
-      .flag-text { font-size: 9.3px; font-weight: 600; }
+      .subtitle { font-size: 12.2px; fill: #8b949e; }
+      .section-label { font-size: 10.2px; font-weight: 700; letter-spacing: 0.9px; }
+      .card-title { font-size: 13.8px; font-weight: 700; fill: #f0f6fc; }
+      .sub-title { font-size: 12.6px; font-weight: 600; fill: #e6edf3; }
+      .body { font-size: 11px; fill: #9aa4b2; }
+      .body-bright { font-size: 11px; fill: #d0d7de; }
+      .chip-text { font-size: 9.5px; font-weight: 600; }
+      .table-chip { font-size: 8.3px; font-weight: 600; }
+      .edge-label { font-size: 9.4px; font-weight: 600; }
+      .edge-sub { font-size: 9px; font-weight: 500; fill: #8b949e; }
+      .flag-text { font-size: 9.1px; font-weight: 600; }
     </style>
 
     <!-- Subtle dot grid -->
     <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="12" cy="12" r="1" fill="#1c2536" />
+      <circle cx="12" cy="12" r="1" fill="#1a2233" />
     </pattern>
 
     <!-- Soft ambient glows -->
     <radialGradient id="glow-blue" cx="50%" cy="45%" r="50%">
-      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.10" />
+      <stop offset="0%" stop-color="#58a6ff" stop-opacity="0.11" />
       <stop offset="100%" stop-color="#58a6ff" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glow-green" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#3fb950" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#3fb950" stop-opacity="0" />
     </radialGradient>
     <radialGradient id="glow-purple" cx="50%" cy="50%" r="50%">
       <stop offset="0%" stop-color="#bc8cff" stop-opacity="0.12" />
@@ -51,288 +55,338 @@
   </defs>
 
   <!-- Self-contained dark slate card with crisp border for both light and dark page backgrounds -->
-  <rect x="1" y="1" width="1278" height="698" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="1.5" />
-  <rect x="2" y="2" width="1276" height="696" rx="15" fill="url(#dot-grid)" />
+  <rect x="1" y="1" width="1318" height="768" rx="16" fill="#0b0e14" stroke="#30363d" stroke-width="1.5" />
+  <rect x="2" y="2" width="1316" height="766" rx="15" fill="url(#dot-grid)" />
 
   <!-- Ambient glows -->
-  <ellipse cx="624" cy="300" rx="290" ry="210" fill="url(#glow-blue)" />
-  <ellipse cx="1110" cy="410" rx="190" ry="170" fill="url(#glow-purple)" />
+  <ellipse cx="645" cy="310" rx="320" ry="230" fill="url(#glow-blue)" />
+  <ellipse cx="645" cy="660" rx="260" ry="110" fill="url(#glow-green)" />
+  <ellipse cx="1145" cy="440" rx="200" ry="180" fill="url(#glow-purple)" />
 
   <!-- ==================== HEADER ==================== -->
   <g>
-    <!-- Shield/radar badge -->
-    <rect x="32" y="22" width="40" height="40" rx="10" fill="#131924" stroke="#2d384b" stroke-width="1.2" />
-    <circle cx="52" cy="42" r="10.5" fill="none" stroke="#58a6ff" stroke-width="1.6" stroke-opacity="0.45" />
-    <circle cx="52" cy="42" r="5.5" fill="none" stroke="#58a6ff" stroke-width="1.6" />
-    <circle cx="52" cy="42" r="2.2" fill="#3fb950" />
+    <!-- Watchdog OW icon badge matching app icon -->
+    <rect x="32" y="20" width="42" height="42" rx="11" fill="#121721" stroke="#2d384b" stroke-width="1.2" />
+    <circle cx="46.5" cy="41" r="5" fill="none" stroke="#58a6ff" stroke-width="2.4" />
+    <path d="M 55.5 36.2 L 58 45.8 L 60.5 38.5 L 63 45.8 L 65.5 36.2" fill="none" stroke="#58a6ff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
 
-    <text x="84" y="39" class="sans title">OpenWrt Network Watchdog</text>
-    <text x="84" y="57" class="sans subtitle">Hardened local-first DNS &amp; DHCP telemetry, deterministic rules, and read-only AI investigation</text>
+    <text x="86" y="38" class="sans title">OpenWrt Network Watchdog</text>
+    <text x="86" y="56" class="sans subtitle">Hardened local-first DNS, Wi-Fi &amp; router telemetry · 9 deterministic rules · zero-impact read-only AI investigation</text>
 
-    <!-- Header pills (right-aligned to x=1248) -->
-    <g transform="translate(828, 29)">
-      <rect x="0" y="0" width="154" height="24" rx="12" fill="#132238" stroke="#2f5a91" stroke-width="1" />
-      <circle cx="13" cy="12" r="3.5" fill="#58a6ff" />
-      <text x="23" y="15.5" class="mono chip-text" fill="#79c0ff">Non-Root Podman</text>
+    <!-- Header pills (right-aligned to x=1288) -->
+    <g transform="translate(866, 28)">
+      <rect x="0" y="0" width="154" height="25" rx="12.5" fill="#132238" stroke="#2f5a91" stroke-width="1" />
+      <circle cx="14" cy="12.5" r="3.5" fill="#58a6ff" />
+      <text x="24" y="16" class="mono chip-text" fill="#79c0ff">Rootless Podman</text>
 
-      <rect x="164" y="0" width="110" height="24" rx="12" fill="#102819" stroke="#26633b" stroke-width="1" />
-      <circle cx="177" cy="12" r="3.5" fill="#3fb950" />
-      <text x="187" y="15.5" class="mono chip-text" fill="#56d364">SQLite WAL</text>
+      <rect x="164" y="0" width="112" height="25" rx="12.5" fill="#102819" stroke="#26633b" stroke-width="1" />
+      <circle cx="178" cy="12.5" r="3.5" fill="#3fb950" />
+      <text x="188" y="16" class="mono chip-text" fill="#56d364">SQLite WAL</text>
 
-      <rect x="284" y="0" width="136" height="24" rx="12" fill="#211633" stroke="#5a3b91" stroke-width="1" />
-      <circle cx="297" cy="12" r="3.5" fill="#bc8cff" />
-      <text x="307" y="15.5" class="mono chip-text" fill="#d2a8ff">Zero Local LLM</text>
+      <rect x="286" y="0" width="136" height="25" rx="12.5" fill="#211633" stroke="#5a3b91" stroke-width="1" />
+      <circle cx="300" cy="12.5" r="3.5" fill="#bc8cff" />
+      <text x="310" y="16" class="mono chip-text" fill="#d2a8ff">Zero Local LLM</text>
     </g>
 
-    <line x1="32" y1="78" x2="1248" y2="78" stroke="#212938" stroke-width="1" />
+    <line x1="32" y1="76" x2="1288" y2="76" stroke="#212938" stroke-width="1" />
   </g>
 
   <!-- ==================== COLUMN 1: OPENWRT ROUTER ==================== -->
   <g>
-    <rect x="32" y="96" width="248" height="398" rx="12" fill="#121822" stroke="#273142" stroke-width="1.2" />
-    <path d="M 44 96 L 268 96 A 12 12 0 0 1 280 108 L 280 110 L 32 110 L 32 108 A 12 12 0 0 1 44 96 Z" fill="#58a6ff" fill-opacity="0.24" />
-    <text x="48" y="129" class="sans section-label" fill="#58a6ff">LAN EDGE</text>
-    <text x="48" y="149" class="sans card-title">OpenWrt Router</text>
+    <rect x="32" y="94" width="256" height="446" rx="12" fill="#121721" stroke="#263042" stroke-width="1.2" />
+    <path d="M 44 94 L 276 94 A 12 12 0 0 1 288 106 L 288 108 L 32 108 L 32 106 A 12 12 0 0 1 44 94 Z" fill="#58a6ff" fill-opacity="0.24" />
+    <text x="48" y="127" class="sans section-label" fill="#58a6ff">LAN EDGE</text>
+    <text x="272" y="127" text-anchor="end" class="mono chip-text" fill="#7d8590">zero-impact</text>
+    <text x="48" y="147" class="sans card-title">OpenWrt Router</text>
 
-    <!-- Subcard 1: dnsmasq -->
-    <rect x="46" y="164" width="220" height="134" rx="9" fill="#0d1119" stroke="#242e3f" stroke-width="1" />
-    <rect x="58" y="176" width="72" height="20" rx="5" fill="#132238" stroke="#2f5a91" stroke-width="1" />
-    <text x="94" y="189.5" text-anchor="middle" class="mono chip-text" fill="#79c0ff">dnsmasq</text>
-    <text x="58" y="213" class="sans sub-title">DNS Query Logs</text>
-    <text x="58" y="231" class="mono body-bright">log-queries=extra</text>
-    <text x="58" y="249" class="sans body">Streams queries, forwards,</text>
-    <text x="58" y="264" class="sans body">replies, cache hits &amp; blocks</text>
-    <text x="58" y="285" class="mono" font-size="10" fill="#7d8590">uci remote syslog (UDP)</text>
+    <!-- Subcard 1: dnsmasq + hostapd syslog -->
+    <rect x="46" y="162" width="228" height="154" rx="9" fill="#0d1119" stroke="#232d3e" stroke-width="1" />
+    <g transform="translate(58, 174)">
+      <rect x="0" y="0" width="70" height="20" rx="5" fill="#132238" stroke="#2f5a91" stroke-width="1" />
+      <text x="35" y="13.5" text-anchor="middle" class="mono chip-text" fill="#79c0ff">dnsmasq</text>
+      <rect x="78" y="0" width="68" height="20" rx="5" fill="#1a1f36" stroke="#42548a" stroke-width="1" />
+      <text x="112" y="13.5" text-anchor="middle" class="mono chip-text" fill="#a5d6ff">hostapd</text>
+    </g>
+    <text x="58" y="211" class="sans sub-title">DNS &amp; Wi-Fi Syslog</text>
+    <text x="58" y="229" class="mono body-bright">log-queries=extra</text>
+    <text x="58" y="247" class="sans body">Streams DNS queries, replies, cache,</text>
+    <text x="58" y="262" class="sans body">blocks &amp; Wi-Fi STA/PSK auth events</text>
+    <text x="58" y="282" class="sans body">Fire-and-forget UDP (safe if host sleeps)</text>
+    <text x="58" y="302" class="mono" font-size="9.6" fill="#7d8590">uci remote syslog · scaled log_size</text>
 
-    <!-- Subcard 2: DHCP shipper -->
-    <rect x="46" y="312" width="220" height="168" rx="9" fill="#0d1119" stroke="#242e3f" stroke-width="1" />
-    <rect x="58" y="324" width="138" height="20" rx="5" fill="#102819" stroke="#26633b" stroke-width="1" />
-    <text x="127" y="337.5" text-anchor="middle" class="mono chip-text" fill="#56d364">openwrt-shipper.sh</text>
-    <text x="58" y="361" class="sans sub-title">DHCP Lease Snapshots</text>
-    <text x="58" y="379" class="mono body-bright">/tmp/dhcp.leases</text>
-    <text x="58" y="397" class="sans body">Cron posts MAC, IP &amp; hostnames</text>
-    <text x="58" y="412" class="sans body">every 5 min via --post-file</text>
-    <rect x="58" y="424" width="196" height="21" rx="5" fill="#102317" stroke="#235a35" stroke-width="0.9" />
-    <text x="156" y="438" text-anchor="middle" class="mono" font-size="9.8" fill="#56d364">/root/.watchdog-env (0600)</text>
-    <text x="58" y="466" class="mono" font-size="10" fill="#7d8590">uci + awk + wget (no extra pkgs)</text>
+    <!-- Subcard 2: openwrt-shipper.sh -->
+    <rect x="46" y="330" width="228" height="196" rx="9" fill="#0d1119" stroke="#232d3e" stroke-width="1" />
+    <rect x="58" y="342" width="140" height="20" rx="5" fill="#102819" stroke="#26633b" stroke-width="1" />
+    <text x="128" y="355.5" text-anchor="middle" class="mono chip-text" fill="#56d364">openwrt-shipper.sh</text>
+    <text x="58" y="379" class="sans sub-title">Leases &amp; Passive Telemetry</text>
+    <text x="58" y="397" class="mono body-bright">/tmp/dhcp.leases + /proc /sys</text>
+    <text x="58" y="415" class="sans body">CPU/RAM/temp, WAN, /proc/net/dev,</text>
+    <text x="58" y="430" class="sans body">ubus/iwinfo Wi-Fi, ARP/IPv6 &amp; wg</text>
+    <text x="58" y="448" class="sans body">Cron every 2 min · zero flash writes</text>
+    <text x="58" y="463" class="sans body">Lockfile + 5s timeout · WG PSK redacted</text>
+    <rect x="58" y="474" width="204" height="21" rx="5" fill="#102317" stroke="#235a35" stroke-width="0.9" />
+    <text x="160" y="488" text-anchor="middle" class="mono" font-size="9.5" fill="#56d364">/root/.watchdog-env (0600)</text>
+    <text x="58" y="513" class="mono" font-size="9.5" fill="#7d8590">uci + awk + wget (no extra pkgs)</text>
   </g>
 
   <!-- ==================== COLUMN 1 BOTTOM: PORT & TRUST SPLIT ==================== -->
   <g>
-    <rect x="32" y="528" width="248" height="140" rx="12" fill="#10151f" stroke="#273142" stroke-width="1.2" />
-    <text x="48" y="551" class="sans section-label" fill="#8b949e">PORT &amp; TRUST SPLIT</text>
+    <rect x="32" y="572" width="256" height="168" rx="12" fill="#10151f" stroke="#263042" stroke-width="1.2" />
+    <text x="48" y="595" class="sans section-label" fill="#8b949e">TRUST &amp; PORT BOUNDARIES</text>
 
-    <text x="48" y="575" class="mono" font-size="9.5" font-weight="600" fill="#79c0ff">127.0.0.1:8080</text>
-    <text x="154" y="575" class="sans body">Localhost UI &amp; API</text>
+    <text x="48" y="620" class="mono" font-size="9.4" font-weight="600" fill="#79c0ff">127.0.0.1:8080</text>
+    <text x="148" y="620" class="sans body">Localhost UI &amp; API</text>
 
-    <text x="48" y="599" class="mono" font-size="9.5" font-weight="600" fill="#56d364">:8081/tcp</text>
-    <text x="154" y="599" class="sans body">LAN ingest (Bearer)</text>
+    <text x="48" y="644" class="mono" font-size="9.4" font-weight="600" fill="#a5d6ff">Tailscale :443</text>
+    <text x="148" y="644" class="sans body">Optional mobile PWA</text>
 
-    <text x="48" y="623" class="mono" font-size="9.5" font-weight="600" fill="#58a6ff">:5514/udp</text>
-    <text x="154" y="623" class="sans body">Syslog (IP allowlist)</text>
+    <text x="48" y="668" class="mono" font-size="9.4" font-weight="600" fill="#56d364">:8081/tcp</text>
+    <text x="148" y="668" class="sans body">LAN ingest (Bearer)</text>
 
-    <text x="48" y="647" class="mono" font-size="9.5" font-weight="600" fill="#e3b341">./data 0700</text>
-    <text x="154" y="647" class="sans body">DB &amp; token (0600)</text>
+    <text x="48" y="692" class="mono" font-size="9.4" font-weight="600" fill="#58a6ff">:5514/udp</text>
+    <text x="148" y="692" class="sans body">Syslog (IP allowlist)</text>
+
+    <text x="48" y="716" class="mono" font-size="9.4" font-weight="600" fill="#e3b341">./data 0700</text>
+    <text x="148" y="716" class="sans body">DB &amp; token (0600)</text>
   </g>
 
   <!-- ==================== COLUMN 2: HARDENED PODMAN CONTAINER ==================== -->
   <g>
-    <rect x="388" y="96" width="472" height="398" rx="14" fill="#101622" stroke="#3b6ea5" stroke-width="1.4" stroke-dasharray="6 4" />
+    <rect x="398" y="94" width="496" height="446" rx="14" fill="#101622" stroke="#3b6ea5" stroke-width="1.4" stroke-dasharray="6 4" />
 
     <!-- Container header -->
-    <rect x="404" y="108" width="160" height="22" rx="6" fill="#132238" stroke="#2f5a91" stroke-width="1" />
-    <text x="484" y="122.5" text-anchor="middle" class="sans section-label" fill="#79c0ff">PODMAN CONTAINER</text>
-    <text x="844" y="122.5" text-anchor="end" class="mono body" fill="#8b949e">Python 3.12 · FastAPI · React</text>
+    <rect x="414" y="106" width="154" height="22" rx="6" fill="#132238" stroke="#2f5a91" stroke-width="1" />
+    <text x="491" y="120.5" text-anchor="middle" class="sans section-label" fill="#79c0ff">PODMAN CONTAINER</text>
+    <text x="878" y="120.5" text-anchor="end" class="mono body" fill="#8b949e">Python 3.12 · FastAPI · React PWA</text>
 
     <!-- Hardening flags strip -->
-    <g transform="translate(404, 138)">
-      <rect x="0" y="0" width="118" height="20" rx="5" fill="#161d2b" stroke="#2e3d54" stroke-width="1" />
-      <text x="59" y="13.5" text-anchor="middle" class="mono flag-text" fill="#a5d6ff">non-root UID 1000</text>
+    <g transform="translate(414, 136)">
+      <rect x="0" y="0" width="94" height="20" rx="5" fill="#161d2b" stroke="#2e3d54" stroke-width="1" />
+      <text x="47" y="13.5" text-anchor="middle" class="mono flag-text" fill="#a5d6ff">UID/GID 1000</text>
 
-      <rect x="126" y="0" width="84" height="20" rx="5" fill="#161d2b" stroke="#2e3d54" stroke-width="1" />
-      <text x="168" y="13.5" text-anchor="middle" class="mono flag-text" fill="#a5d6ff">--read-only</text>
+      <rect x="100" y="0" width="80" height="20" rx="5" fill="#161d2b" stroke="#2e3d54" stroke-width="1" />
+      <text x="140" y="13.5" text-anchor="middle" class="mono flag-text" fill="#a5d6ff">--read-only</text>
 
-      <rect x="218" y="0" width="102" height="20" rx="5" fill="#161d2b" stroke="#2e3d54" stroke-width="1" />
-      <text x="269" y="13.5" text-anchor="middle" class="mono flag-text" fill="#a5d6ff">--cap-drop=ALL</text>
+      <rect x="186" y="0" width="96" height="20" rx="5" fill="#161d2b" stroke="#2e3d54" stroke-width="1" />
+      <text x="234" y="13.5" text-anchor="middle" class="mono flag-text" fill="#a5d6ff">--cap-drop=ALL</text>
 
-      <rect x="328" y="0" width="112" height="20" rx="5" fill="#161d2b" stroke="#2e3d54" stroke-width="1" />
-      <text x="384" y="13.5" text-anchor="middle" class="mono flag-text" fill="#a5d6ff">no-new-privileges</text>
+      <rect x="288" y="0" width="82" height="20" rx="5" fill="#161d2b" stroke="#2e3d54" stroke-width="1" />
+      <text x="329" y="13.5" text-anchor="middle" class="mono flag-text" fill="#a5d6ff">no-new-priv</text>
+
+      <rect x="376" y="0" width="88" height="20" rx="5" fill="#132238" stroke="#2f5a91" stroke-width="1" />
+      <text x="420" y="13.5" text-anchor="middle" class="mono flag-text" fill="#79c0ff">systemd --user</text>
     </g>
 
-    <!-- Stage 1: Authenticated Ingest & Enrich -->
-    <rect x="404" y="168" width="440" height="94" rx="10" fill="#121822" stroke="#273142" stroke-width="1.2" />
-    <rect x="404" y="168" width="4" height="94" rx="2" fill="#58a6ff" />
-    <text x="422" y="189" class="sans card-title">1. Authenticated Ingest &amp; Enrich</text>
-    <text x="832" y="188" text-anchor="end" class="mono" font-size="10.2" fill="#7d8590">ingest.py · security.py</text>
-    <text x="422" y="209" class="sans body-bright">Bearer-auth LAN API (:8081) + IP-allowlisted UDP syslog (:5514)</text>
-    <text x="422" y="227" class="sans body">Parses dnsmasq extra logs (query ID -&gt; client IP/MAC) &amp; DHCP leases</text>
-    <text x="422" y="245" class="sans body">Offline OUI vendor · Private-MAC · Shannon entropy · Domain tags</text>
+    <!-- Stage 1: Authenticated Ingest, Enrich & WAN Probe -->
+    <rect x="414" y="166" width="464" height="110" rx="10" fill="#121721" stroke="#263042" stroke-width="1.2" />
+    <rect x="414" y="166" width="4" height="110" rx="2" fill="#58a6ff" />
+    <text x="432" y="187" class="sans card-title">1. Ingest, Enrich &amp; Host WAN Probe</text>
+    <text x="866" y="186" text-anchor="end" class="mono" font-size="9.6" fill="#7d8590">ingest · enrich · wan_probe</text>
+    <text x="432" y="207" class="sans body-bright">Bearer LAN API (:8081) + IP-allowlisted UDP syslog (:5514)</text>
+    <text x="432" y="225" class="sans body">Correlates dnsmasq query_id, hostapd events, DHCP leases &amp; passive telemetry</text>
+    <text x="432" y="243" class="sans body">Offline IEEE OUI · Private-MAC · CDN-exempt Shannon entropy · Domain tags</text>
+    <text x="432" y="261" class="sans body">Host-side TCP WAN probe (1.1.1.1:53, 9.9.9.9:53) — zero router load</text>
 
-    <!-- Stage 2: Deterministic Rules Engine -->
-    <rect x="404" y="278" width="440" height="104" rx="10" fill="#121822" stroke="#273142" stroke-width="1.2" />
-    <rect x="404" y="278" width="4" height="104" rx="2" fill="#d29922" />
-    <text x="422" y="299" class="sans card-title">2. Deterministic Rules Engine</text>
-    <text x="832" y="298" text-anchor="end" class="mono" font-size="10.2" fill="#7d8590">rules.py</text>
+    <!-- Stage 2: Deterministic Rules Engine (9 rules) -->
+    <rect x="414" y="292" width="464" height="122" rx="10" fill="#121721" stroke="#263042" stroke-width="1.2" />
+    <rect x="414" y="292" width="4" height="122" rx="2" fill="#d29922" />
+    <text x="432" y="313" class="sans card-title">2. Deterministic Rules Engine (9 Rules)</text>
+    <text x="866" y="312" text-anchor="end" class="mono" font-size="9.8" fill="#7d8590">rules.py · app_settings</text>
 
-    <!-- Rule pills row 1 -->
-    <g transform="translate(422, 310)">
-      <rect x="0" y="0" width="84" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
-      <text x="42" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">new_device</text>
+    <!-- Rule pills row 1 (5 pills) -->
+    <g transform="translate(432, 325)">
+      <rect x="0" y="0" width="76" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
+      <text x="38" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">new_device</text>
 
-      <rect x="92" y="0" width="128" height="19" rx="4" fill="#2c1619" stroke="#632b30" />
-      <text x="156" y="13" text-anchor="middle" class="mono chip-text" fill="#ff7b72">suspicious_domain</text>
+      <rect x="82" y="0" width="114" height="19" rx="4" fill="#2c1619" stroke="#632b30" />
+      <text x="139" y="13" text-anchor="middle" class="mono chip-text" fill="#ff7b72">suspicious_domain</text>
 
-      <rect x="228" y="0" width="126" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
-      <text x="291" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">new_domain_burst</text>
+      <rect x="202" y="0" width="112" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
+      <text x="258" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">new_domain_burst</text>
+
+      <rect x="320" y="0" width="80" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
+      <text x="360" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">query_spike</text>
     </g>
-    <!-- Rule pills row 2 -->
-    <g transform="translate(422, 334)">
-      <rect x="0" y="0" width="86" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
-      <text x="43" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">query_spike</text>
+    <!-- Rule pills row 2 (5 pills) -->
+    <g transform="translate(432, 350)">
+      <rect x="0" y="0" width="96" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
+      <text x="48" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">nxdomain_burst</text>
 
-      <rect x="94" y="0" width="108" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
-      <text x="148" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">nxdomain_burst</text>
+      <rect x="102" y="0" width="94" height="19" rx="4" fill="#2c1619" stroke="#632b30" />
+      <text x="149" y="13" text-anchor="middle" class="mono chip-text" fill="#ff7b72">servfail_spike</text>
 
-      <rect x="210" y="0" width="104" height="19" rx="4" fill="#2c1619" stroke="#632b30" />
-      <text x="262" y="13" text-anchor="middle" class="mono chip-text" fill="#ff7b72">servfail_spike</text>
+      <rect x="202" y="0" width="72" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
+      <text x="238" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">doh_canary</text>
 
-      <rect x="322" y="0" width="78" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
-      <text x="361" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">doh_canary</text>
+      <rect x="280" y="0" width="92" height="19" rx="4" fill="#2c1619" stroke="#632b30" />
+      <text x="326" y="13" text-anchor="middle" class="mono chip-text" fill="#ff7b72">dns_tunneling</text>
     </g>
-    <text x="422" y="370" class="sans body">Mute/allowlist filtering · 30-min roll-up · Async webhook (no redirects)</text>
+    <!-- Rule pill row 2 continued + summary -->
+    <g transform="translate(432, 375)">
+      <rect x="0" y="0" width="148" height="19" rx="4" fill="#1c212c" stroke="#30384a" />
+      <text x="74" y="13" text-anchor="middle" class="mono chip-text" fill="#e3b341">wifi_auth_failure_burst</text>
+      <text x="158" y="13" class="sans body">UI-tunable thresholds · gap-aware baselines</text>
+    </g>
+    <text x="432" y="405" class="sans body">Mute/allowlist · 30m roll-up · Async webhooks (generic, ntfy, Discord, Slack)</text>
 
     <!-- Stage 3: Localhost UI & Management API -->
-    <rect x="404" y="398" width="440" height="82" rx="10" fill="#121822" stroke="#273142" stroke-width="1.2" />
-    <rect x="404" y="398" width="4" height="82" rx="2" fill="#3fb950" />
-    <text x="422" y="419" class="sans card-title">3. Localhost UI &amp; Management API</text>
-    <text x="832" y="418" text-anchor="end" class="mono" font-size="10.2" fill="#7d8590">main.py · explain.py</text>
-    <text x="422" y="440" class="sans body-bright">React UI + REST API bound to 127.0.0.1:8080 (CSP + CSRF + SPA lock)</text>
-    <text x="422" y="460" class="sans body">Sanitizes telemetry in untrusted tags &amp; issues one-time Explain nonces</text>
+    <rect x="414" y="430" width="464" height="96" rx="10" fill="#121721" stroke="#263042" stroke-width="1.2" />
+    <rect x="414" y="430" width="4" height="96" rx="2" fill="#3fb950" />
+    <text x="432" y="451" class="sans card-title">3. Localhost UI &amp; Management API</text>
+    <text x="866" y="450" text-anchor="end" class="mono" font-size="9.6" fill="#7d8590">main · security · explain</text>
+    <text x="432" y="472" class="sans body-bright">React PWA + REST API bound to 127.0.0.1:8080 (CSP + CSRF + Origin checks)</text>
+    <text x="432" y="490" class="sans body">Optional HttpOnly admin session cookie (WATCHDOG_ADMIN_TOKEN)</text>
+    <text x="432" y="508" class="sans body">Sanitizes telemetry in untrusted tags &amp; issues 5-min one-time Explain nonces</text>
   </g>
 
   <!-- ==================== COLUMN 2 BOTTOM: HOST SQLITE & TOKEN ==================== -->
   <g>
-    <rect x="388" y="528" width="472" height="140" rx="12" fill="#121822" stroke="#26633b" stroke-width="1.3" />
-    <path d="M 400 528 L 848 528 A 12 12 0 0 1 860 540 L 860 542 L 388 542 L 388 540 A 12 12 0 0 1 400 528 Z" fill="#3fb950" fill-opacity="0.24" />
-    <text x="404" y="561" class="sans section-label" fill="#3fb950">HOST BIND MOUNT</text>
-    <text x="844" y="561" text-anchor="end" class="mono chip-text" fill="#56d364">./data (mode 0700)</text>
-    <text x="404" y="582" class="sans card-title">SQLite Database (WAL Mode) &amp; Ingest Secret</text>
+    <rect x="398" y="572" width="496" height="168" rx="12" fill="#121721" stroke="#26633b" stroke-width="1.3" />
+    <path d="M 410 572 L 882 572 A 12 12 0 0 1 894 584 L 894 586 L 398 586 L 398 584 A 12 12 0 0 1 410 572 Z" fill="#3fb950" fill-opacity="0.24" />
+    <text x="414" y="605" class="sans section-label" fill="#3fb950">HOST BIND MOUNT</text>
+    <text x="878" y="605" text-anchor="end" class="mono chip-text" fill="#56d364">./data (mode 0700)</text>
+    <text x="414" y="626" class="sans card-title">SQLite Database (WAL Mode) &amp; Ingest Secret</text>
 
     <!-- File pills -->
-    <g transform="translate(404, 593)">
+    <g transform="translate(414, 637)">
       <rect x="0" y="0" width="136" height="20" rx="5" fill="#102317" stroke="#26633b" />
       <text x="68" y="13.5" text-anchor="middle" class="mono table-chip" fill="#56d364">watchdog.db (0600)</text>
 
-      <rect x="144" y="0" width="146" height="20" rx="5" fill="#231c0f" stroke="#5c4617" />
-      <text x="217" y="13.5" text-anchor="middle" class="mono table-chip" fill="#e3b341">.ingest_token (0600)</text>
+      <rect x="144" y="0" width="144" height="20" rx="5" fill="#231c0f" stroke="#5c4617" />
+      <text x="216" y="13.5" text-anchor="middle" class="mono table-chip" fill="#e3b341">.ingest_token (0600)</text>
 
-      <text x="302" y="13.5" class="sans" font-size="10.5" fill="#8b949e">14d retention pruning</text>
+      <text x="300" y="13.5" class="sans" font-size="10.4" fill="#8b949e">14d retention · 12 tables</text>
     </g>
 
-    <!-- Table pills -->
-    <g transform="translate(404, 621)">
-      <rect x="0" y="0" width="52" height="19" rx="4" fill="#0d1119" stroke="#273142" />
-      <text x="26" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">devices</text>
+    <!-- Table pills row 1 (6 tables, spans 464px) -->
+    <g transform="translate(414, 665)">
+      <rect x="0" y="0" width="56" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="28" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">devices</text>
 
-      <rect x="57" y="0" width="74" height="19" rx="4" fill="#0d1119" stroke="#273142" />
-      <text x="94" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">dns_queries</text>
+      <rect x="61" y="0" width="88" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="105" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">device_events</text>
 
-      <rect x="136" y="0" width="46" height="19" rx="4" fill="#0d1119" stroke="#273142" />
-      <text x="159" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">alerts</text>
+      <rect x="154" y="0" width="78" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="193" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">dns_queries</text>
 
-      <rect x="187" y="0" width="86" height="19" rx="4" fill="#0d1119" stroke="#273142" />
-      <text x="230" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">device_events</text>
+      <rect x="237" y="0" width="96" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="285" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">device_domains</text>
 
-      <rect x="278" y="0" width="93" height="19" rx="4" fill="#0d1119" stroke="#273142" />
-      <text x="324.5" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">device_domains</text>
+      <rect x="338" y="0" width="50" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="363" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">alerts</text>
 
-      <rect x="376" y="0" width="66" height="19" rx="4" fill="#0d1119" stroke="#273142" />
-      <text x="409" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">mute_rules</text>
+      <rect x="393" y="0" width="71" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="428.5" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">mute_rules</text>
     </g>
 
-    <text x="404" y="657" class="sans body">Persistent host storage · Safe external <tspan class="mono" fill="#56d364">sqlite3 -readonly</tspan> inspection</text>
+    <!-- Table pills row 2 (6 tables, spans 464px) -->
+    <g transform="translate(414, 689)">
+      <rect x="0" y="0" width="94" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="47" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">router_snapshots</text>
+
+      <rect x="98" y="0" width="70" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="133" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">wifi_clients</text>
+
+      <rect x="172" y="0" width="66" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="205" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">wifi_events</text>
+
+      <rect x="242" y="0" width="88" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="286" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">wireguard_peers</text>
+
+      <rect x="334" y="0" width="60" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="364" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">wan_probes</text>
+
+      <rect x="398" y="0" width="66" height="19" rx="4" fill="#0d1119" stroke="#263042" />
+      <text x="431" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">app_settings</text>
+    </g>
+
+    <text x="414" y="727" class="sans body">Persistent host storage · Safe external <tspan class="mono" fill="#56d364">sqlite3 -readonly</tspan> inspection</text>
   </g>
 
   <!-- ==================== COLUMN 3: OPERATOR & AI ==================== -->
   <g>
-    <!-- Card 1: Browser Dashboard -->
-    <rect x="972" y="96" width="276" height="174" rx="12" fill="#121822" stroke="#273142" stroke-width="1.2" />
-    <path d="M 984 96 L 1236 96 A 12 12 0 0 1 1248 108 L 1248 110 L 972 110 L 972 108 A 12 12 0 0 1 984 96 Z" fill="#58a6ff" fill-opacity="0.24" />
-    <text x="988" y="129" class="sans section-label" fill="#58a6ff">OPERATOR UI</text>
-    <text x="1232" y="129" text-anchor="end" class="mono chip-text" fill="#79c0ff">127.0.0.1:8080</text>
-    <text x="988" y="149" class="sans card-title">Browser Dashboard</text>
-    <text x="988" y="172" class="sans body-bright">• Live DNS timeline &amp; rcode charts</text>
-    <text x="988" y="192" class="sans body-bright">• Device inventory &amp; trust tagging</text>
-    <text x="988" y="212" class="sans body-bright">• Alert triage, mute &amp; allowlist rules</text>
-    <text x="988" y="232" class="sans body-bright">• One-click <tspan font-weight="700" fill="#d2a8ff">Explain</tspan> modal</text>
-    <text x="998" y="250" class="sans body">issues 5-min one-time launch nonce</text>
+    <!-- Card 1: Browser Dashboard & Mobile PWA -->
+    <rect x="1006" y="94" width="282" height="202" rx="12" fill="#121721" stroke="#263042" stroke-width="1.2" />
+    <path d="M 1018 94 L 1276 94 A 12 12 0 0 1 1288 106 L 1288 108 L 1006 108 L 1006 106 A 12 12 0 0 1 1018 94 Z" fill="#58a6ff" fill-opacity="0.24" />
+    <text x="1022" y="127" class="sans section-label" fill="#58a6ff">OPERATOR UI</text>
+    <text x="1272" y="127" text-anchor="end" class="mono chip-text" fill="#79c0ff">127.0.0.1:8080</text>
+    <text x="1022" y="147" class="sans card-title">Dashboard &amp; Mobile PWA</text>
+    <text x="1022" y="170" class="sans body-bright">• DNS timeline, analytics &amp; rcode charts</text>
+    <text x="1022" y="190" class="sans body-bright">• Router health, WAN probes &amp; Wi-Fi</text>
+    <text x="1022" y="210" class="sans body-bright">• Device roster, alerts, mutes &amp; Settings</text>
+    <text x="1022" y="230" class="sans body-bright">• Optional <tspan fill="#79c0ff">Tailscale Serve (:443)</tspan> PWA</text>
+    <text x="1022" y="250" class="sans body-bright">• One-click <tspan font-weight="700" fill="#d2a8ff">Explain</tspan> modal</text>
+    <text x="1032" y="268" class="sans body">issues 5-min one-time launch nonce</text>
+    <text x="1032" y="284" class="sans body">or copy / download prompt on mobile</text>
 
     <!-- Card 2: On-Demand AI Investigation -->
-    <rect x="972" y="316" width="276" height="178" rx="12" fill="#151326" stroke="#5a3b91" stroke-width="1.3" />
-    <path d="M 984 316 L 1236 316 A 12 12 0 0 1 1248 328 L 1248 330 L 972 330 L 972 328 A 12 12 0 0 1 984 316 Z" fill="#bc8cff" fill-opacity="0.28" />
-    <text x="988" y="349" class="sans section-label" fill="#bc8cff">ON-DEMAND AI</text>
-    <text x="1232" y="349" text-anchor="end" class="mono chip-text" fill="#d2a8ff">read-only</text>
-    <text x="988" y="369" class="sans card-title">Omarchy / Frontier Model</text>
-    <text x="988" y="392" class="sans body-bright">• Handler validates URI &amp; consumes</text>
-    <text x="998" y="408" class="sans body-bright">nonce via <tspan class="mono" font-size="10.2" fill="#d2a8ff">/api/explain/consume</tspan></text>
-    <text x="988" y="430" class="sans body-bright">• Telemetry isolated inside</text>
-    <text x="998" y="446" class="mono" font-size="10" fill="#d2a8ff">&lt;untrusted_network_data&gt;</text>
-    <text x="988" y="468" class="sans body">• Queries host DB read-only (no local LLM)</text>
+    <rect x="1006" y="346" width="282" height="194" rx="12" fill="#151326" stroke="#5a3b91" stroke-width="1.3" />
+    <path d="M 1018 346 L 1276 346 A 12 12 0 0 1 1288 358 L 1288 360 L 1006 360 L 1006 358 A 12 12 0 0 1 1018 346 Z" fill="#bc8cff" fill-opacity="0.28" />
+    <text x="1022" y="379" class="sans section-label" fill="#bc8cff">ON-DEMAND AI</text>
+    <text x="1272" y="379" text-anchor="end" class="mono chip-text" fill="#d2a8ff">read-only</text>
+    <text x="1022" y="399" class="sans card-title">Omarchy / Frontier Model</text>
+    <text x="1022" y="422" class="sans body-bright">• Handler validates loopback URI &amp;</text>
+    <text x="1032" y="438" class="sans body-bright">consumes via <tspan class="mono" font-size="9.5" fill="#d2a8ff">/api/explain/consume</tspan></text>
+    <text x="1022" y="460" class="sans body-bright">• Untrusted telemetry isolated inside</text>
+    <text x="1032" y="476" class="mono" font-size="9.8" fill="#d2a8ff">&lt;untrusted_network_data&gt;</text>
+    <text x="1022" y="498" class="sans body">• Queries host DB read-only (no local LLM)</text>
+    <text x="1022" y="516" class="sans body">• Rewrites /app paths to host checkout</text>
 
     <!-- Card 3: NETWORK_CONTEXT.md -->
-    <rect x="972" y="528" width="276" height="140" rx="12" fill="#121822" stroke="#3a2d5c" stroke-width="1.2" />
-    <text x="988" y="551" class="sans section-label" fill="#bc8cff">AGENT PLAYBOOK</text>
-    <text x="988" y="573" class="mono card-title" fill="#f0f6fc">NETWORK_CONTEXT.md</text>
-    <text x="988" y="596" class="sans body">Documents SQLite tables, 7 anomaly</text>
-    <text x="988" y="613" class="sans body">rules, and safe <tspan class="mono" fill="#56d364">sqlite3 -readonly</tspan></text>
-    <text x="988" y="630" class="sans body">recipes so any AI agent investigates</text>
-    <text x="988" y="647" class="sans body">without mutating live collector state</text>
+    <rect x="1006" y="572" width="282" height="168" rx="12" fill="#121721" stroke="#3a2d5c" stroke-width="1.2" />
+    <text x="1022" y="595" class="sans section-label" fill="#bc8cff">AGENT PLAYBOOK</text>
+    <text x="1022" y="617" class="mono card-title" fill="#f0f6fc">NETWORK_CONTEXT.md</text>
+    <text x="1022" y="641" class="sans body">Documents all 12 SQLite tables, 9 rules,</text>
+    <text x="1022" y="658" class="sans body">offline gap semantics, and safe</text>
+    <text x="1022" y="675" class="sans body"><tspan class="mono" fill="#56d364">sqlite3 -readonly</tspan> investigation recipes</text>
+    <text x="1022" y="692" class="sans body">so any AI agent investigates anomalies</text>
+    <text x="1022" y="709" class="sans body">without mutating live collector state</text>
   </g>
 
   <!-- ==================== CONNECTORS & ARROWS ==================== -->
   <g fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <!-- 1. OpenWrt dnsmasq -> Ingest (UDP :5514, IP allowlist) -->
-    <path d="M 280 206 L 402 206" stroke="#58a6ff" marker-end="url(#arrow-blue)" />
-    <rect x="288" y="168" width="92" height="30" rx="5" fill="#0d1117" stroke="#2f5a91" stroke-width="1" />
-    <text x="334" y="180.5" text-anchor="middle" class="mono edge-label" fill="#79c0ff">UDP :5514</text>
-    <text x="334" y="193" text-anchor="middle" class="sans edge-sub">IP allowlist</text>
+    <!-- 1. OpenWrt dnsmasq/hostapd -> Ingest (UDP :5514, IP allowlist) -->
+    <path d="M 288 214 L 412 214" stroke="#58a6ff" marker-end="url(#arrow-blue)" />
+    <rect x="296" y="176" width="96" height="30" rx="5" fill="#0b0e14" stroke="#2f5a91" stroke-width="1" />
+    <text x="344" y="188.5" text-anchor="middle" class="mono edge-label" fill="#79c0ff">UDP :5514</text>
+    <text x="344" y="201" text-anchor="middle" class="sans edge-sub">IP allowlist</text>
 
     <!-- 2. OpenWrt shipper -> Ingest (HTTP :8081, Bearer + IP) -->
-    <path d="M 280 392 L 334 392 L 334 236 L 402 236" stroke="#3fb950" marker-end="url(#arrow-green)" />
-    <rect x="287" y="294" width="94" height="32" rx="5" fill="#0d1117" stroke="#26633b" stroke-width="1" />
-    <text x="334" y="307.5" text-anchor="middle" class="mono edge-label" fill="#56d364">HTTP :8081</text>
-    <text x="334" y="320.5" text-anchor="middle" class="sans edge-sub">Bearer + IP</text>
+    <path d="M 288 424 L 344 424 L 344 246 L 412 246" stroke="#3fb950" marker-end="url(#arrow-green)" />
+    <rect x="296" y="318" width="96" height="32" rx="5" fill="#0b0e14" stroke="#26633b" stroke-width="1" />
+    <text x="344" y="331.5" text-anchor="middle" class="mono edge-label" fill="#56d364">HTTP :8081</text>
+    <text x="344" y="344" text-anchor="middle" class="sans edge-sub">Bearer + IP</text>
 
     <!-- 3. Internal pipeline arrows inside Podman -->
-    <path d="M 624 262 L 624 276" stroke="#7d8590" marker-end="url(#arrow-muted)" />
-    <path d="M 624 382 L 624 396" stroke="#7d8590" marker-end="url(#arrow-muted)" />
+    <path d="M 646 276 L 646 290" stroke="#7d8590" marker-end="url(#arrow-muted)" />
+    <path d="M 646 414 L 646 428" stroke="#7d8590" marker-end="url(#arrow-muted)" />
 
     <!-- 4. Podman <-> Host Bind Mount (SQLite WAL) -->
-    <path d="M 624 495 L 624 526" stroke="#3fb950" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)" />
-    <rect x="634" y="501" width="114" height="19" rx="5" fill="#0d1117" stroke="#26633b" stroke-width="1" />
-    <text x="691" y="514" text-anchor="middle" class="mono edge-label" fill="#56d364">read / write WAL</text>
+    <path d="M 646 541 L 646 570" stroke="#3fb950" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)" />
+    <rect x="656" y="546" width="116" height="19" rx="5" fill="#0b0e14" stroke="#26633b" stroke-width="1" />
+    <text x="714" y="559" text-anchor="middle" class="mono edge-label" fill="#56d364">read / write WAL</text>
 
-    <!-- 5. Localhost FastAPI -> Browser Dashboard (127.0.0.1:8080) -->
-    <path d="M 844 424 L 916 424 L 916 184 L 970 184" stroke="#58a6ff" marker-end="url(#arrow-blue)" />
-    <rect x="864" y="284" width="104" height="32" rx="5" fill="#0d1117" stroke="#2f5a91" stroke-width="1" />
-    <text x="916" y="297.5" text-anchor="middle" class="mono" font-size="9.2" font-weight="600" fill="#79c0ff">127.0.0.1:8080</text>
-    <text x="916" y="310.5" text-anchor="middle" class="sans edge-sub">localhost only</text>
+    <!-- 5. Localhost FastAPI -> Browser Dashboard (127.0.0.1:8080 / Tailscale) -->
+    <path d="M 878 468 L 950 468 L 950 194 L 1004 194" stroke="#58a6ff" marker-end="url(#arrow-blue)" />
+    <rect x="897" y="302" width="106" height="32" rx="5" fill="#0b0e14" stroke="#2f5a91" stroke-width="1" />
+    <text x="950" y="315.5" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#79c0ff">127.0.0.1:8080</text>
+    <text x="950" y="328" text-anchor="middle" class="sans edge-sub">local / Tailscale</text>
 
     <!-- 6. Browser Dashboard -> On-Demand AI (openwrt-explain:// + one-time nonce) -->
-    <path d="M 1110 270 L 1110 314" stroke="#bc8cff" marker-end="url(#arrow-purple)" />
-    <rect x="1120" y="276" width="128" height="32" rx="5" fill="#0d1117" stroke="#5a3b91" stroke-width="1" />
-    <text x="1184" y="289.5" text-anchor="middle" class="mono" font-size="9.1" font-weight="600" fill="#d2a8ff">openwrt-explain://</text>
-    <text x="1184" y="302.5" text-anchor="middle" class="sans edge-sub">one-time nonce</text>
+    <path d="M 1147 296 L 1147 344" stroke="#bc8cff" marker-end="url(#arrow-purple)" />
+    <rect x="1156" y="304" width="128" height="32" rx="5" fill="#0b0e14" stroke="#5a3b91" stroke-width="1" />
+    <text x="1220" y="317.5" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#d2a8ff">openwrt-explain://</text>
+    <text x="1220" y="330" text-anchor="middle" class="sans edge-sub">one-time nonce</text>
 
     <!-- 7. Host SQLite (read-only) -> On-Demand AI -->
-    <path d="M 860 588 L 916 588 L 916 462 L 970 462" stroke="#3fb950" stroke-dasharray="4 3" marker-end="url(#arrow-green)" />
-    <rect x="868" y="510" width="96" height="32" rx="5" fill="#0d1117" stroke="#26633b" stroke-width="1" />
-    <text x="916" y="523.5" text-anchor="middle" class="mono edge-label" fill="#56d364">sqlite3</text>
-    <text x="916" y="536.5" text-anchor="middle" class="mono edge-label" fill="#56d364">-readonly</text>
+    <path d="M 894 640 L 950 640 L 950 504 L 1004 504" stroke="#3fb950" stroke-dasharray="4 3" marker-end="url(#arrow-green)" />
+    <rect x="902" y="556" width="96" height="32" rx="5" fill="#0b0e14" stroke="#26633b" stroke-width="1" />
+    <text x="950" y="569.5" text-anchor="middle" class="mono edge-label" fill="#56d364">sqlite3</text>
+    <text x="950" y="582" text-anchor="middle" class="mono edge-label" fill="#56d364">-readonly</text>
 
     <!-- 8. NETWORK_CONTEXT.md -> On-Demand AI -->
-    <path d="M 1110 528 L 1110 496" stroke="#bc8cff" stroke-dasharray="4 3" marker-end="url(#arrow-purple)" />
-    <rect x="1120" y="502" width="108" height="20" rx="5" fill="#0d1117" stroke="#5a3b91" stroke-width="1" />
-    <text x="1174" y="515.5" text-anchor="middle" class="sans edge-label" fill="#d2a8ff">schema &amp; rules</text>
+    <path d="M 1147 572 L 1147 542" stroke="#bc8cff" stroke-dasharray="4 3" marker-end="url(#arrow-purple)" />
+    <rect x="1156" y="547" width="112" height="20" rx="5" fill="#0b0e14" stroke="#5a3b91" stroke-width="1" />
+    <text x="1212" y="560.5" text-anchor="middle" class="sans edge-label" fill="#d2a8ff">schema &amp; rules</text>
   </g>
 </svg>
