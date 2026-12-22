@@ -13,18 +13,52 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_PATH="$REPO_ROOT/scripts/omarchy-explain-handler.sh"
 API_BASE="${WATCHDOG_API_BASE_URL:-http://127.0.0.1:8080}"
-AGENT_CMD="${WATCHDOG_AGENT_CMD:-agy}"
+AGENT_CMD="${WATCHDOG_AGENT_CMD:-}"
 ADMIN_TOKEN="${WATCHDOG_ADMIN_TOKEN:-}"
 
+is_safe_desktop_exec_path() {
+  [[ "$1" =~ ^[A-Za-z0-9._/@:+-]+$ ]]
+}
+
 install_handler() {
-  local desktop_dir="$HOME/.local/share/applications"
+  local data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+  local desktop_dir="$data_home/applications"
   local desktop_file="$desktop_dir/openwrt-explain.desktop"
   mkdir -p "$desktop_dir"
+
+  # xdg-open's generic desktop launcher checks `command -v` on the first word of
+  # Exec=, which requires the handler to be executable and unquoted.
+  if [[ ! -x "$SCRIPT_PATH" ]]; then
+    chmod +x "$SCRIPT_PATH"
+  fi
+
+  local exec_path="$SCRIPT_PATH"
+  if ! is_safe_desktop_exec_path "$exec_path"; then
+    # xdg-open's generic desktop parser (used on Hyprland/Omarchy) does not
+    # strip double quotes from Exec=. When the repo path contains spaces or
+    # desktop-entry special characters, route through a space-free wrapper.
+    local wrapper_dir="$data_home/openwrt-watchdog"
+    local wrapper_path="$wrapper_dir/explain-handler.sh"
+    mkdir -p "$wrapper_dir"
+    local quoted_script
+    printf -v quoted_script '%q' "$SCRIPT_PATH"
+    cat > "$wrapper_path" <<EOF
+#!/usr/bin/env bash
+exec ${quoted_script} "\$@"
+EOF
+    chmod 700 "$wrapper_path"
+    if is_safe_desktop_exec_path "$wrapper_path"; then
+      exec_path="$wrapper_path"
+    else
+      exec_path="${SCRIPT_PATH// /\\ }"
+    fi
+  fi
+
   cat > "$desktop_file" <<EOF
 [Desktop Entry]
 Type=Application
 Name=OpenWrt Watchdog Explain
-Exec="${SCRIPT_PATH}" %u
+Exec=${exec_path} %u
 Terminal=false
 NoDisplay=true
 MimeType=x-scheme-handler/openwrt-explain;
@@ -36,9 +70,15 @@ EOF
 
 build_agent_argv() {
   local -a parts=()
-  read -r -a parts <<< "$AGENT_CMD"
+  if [[ -n "$AGENT_CMD" ]]; then
+    read -r -a parts <<< "$AGENT_CMD"
+  fi
   if [[ ${#parts[@]} -eq 0 ]]; then
-    parts=(agy)
+    if command -v agy >/dev/null 2>&1 || ! command -v omarchy-agent >/dev/null 2>&1; then
+      parts=(agy)
+    else
+      parts=(omarchy-agent)
+    fi
   fi
 
   local bin_name
@@ -48,7 +88,7 @@ build_agent_argv() {
     local arg
     for arg in "${parts[@]:1}"; do
       case "$arg" in
-        -i|--prompt-interactive|-p|--print|--prompt)
+        -i|--prompt-interactive|--prompt-interactive=*|-p|--print|--print=*|--prompt|--prompt=*)
           has_prompt_flag=1
           break
           ;;
@@ -57,25 +97,52 @@ build_agent_argv() {
     if [[ $has_prompt_flag -eq 0 ]]; then
       parts+=(-i)
     fi
+  elif [[ "$bin_name" == "omarchy-agent" ]]; then
+    local has_inline=0
+    local has_prompt_flag=0
+    local arg
+    for arg in "${parts[@]:1}"; do
+      case "$arg" in
+        --inline) has_inline=1 ;;
+        --prompt) has_prompt_flag=1 ;;
+      esac
+    done
+    if [[ $has_inline -eq 0 ]]; then
+      parts+=(--inline)
+    fi
+    if [[ $has_prompt_flag -eq 0 ]]; then
+      parts+=(--prompt)
+    fi
   fi
 
   AGENT_ARGV=("${parts[@]}")
 }
 
+launch_detached() {
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" </dev/null >/dev/null 2>&1 &
+  else
+    "$@" </dev/null >/dev/null 2>&1 &
+  fi
+}
+
+PROMPT_FILE=""
+LAUNCHED=0
+
+cleanup_prompt_file() {
+  if [[ "${LAUNCHED:-0}" -eq 0 && -n "${PROMPT_FILE:-}" && -f "$PROMPT_FILE" ]]; then
+    rm -f "$PROMPT_FILE"
+  fi
+}
+
 handle_uri() {
   local uri="$1"
-  local prompt_file
   umask 077
-  prompt_file="$(mktemp /tmp/openwrt-explain-prompt.XXXXXX.md)"
-  local launched=0
-  cleanup() {
-    if [[ $launched -eq 0 && -f "$prompt_file" ]]; then
-      rm -f "$prompt_file"
-    fi
-  }
-  trap cleanup EXIT
+  PROMPT_FILE="$(mktemp /tmp/openwrt-explain-prompt.XXXXXX.md)"
+  LAUNCHED=0
+  trap cleanup_prompt_file EXIT
 
-  python3 - "$uri" "$API_BASE" "$prompt_file" "$REPO_ROOT" "$ADMIN_TOKEN" <<'PY'
+  python3 - "$uri" "$API_BASE" "$PROMPT_FILE" "$REPO_ROOT" "$ADMIN_TOKEN" <<'PY'
 import json, os, re, sys, urllib.parse, urllib.request
 
 uri, api_base, out_path, repo_root, admin_token = sys.argv[1:6]
@@ -141,17 +208,17 @@ PY
     'cd "$1" && prompt="$(cat "$2")" && rm -f "$2" && shift 2 && "$@" "$prompt"; exec bash'
     _
     "$REPO_ROOT"
-    "$prompt_file"
+    "$PROMPT_FILE"
     "${AGENT_ARGV[@]}"
   )
 
-  launched=1
+  LAUNCHED=1
   if command -v xdg-terminal-exec >/dev/null 2>&1; then
-    xdg-terminal-exec "${runner_cmd[@]}" &
+    launch_detached xdg-terminal-exec -- "${runner_cmd[@]}"
   elif command -v ghostty >/dev/null 2>&1; then
-    ghostty -e "${runner_cmd[@]}" &
+    launch_detached ghostty -e "${runner_cmd[@]}"
   elif command -v alacritty >/dev/null 2>&1; then
-    alacritty -e "${runner_cmd[@]}" &
+    launch_detached alacritty -e "${runner_cmd[@]}"
   else
     "${runner_cmd[@]}"
   fi
