@@ -1,0 +1,358 @@
+import type {
+  AlertItem,
+  HealthStatus,
+  Overview,
+  RouterStatusPayload,
+} from "../api";
+
+export type HealthTone = "ok" | "warn" | "danger";
+
+export type HealthNavigationTarget =
+  | {
+      tab: "alerts";
+      alertFilter?: "all" | "suspicious" | "worth_a_look";
+    }
+  | {
+      tab: "router";
+      section?: "vitals" | "wan" | "wan-probes";
+    }
+  | {
+      tab: "logs";
+    };
+
+export interface HealthReason {
+  id: string;
+  label: string;
+  detail: string;
+  penalty: number;
+  tone: Exclude<HealthTone, "ok">;
+  target: HealthNavigationTarget;
+}
+
+export interface NetworkHealthInput {
+  overview?: Overview | null;
+  routerStatus?: RouterStatusPayload | null;
+  alerts?: AlertItem[] | null;
+  health?: HealthStatus | null;
+}
+
+export interface NetworkHealthResult {
+  score: number;
+  tone: HealthTone;
+  label: "Healthy" | "Degraded" | "Critical";
+  summary: string;
+  totalPenalty: number;
+  reasons: HealthReason[];
+  hasData: boolean;
+}
+
+export const HEALTH_SCORE_THRESHOLDS = {
+  okMin: 85,
+  warnMin: 60,
+  telemetryStaleSeconds: 600,
+  wanUptimeWarnPct: 99,
+  wanUptimeCriticalPct: 95,
+  memWarnPct: 70,
+  memCriticalPct: 85,
+  load1mWarn: 2.0,
+  load1mCritical: 4.0,
+  tempWarnC: 60,
+  tempCriticalC: 75,
+} as const;
+
+export const HEALTH_SCORE_WEIGHTS = {
+  wanDown: 45,
+  wanAllProbesFailing: 42,
+  wanPartialProbesFailing: 16,
+  wanUptimeCritical: 18,
+  wanUptimeWarn: 8,
+  telemetryStale: 16,
+  collectorStale: 12,
+  memCritical: 16,
+  memWarn: 8,
+  loadCritical: 16,
+  loadWarn: 8,
+  tempCritical: 16,
+  tempWarn: 7,
+  suspiciousAlertEach: 16,
+  suspiciousAlertMax: 42,
+  worthALookAlertEach: 5,
+  worthALookAlertMax: 20,
+} as const;
+
+function formatAgeBrief(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "";
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (hours < 24) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
+function resolveTone(score: number): HealthTone {
+  if (score >= HEALTH_SCORE_THRESHOLDS.okMin) return "ok";
+  if (score >= HEALTH_SCORE_THRESHOLDS.warnMin) return "warn";
+  return "danger";
+}
+
+function toneLabel(tone: HealthTone): NetworkHealthResult["label"] {
+  if (tone === "ok") return "Healthy";
+  if (tone === "warn") return "Degraded";
+  return "Critical";
+}
+
+export function computeNetworkHealthScore(
+  input: NetworkHealthInput
+): NetworkHealthResult {
+  const { overview, routerStatus, alerts, health } = input;
+  const hasData = Boolean(
+    overview || routerStatus || health || (alerts && alerts.length > 0)
+  );
+
+  const reasons: HealthReason[] = [];
+  const latest = routerStatus?.latest ?? null;
+
+  // 1. Router-reported WAN link status
+  if (latest && latest.wan_up === false) {
+    const ifaceHint = latest.wan_device ? ` (${latest.wan_device})` : "";
+    reasons.push({
+      id: "wan_down",
+      label: "WAN link down",
+      detail: `Router reports WAN link is down${ifaceHint}.`,
+      penalty: HEALTH_SCORE_WEIGHTS.wanDown,
+      tone: "danger",
+      target: { tab: "router", section: "wan" },
+    });
+  }
+
+  // 2. Host-side WAN probes (current target failures & 24h uptime degradation)
+  const wanProbes = routerStatus?.wan_probes ?? null;
+  const probeTargets = wanProbes?.targets ?? [];
+  const failingTargets = probeTargets.filter((t) => !t.latest_success);
+  const allTargetsFailing =
+    probeTargets.length > 0 && failingTargets.length === probeTargets.length;
+
+  if (allTargetsFailing) {
+    const names = failingTargets.map((t) => t.target).join(", ");
+    reasons.push({
+      id: "wan_probes_down",
+      label: "All WAN probes failing",
+      detail: `${failingTargets.length}/${probeTargets.length} host WAN probe targets unreachable (${names}).`,
+      penalty: HEALTH_SCORE_WEIGHTS.wanAllProbesFailing,
+      tone: "danger",
+      target: { tab: "router", section: "wan-probes" },
+    });
+  } else if (failingTargets.length > 0) {
+    const names = failingTargets.map((t) => t.target).join(", ");
+    reasons.push({
+      id: "wan_probes_partial",
+      label: `${failingTargets.length}/${probeTargets.length} WAN probes failing`,
+      detail: `Host WAN probe failing for ${names}.`,
+      penalty: HEALTH_SCORE_WEIGHTS.wanPartialProbesFailing,
+      tone: "warn",
+      target: { tab: "router", section: "wan-probes" },
+    });
+  }
+
+  const uptimePct = wanProbes?.overall_uptime_pct ?? null;
+  if (!allTargetsFailing && uptimePct != null && Number.isFinite(uptimePct)) {
+    if (uptimePct < HEALTH_SCORE_THRESHOLDS.wanUptimeCriticalPct) {
+      reasons.push({
+        id: "wan_uptime_critical",
+        label: `WAN uptime ${uptimePct.toFixed(1)}%`,
+        detail: `24h host WAN probe uptime is ${uptimePct.toFixed(2)}% (below ${HEALTH_SCORE_THRESHOLDS.wanUptimeCriticalPct}%).`,
+        penalty: HEALTH_SCORE_WEIGHTS.wanUptimeCritical,
+        tone: "danger",
+        target: { tab: "router", section: "wan-probes" },
+      });
+    } else if (uptimePct < HEALTH_SCORE_THRESHOLDS.wanUptimeWarnPct) {
+      reasons.push({
+        id: "wan_uptime_warn",
+        label: `WAN uptime ${uptimePct.toFixed(1)}%`,
+        detail: `24h host WAN probe uptime is ${uptimePct.toFixed(2)}% (below ${HEALTH_SCORE_THRESHOLDS.wanUptimeWarnPct}%).`,
+        penalty: HEALTH_SCORE_WEIGHTS.wanUptimeWarn,
+        tone: "warn",
+        target: { tab: "router", section: "wan-probes" },
+      });
+    }
+  }
+
+  // 3. Telemetry & collector staleness
+  const telemetryAgeSeconds = routerStatus?.telemetry_age_seconds ?? null;
+  const telemetryStale =
+    routerStatus?.telemetry_stale === true ||
+    (telemetryAgeSeconds != null &&
+      telemetryAgeSeconds > HEALTH_SCORE_THRESHOLDS.telemetryStaleSeconds);
+
+  if (telemetryStale) {
+    const ageLabel = formatAgeBrief(telemetryAgeSeconds);
+    reasons.push({
+      id: "telemetry_stale",
+      label: ageLabel ? `Telemetry stale · ${ageLabel}` : "Telemetry stale",
+      detail: ageLabel
+        ? `Last router telemetry snapshot was ${ageLabel} ago (> 10m threshold).`
+        : "Router telemetry snapshot is older than 10 minutes.",
+      penalty: HEALTH_SCORE_WEIGHTS.telemetryStale,
+      tone: "warn",
+      target: { tab: "router", section: "vitals" },
+    });
+  } else {
+    const collectorStatus = health?.collector_status ?? overview?.collector_status;
+    if (collectorStatus === "stale") {
+      reasons.push({
+        id: "collector_stale",
+        label: "Collector stale",
+        detail: "No recent syslog or telemetry ingestion from the router.",
+        penalty: HEALTH_SCORE_WEIGHTS.collectorStale,
+        tone: "warn",
+        target: { tab: "router", section: "vitals" },
+      });
+    }
+  }
+
+  // 4. Router hardware vitals (RAM pressure, 1m load average, SoC temperature)
+  if (latest) {
+    if (
+      latest.mem_used_pct != null &&
+      Number.isFinite(latest.mem_used_pct)
+    ) {
+      const memPct = latest.mem_used_pct;
+      if (memPct >= HEALTH_SCORE_THRESHOLDS.memCriticalPct) {
+        reasons.push({
+          id: "router_mem_critical",
+          label: `Router RAM ${Math.round(memPct)}%`,
+          detail: `Router memory usage is ${memPct.toFixed(1)}% (>= ${HEALTH_SCORE_THRESHOLDS.memCriticalPct}%).`,
+          penalty: HEALTH_SCORE_WEIGHTS.memCritical,
+          tone: "danger",
+          target: { tab: "router", section: "vitals" },
+        });
+      } else if (memPct >= HEALTH_SCORE_THRESHOLDS.memWarnPct) {
+        reasons.push({
+          id: "router_mem_warn",
+          label: `Router RAM ${Math.round(memPct)}%`,
+          detail: `Router memory usage is ${memPct.toFixed(1)}% (>= ${HEALTH_SCORE_THRESHOLDS.memWarnPct}%).`,
+          penalty: HEALTH_SCORE_WEIGHTS.memWarn,
+          tone: "warn",
+          target: { tab: "router", section: "vitals" },
+        });
+      }
+    }
+
+    if (latest.load_1m != null && Number.isFinite(latest.load_1m)) {
+      const load1m = latest.load_1m;
+      if (load1m >= HEALTH_SCORE_THRESHOLDS.load1mCritical) {
+        reasons.push({
+          id: "router_load_critical",
+          label: `CPU load ${load1m.toFixed(2)}`,
+          detail: `Router 1m load average is ${load1m.toFixed(2)} (>= ${HEALTH_SCORE_THRESHOLDS.load1mCritical.toFixed(1)}).`,
+          penalty: HEALTH_SCORE_WEIGHTS.loadCritical,
+          tone: "danger",
+          target: { tab: "router", section: "vitals" },
+        });
+      } else if (load1m >= HEALTH_SCORE_THRESHOLDS.load1mWarn) {
+        reasons.push({
+          id: "router_load_warn",
+          label: `CPU load ${load1m.toFixed(2)}`,
+          detail: `Router 1m load average is ${load1m.toFixed(2)} (>= ${HEALTH_SCORE_THRESHOLDS.load1mWarn.toFixed(1)}).`,
+          penalty: HEALTH_SCORE_WEIGHTS.loadWarn,
+          tone: "warn",
+          target: { tab: "router", section: "vitals" },
+        });
+      }
+    }
+
+    if (latest.temp_c != null && Number.isFinite(latest.temp_c)) {
+      const tempC = latest.temp_c;
+      if (tempC >= HEALTH_SCORE_THRESHOLDS.tempCriticalC) {
+        reasons.push({
+          id: "router_temp_critical",
+          label: `Router temp ${tempC.toFixed(1)}°C`,
+          detail: `Router SoC temperature is ${tempC.toFixed(1)}°C (>= ${HEALTH_SCORE_THRESHOLDS.tempCriticalC}°C).`,
+          penalty: HEALTH_SCORE_WEIGHTS.tempCritical,
+          tone: "danger",
+          target: { tab: "router", section: "vitals" },
+        });
+      } else if (tempC >= HEALTH_SCORE_THRESHOLDS.tempWarnC) {
+        reasons.push({
+          id: "router_temp_warn",
+          label: `Router temp ${tempC.toFixed(1)}°C`,
+          detail: `Router SoC temperature is ${tempC.toFixed(1)}°C (>= ${HEALTH_SCORE_THRESHOLDS.tempWarnC}°C).`,
+          penalty: HEALTH_SCORE_WEIGHTS.tempWarn,
+          tone: "warn",
+          target: { tab: "router", section: "vitals" },
+        });
+      }
+    }
+  }
+
+  // 5. Open alerts (prefer overview totals so active alert filters don't hide open alerts)
+  const openAlertsFromList = (alerts ?? []).filter((a) => a.status === "open");
+  const suspiciousOpen =
+    typeof overview?.suspicious_open === "number"
+      ? Math.max(0, overview.suspicious_open)
+      : openAlertsFromList.filter((a) => a.severity === "suspicious").length;
+  const worthALookOpen =
+    typeof overview?.worth_a_look_open === "number"
+      ? Math.max(0, overview.worth_a_look_open)
+      : openAlertsFromList.filter((a) => a.severity === "worth_a_look").length;
+
+  if (suspiciousOpen > 0) {
+    const penalty = Math.min(
+      HEALTH_SCORE_WEIGHTS.suspiciousAlertMax,
+      suspiciousOpen * HEALTH_SCORE_WEIGHTS.suspiciousAlertEach
+    );
+    reasons.push({
+      id: "alerts_suspicious",
+      label: `${suspiciousOpen} suspicious ${suspiciousOpen === 1 ? "alert" : "alerts"}`,
+      detail: `${suspiciousOpen} open suspicious ${suspiciousOpen === 1 ? "alert needs" : "alerts need"} review.`,
+      penalty,
+      tone: "danger",
+      target: { tab: "alerts", alertFilter: "suspicious" },
+    });
+  }
+
+  if (worthALookOpen > 0) {
+    const penalty = Math.min(
+      HEALTH_SCORE_WEIGHTS.worthALookAlertMax,
+      worthALookOpen * HEALTH_SCORE_WEIGHTS.worthALookAlertEach
+    );
+    reasons.push({
+      id: "alerts_worth_a_look",
+      label: `${worthALookOpen} worth-a-look ${worthALookOpen === 1 ? "alert" : "alerts"}`,
+      detail: `${worthALookOpen} open worth-a-look ${worthALookOpen === 1 ? "alert" : "alerts"}.`,
+      penalty,
+      tone: "warn",
+      target: { tab: "alerts", alertFilter: "worth_a_look" },
+    });
+  }
+
+  // Sort most severe and highest-impact reasons first
+  reasons.sort((a, b) => {
+    if (a.tone !== b.tone) {
+      return a.tone === "danger" ? -1 : 1;
+    }
+    return b.penalty - a.penalty;
+  });
+
+  const totalPenalty = reasons.reduce((sum, r) => sum + r.penalty, 0);
+  const score = Math.max(0, Math.min(100, Math.round(100 - totalPenalty)));
+  const tone = resolveTone(score);
+  const label = toneLabel(tone);
+
+  const summary = !hasData
+    ? "Waiting for router and collector data."
+    : reasons.length === 0
+    ? "All monitored WAN, router, and alert signals look healthy."
+    : `${reasons.length} active ${reasons.length === 1 ? "factor" : "factors"} impacting network health — click a chip to inspect.`;
+
+  return {
+    score,
+    tone,
+    label,
+    summary,
+    totalPenalty,
+    reasons,
+    hasData,
+  };
+}
