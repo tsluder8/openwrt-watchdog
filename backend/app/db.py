@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,8 @@ from typing import Any, Sequence
 
 from app.baselines import QuerySpikeBaselineStore
 from app.enrichment import classify_wan_exposure
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "new_domain_burst_threshold": 10,
@@ -312,6 +315,11 @@ CREATE INDEX IF NOT EXISTS idx_wg_daily_day ON wireguard_series_daily(day DESC);
 
 
 class WatchdogDB:
+    SQLITE_JOURNAL_SIZE_LIMIT = 16_777_216  # 16 MiB WAL size cap
+    SQLITE_CACHE_SIZE_KIB = -8000  # ~8 MB page cache cap
+    VACUUM_MIN_FREELIST_RATIO = 0.25
+    VACUUM_MIN_FREELIST_PAGES = 1000
+
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -328,6 +336,11 @@ class WatchdogDB:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute(
+                f"PRAGMA journal_size_limit={self.SQLITE_JOURNAL_SIZE_LIMIT};"
+            )
+            self._conn.execute(f"PRAGMA cache_size={self.SQLITE_CACHE_SIZE_KIB};")
+            self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.executescript(SCHEMA_SQL)
             self._run_migrations()
         self.query_baselines = QuerySpikeBaselineStore(self)
@@ -4026,8 +4039,87 @@ class WatchdogDB:
                 (wg_daily_cutoff_day,),
             ).rowcount
             if deleted > 0 or extra_deleted > 0:
-                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
+                self._run_post_prune_maintenance()
         # Flush buffered time-of-week baselines during periodic maintenance without
         # pruning them, preserving long-term seasonal baselines past raw log retention.
         self.query_baselines.flush()
         return deleted
+
+    def _checkpoint_wal_truncate(self) -> bool:
+        """Run ``PRAGMA wal_checkpoint(TRUNCATE)`` while holding ``self._lock``.
+
+        Returns True when the WAL was fully checkpointed and truncated, or False
+        when a concurrent reader/writer prevented completion. Never raises on
+        busy/locked errors so periodic retention maintenance stays resilient.
+        """
+        try:
+            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+        except sqlite3.OperationalError as exc:
+            logger.warning(
+                "SQLite WAL TRUNCATE checkpoint skipped (busy/locked): %s", exc
+            )
+            return False
+        if row is None:
+            return True
+        busy = int(row[0])
+        if busy != 0:
+            logger.warning(
+                "SQLite WAL TRUNCATE checkpoint incomplete (busy=%d, log=%d, checkpointed=%d)",
+                busy,
+                int(row[1]),
+                int(row[2]),
+            )
+            return False
+        return True
+
+    def _should_vacuum(self, page_count: int, freelist_count: int) -> bool:
+        return (
+            page_count > 0
+            and freelist_count > self.VACUUM_MIN_FREELIST_PAGES
+            and (freelist_count / page_count) > self.VACUUM_MIN_FREELIST_RATIO
+        )
+
+    def _run_post_prune_maintenance(self) -> bool:
+        """Truncate WAL after pruning and conditionally VACUUM if heavily fragmented.
+
+        Must be called while holding ``self._lock``. Returns True if ``VACUUM`` ran.
+        """
+        if self._conn.in_transaction:
+            self._conn.commit()
+        if not self._checkpoint_wal_truncate():
+            return False
+
+        try:
+            page_row = self._conn.execute("PRAGMA page_count;").fetchone()
+            freelist_row = self._conn.execute("PRAGMA freelist_count;").fetchone()
+        except sqlite3.OperationalError as exc:
+            logger.warning("SQLite freelist inspection skipped (busy/locked): %s", exc)
+            return False
+
+        page_count = int(page_row[0]) if page_row else 0
+        freelist_count = int(freelist_row[0]) if freelist_row else 0
+        if not self._should_vacuum(page_count, freelist_count):
+            return False
+
+        if self._conn.in_transaction:
+            self._conn.commit()
+        try:
+            self._conn.execute("VACUUM;")
+        except sqlite3.OperationalError as exc:
+            logger.warning(
+                "SQLite conditional VACUUM skipped (busy/locked, pages=%d, freelist=%d): %s",
+                page_count,
+                freelist_count,
+                exc,
+            )
+            return False
+
+        # VACUUM in WAL mode writes rebuilt pages through -wal; re-checkpoint to
+        # persist the compacted main DB file and truncate -wal back to 0 bytes.
+        self._checkpoint_wal_truncate()
+        logger.info(
+            "SQLite conditional VACUUM completed (reclaimed %d/%d free pages)",
+            freelist_count,
+            page_count,
+        )
+        return True
