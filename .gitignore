@@ -15,8 +15,13 @@ data/
 *.db
 *.db-wal
 *.db-shm
+.ingest_token
 .env
-.env.local
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
 
 # OS / Editor
 .DS_Store

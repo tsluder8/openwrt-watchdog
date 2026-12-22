@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Project-specific guide for coding agents working in `openwrt-dashboard`.
+Project-specific guide for coding agents working in `openwrt-watchdog` (public repository).
 
 ## Stack
 - **Backend:** Python 3.12+ managed with `uv` (`backend/pyproject.toml`), FastAPI, SQLite (WAL mode).
@@ -14,6 +14,12 @@ Project-specific guide for coding agents working in `openwrt-dashboard`.
 - **Frontend build:** `cd frontend && npm run build`
 - **Frontend dev server:** `cd frontend && npm run dev`
 - **Podman build & run:** `./scripts/run-podman.sh`
+
+## Public Repository & Privacy Guardrails (Required)
+- This repository is **public**. Never commit real Tailscale hostnames (`*.tail*.ts.net`), personal usernames or `/home/<user>` paths, personal email addresses, real home WAN IPs, real device MACs, webhook URLs, tokens, or anything under `data/`.
+- Use only RFC 1918 (`192.168.1.x`), RFC 5737 (`192.0.2.x`, `198.51.100.x`, `203.0.113.x`), and synthetic placeholder hostnames (`watchdog-host.tail12345.ts.net` / `<node>.<tailnet>.ts.net`) in tests, docs, and screenshots.
+- Keep `git config core.hooksPath .githooks` enabled so `.githooks/pre-commit` runs `./scripts/check-privacy.sh --staged` on every commit, and keep `git config user.email` set to a GitHub `@users.noreply.github.com` address.
+- Run `./scripts/check-privacy.sh --all` before pushing; GitHub Actions (`.github/workflows/ci.yml`) also enforces it on every push and PR.
 
 ## Conventions
 - Keep SQLite schema changes backwards-compatible and update `NETWORK_CONTEXT.md` whenever tables, columns, or anomaly rules change.
