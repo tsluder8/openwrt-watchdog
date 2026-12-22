@@ -7,7 +7,8 @@
 This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) and `hostapd` Wi-Fi events over UDP syslog (`:5514`), `/tmp/dhcp.leases` snapshots (`/api/ingest/leases`), passive router/Wi-Fi/WireGuard/ARP/IPv6 telemetry (`/api/ingest/telemetry`), and host-side TCP WAN latency probes into a local **SQLite** database (`./data/watchdog.db`, WAL mode) running inside a Podman container on the host ThinkPad. Because `./data/` is bind-mounted from the host, inspect the SQLite database directly in **read-only mode** (`sqlite3 -readonly data/watchdog.db`).
 
 ### Repository Layout
-- `backend/app/db.py` — SQLite schema, backwards-compatible migrations, WAL config, timeline/DNS analytics aggregation, router/Wi-Fi/WAN probe & outage storage, `app_settings`, mute rules, alert roll-up, and retention pruning.
+- `backend/app/db.py` — SQLite schema, backwards-compatible migrations, WAL config, timeline/DNS analytics aggregation, router/Wi-Fi/WAN probe & outage storage, `query_spike_baselines` persistence, `app_settings`, mute rules, alert roll-up, and retention pruning.
+- `backend/app/baselines.py` — Pure-Python `math` 168 hour-of-week `log1p(x)` baseline engine (`SlotStats`, `ClientBaseline`, `QuerySpikeBaselineStore`) with exact Welford warmup transitioning to slow EWMA, collector-offline gap immunity, and periodic/batched SQLite flushing.
 - `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `/tmp/hosts/odhcpd`, `wg`).
 - `backend/app/oui_data.py` — Offline IEEE OUI vendor prefix table (zero external dependencies).
 - `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, default device category inference, local domain tagging/threat heuristics, Shannon entropy, CDN/reverse-DNS high-entropy exemptions, and host-side WAN IPv4 exposure classification (`public`, `cgnat`, `private`, `unknown`).
@@ -174,6 +175,15 @@ Runtime-configurable rule thresholds, webhook overrides, and notification granul
 | `value_json` | TEXT | JSON-encoded setting value |
 | `updated_at` | TEXT | ISO-8601 UTC timestamp of last update |
 
+### `query_spike_baselines`
+Compact per-client 168 hour-of-week `log1p(x)` baseline state persisted periodically (hourly / batched or on clean shutdown) by `QuerySpikeBaselineStore` (`backend/app/baselines.py`). Retained across raw `dns_queries` retention pruning so long-term diurnal and weekly patterns persist; evicted automatically if a device is deleted.
+| Column | Type | Description |
+|---|---|---|
+| `client_key` | TEXT PK | Client MAC address when known, else client IP |
+| `slots_json` | TEXT | Compact sparse JSON object mapping UTC hour-of-week slot (`"0"` = Mon 00:00 .. `"167"` = Sun 23:00) to `[count, log_mean, log_var]` in `log1p(x)` space |
+| `last_bucket` | INTEGER | Highest completed 5-minute epoch bucket (`epoch // 300`) already absorbed into the baseline |
+| `updated_at` | TEXT | ISO-8601 UTC timestamp of last batched flush |
+
 ---
 
 ## 3. Deterministic Rules (`backend/app/rules.py`)
@@ -195,7 +205,7 @@ Alerts suppressed from webhooks remain visible in the dashboard alert feed.
 2. **`suspicious_domain` (`suspicious`)**: High-risk/uncommon TLD (`.ru`, `.su`, `.tk`, `.top`, `.xyz`, `.pw`, `.cc`, `.gq`, `.ml`, `.cf`, `.ga`, `.zip`, `.mov`) or high-entropy DGA-like label (longest non-TLD label ≥ 18 chars & Shannon entropy ≥ 3.8, or total FQDN ≥ 65 chars).
    - **CDN & reverse-DNS high-entropy exemptions (`backend/app/enrichment.py`):** Reverse-DNS (`in-addr.arpa`, `ip6.arpa`), local/mDNS/DNS-SD (`.local`, `home.arpa`, `_dns-sd`, `._tcp`, `._udp`), and known CDN/cloud suffixes (`cloudfront.net`, `akamaiedge.net`, `akamaihd.net`, `akadns.net`, `amazonaws.com`, `googleusercontent.com`, `gstatic.com`, `azureedge.net`, `fastly.net`, `fbcdn.net`, `apple-dns.net`, `icloud-content.com`, `mzstatic.com`, `cdninstagram.com`, `nflxvideo.net`, `googlevideo.com`, `edgekey.net`, `edgesuite.net`, `cloudflare.net`) are exempt from high-entropy flagging to prevent false positives.
 3. **`new_domain_burst` (`worth_a_look` / `suspicious`)**: ≥ 10 newly seen domains in 10 minutes (`worth_a_look`), ≥ 25 = `suspicious` (`new_domain_burst_threshold`, `new_domain_burst_suspicious`).
-4. **`query_spike` (`worth_a_look`)**: Rolling 7-day per-device baseline — `max(60, int(4.0 × rolling_5m_avg))` queries in 5 minutes (`query_spike_floor`, `query_spike_multiplier`), where `rolling_5m_avg` divides only by collector-active 5-minute buckets before the current window (ignoring ThinkPad sleep/offline gaps).
+4. **`query_spike` (`worth_a_look`)**: 168 hour-of-week per-device baseline in `log1p(x)` space (`backend/app/baselines.py`). Each UTC hour-of-week slot (`weekday * 24 + hour`) uses exact Welford online mean/variance for the first 20 active 5-minute buckets (`WARMUP_SAMPLES = 20`) and transitions seamlessly to slow Finch incremental EWMA (`alpha = 0.05`) afterward. Cold slots (`< 3` samples) fall back to pooled same-hour-of-day slots across the week, then device-wide slots, then cold start. Only completed collector-active 5-minute buckets strictly prior to the sliding 5-minute evaluation window (confirmed via `dns_queries` or `router_snapshots`) are absorbed, keeping baselines immune to ThinkPad sleep/offline gaps and self-contamination. Effective threshold is `max(query_spike_floor, int(baseline_5m * query_spike_multiplier), ceil(expm1(log_mean + 3.0 * min(log_std, 0.85))))`, preserving the configurable `query_spike_floor` (default `60`) and `query_spike_multiplier` (default `4.0`). Compact baseline state is flushed periodically (hourly, every 200 bucket updates, during retention maintenance, and on clean shutdown) into `query_spike_baselines`.
 5. **`nxdomain_burst` (`worth_a_look`)**: ≥ 15 `NXDOMAIN` replies for a client in 10 minutes (`nxdomain_burst_threshold`).
 6. **`servfail_spike` (`suspicious`)**: ≥ 10 global `SERVFAIL` replies in 5 minutes (`servfail_spike_threshold`; indicates upstream resolver or WAN issue).
 7. **`doh_canary` (`worth_a_look`)**: Client queried DoH / Private Relay canary domains (`use-application-dns.net`, `mask.icloud.com`, `mask-h2.icloud.com`, `dns.google`, `dns.quad9.net`, `cloudflare-dns.com`, `mozilla.cloudflare-dns.com`, `doh.opendns.com`).

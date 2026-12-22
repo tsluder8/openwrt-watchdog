@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from app.baselines import compute_spike_threshold, compute_z_score
 from app.db import WatchdogDB, utc_now_iso
 from app.enrichment import analyze_domain
 
@@ -652,37 +653,51 @@ def evaluate_dns_query(
             if is_new:
                 _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
-    # Rule F: Rolling per-device query volume spike within 5 minutes
+    # Rule F: Time-of-week log1p(x) Welford->EWMA per-device query volume spike (5 min)
     if client_key and not db.is_muted(
         rule_id="query_spike", client_mac=client_mac, domain=domain
     ):
         five_min_ago = _minutes_ago_iso(ts, 5)
-        seven_days_ago = _minutes_ago_iso(ts, 7 * 24 * 60)
         recent_count = db.count_recent_queries(
             client_mac=client_mac, client_ip=client_ip, since_iso=five_min_ago
         )
-        baseline_5m = db.get_device_baseline_5m(
+        estimate = db.query_baselines.evaluate_client(
+            client_key=client_key,
             client_mac=client_mac,
             client_ip=client_ip,
-            since_iso=seven_days_ago,
-            before_iso=five_min_ago,
+            timestamp_iso=ts,
         )
-        dynamic_threshold = max(spike_floor, int(baseline_5m * spike_mult))
+        dynamic_threshold, stat_threshold = compute_spike_threshold(
+            estimate,
+            spike_floor=spike_floor,
+            spike_multiplier=spike_mult,
+        )
         if recent_count >= dynamic_threshold:
+            z_score = compute_z_score(estimate, recent_count)
             alert, is_new = db.create_or_rollup_alert(
                 severity="worth_a_look",
                 rule_id="query_spike",
                 title=f"DNS query spike from {label} ({recent_count} queries in 5 min)",
                 summary=(
                     f"Device {label} ({client_ip}) issued {recent_count} DNS queries in 5 minutes "
-                    f"(threshold: {dynamic_threshold}, rolling 5m avg: {baseline_5m:.1f})."
+                    f"(threshold: {dynamic_threshold}, time-of-week 5m baseline: {estimate.baseline_5m:.1f}, "
+                    f"slot {estimate.slot}/168)."
                 ),
                 client_mac=client_mac,
                 client_ip=client_ip,
                 evidence={
                     "query_count_5m": recent_count,
                     "threshold": dynamic_threshold,
-                    "baseline_5m": round(baseline_5m, 2),
+                    "baseline_5m": round(estimate.baseline_5m, 2),
+                    "baseline_source": estimate.source,
+                    "baseline_phase": estimate.phase,
+                    "hour_of_week_slot": estimate.slot,
+                    "slot_samples": estimate.slot_sample_count,
+                    "effective_samples": estimate.sample_count,
+                    "log_mean": round(estimate.log_mean, 4),
+                    "log_std": round(estimate.log_std, 4),
+                    "stat_threshold": round(stat_threshold, 2),
+                    "z_score": round(z_score, 2) if z_score is not None else None,
                     "latest_domain": domain,
                 },
                 created_at=ts,
