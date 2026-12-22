@@ -121,11 +121,16 @@ class WanOutageTracker:
         self._open_outage: dict[str, Any] | None = None
         self._last_failed_at: datetime | None = None
         self._grace_until: datetime | None = None
+        self._consecutive_failed_sweeps: int = 0
         self.reload_open_outage()
 
     @property
     def open_outage(self) -> dict[str, Any] | None:
         return dict(self._open_outage) if self._open_outage is not None else None
+
+    @property
+    def consecutive_failed_sweeps(self) -> int:
+        return self._consecutive_failed_sweeps
 
     def reload_open_outage(self) -> dict[str, Any] | None:
         """Reload any open outage (ended_at IS NULL) after collector startup."""
@@ -133,12 +138,19 @@ class WanOutageTracker:
         self._open_outage = open_row
         if open_row is None:
             self._last_failed_at = None
+            self._consecutive_failed_sweeps = 0
             return None
         last_failed_ts = self.db.get_latest_failed_wan_probe_timestamp(
             since_iso=str(open_row["started_at"])
         )
         self._last_failed_at = _parse_iso_dt(last_failed_ts) or _parse_iso_dt(
             str(open_row["started_at"])
+        )
+        self._consecutive_failed_sweeps = max(
+            1,
+            self.db.count_failed_wan_probe_sweeps(
+                since_iso=str(open_row["started_at"])
+            ),
         )
         return self.open_outage
 
@@ -160,6 +172,7 @@ class WanOutageTracker:
         else:
             self._grace_until = None
 
+        self._consecutive_failed_sweeps = 0
         if self._open_outage is None:
             return None
 
@@ -219,6 +232,7 @@ class WanOutageTracker:
                 )
                 self._open_outage = None
                 self._last_failed_at = None
+                self._consecutive_failed_sweeps = 0
 
         # Respect post-sleep/resume grace window so Wi-Fi/DHCP reconnect doesn't
         # open a false outage; any successful sweep clears the grace early.
@@ -231,6 +245,7 @@ class WanOutageTracker:
                 self._grace_until = None
 
         if all_failed:
+            self._consecutive_failed_sweeps += 1
             if self._open_outage is None:
                 self._open_outage = self.db.open_wan_outage(
                     started_at=sweep_start_iso,
@@ -251,6 +266,7 @@ class WanOutageTracker:
                 self._last_failed_at = sweep_end_dt
             return self.open_outage
 
+        self._consecutive_failed_sweeps = 0
         if self._open_outage is not None:
             closed = self.db.close_wan_outage(
                 int(self._open_outage["id"]), ended_at=sweep_start_iso

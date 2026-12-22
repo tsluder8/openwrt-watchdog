@@ -5,12 +5,16 @@ import logging
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from app.db import WatchdogDB
+from app.db import WatchdogDB, utc_now_iso
 from app.enrichment import analyze_domain
+
+if TYPE_CHECKING:
+    from app.wan_probe import WanOutageTracker
 
 try:
     from app.enrichment import extract_apex_domain
@@ -37,8 +41,34 @@ SERVFAIL_SPIKE_THRESHOLD = 10
 DNS_TUNNELING_SUBDOMAINS = 12
 DNS_TUNNELING_TXT_BURST = 20
 WIFI_AUTH_FAILURE_THRESHOLD = 5
+WAN_DOWN_CONSECUTIVE_SWEEPS = 2
+ROUTER_HIGH_TEMP_WARN_C = 70.0
+ROUTER_HIGH_TEMP_SUSPICIOUS_C = 80.0
+ROUTER_MIN_FREE_MEM_PCT = 10.0
+ROUTER_HEALTH_SUSTAINED_SAMPLES = 2
+WEAK_WIFI_SIGNAL_DBM = -75
+WEAK_WIFI_SUSTAINED_SAMPLES = 3
+WEAK_WIFI_RATE_LIMIT_HOURS = 24
 
 VALID_WEBHOOK_FORMATS = frozenset({"generic", "ntfy", "discord", "slack"})
+VALID_NOTIFY_LEVELS = frozenset({"none", "urgent", "all"})
+VALID_NOTIFY_CATEGORIES = frozenset({"security", "dns", "devices", "router", "wifi"})
+
+RULE_CATEGORIES: dict[str, str] = {
+    "suspicious_domain": "security",
+    "dns_tunneling": "security",
+    "doh_canary": "security",
+    "new_domain_burst": "dns",
+    "query_spike": "dns",
+    "nxdomain_burst": "dns",
+    "servfail_spike": "dns",
+    "new_device": "devices",
+    "wan_down": "router",
+    "router_high_temp": "router",
+    "router_high_memory": "router",
+    "wifi_auth_failure_burst": "wifi",
+    "weak_wifi_signal": "wifi",
+}
 
 
 def _minutes_ago_iso(ts_iso: str, minutes: int) -> str:
@@ -73,12 +103,68 @@ def _setting_int(settings: dict[str, Any], key: str, default: int) -> int:
         return default
 
 
-def _setting_float(settings: dict[str, Any], key: str, default: float) -> float:
+def _setting_float(
+    settings: dict[str, Any], key: str, default: float, *, min_val: float = 1.0
+) -> float:
     try:
         val = settings.get(key)
-        return max(1.0, float(val)) if val is not None else default
+        return max(min_val, float(val)) if val is not None else default
     except (TypeError, ValueError):
         return default
+
+
+def _setting_neg_int(
+    settings: dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    min_val: int = -100,
+    max_val: int = -30,
+) -> int:
+    try:
+        val = settings.get(key)
+        if val is None:
+            return default
+        return max(min_val, min(max_val, int(val)))
+    except (TypeError, ValueError):
+        return default
+
+
+def resolve_notify_level(
+    rule_id: str, settings: dict[str, Any] | None = None
+) -> str:
+    """Resolve effective webhook notify level ('none' | 'urgent' | 'all') for a rule.
+
+    Precedence: per-rule override > per-category override > global notify_level > 'all'.
+    """
+    cfg = settings or {}
+    rules_map = cfg.get("notify_rules")
+    if isinstance(rules_map, dict):
+        val = str(rules_map.get(rule_id) or "").strip().lower()
+        if val in VALID_NOTIFY_LEVELS:
+            return val
+    category = RULE_CATEGORIES.get(rule_id, "")
+    cats_map = cfg.get("notify_categories")
+    if category and isinstance(cats_map, dict):
+        val = str(cats_map.get(category) or "").strip().lower()
+        if val in VALID_NOTIFY_LEVELS:
+            return val
+    global_level = str(cfg.get("notify_level") or "all").strip().lower()
+    return global_level if global_level in VALID_NOTIFY_LEVELS else "all"
+
+
+def should_notify_webhook(
+    alert: dict[str, Any], settings: dict[str, Any] | None = None
+) -> bool:
+    """Return True if an alert should fire a webhook under current notify granularity."""
+    severity = str(alert.get("severity") or "")
+    rule_id = str(alert.get("rule_id") or "")
+    level = resolve_notify_level(rule_id, settings)
+    if level == "none":
+        return False
+    if level == "urgent":
+        return severity == "suspicious"
+    return severity in ("normal", "worth_a_look", "suspicious")
 
 
 def _resolve_webhook(
@@ -116,8 +202,12 @@ def _build_webhook_request(
     summary = str(alert.get("summary") or "")
 
     if fmt == "ntfy":
-        priority = "high" if severity == "suspicious" else "default"
-        tags = "rotating_light" if severity == "suspicious" else "warning"
+        if severity == "suspicious":
+            priority, tags = "high", "rotating_light"
+        elif severity == "normal":
+            priority, tags = "low", "information_source"
+        else:
+            priority, tags = "default", "warning"
         clean_title = title.replace("\r", " ").replace("\n", " ")[:200]
         return urllib.request.Request(
             webhook_url,
@@ -132,7 +222,12 @@ def _build_webhook_request(
         )
 
     if fmt == "discord":
-        color = 0xE74C3C if severity == "suspicious" else 0xF39C12
+        if severity == "suspicious":
+            color = 0xE74C3C
+        elif severity == "normal":
+            color = 0x3498DB
+        else:
+            color = 0xF39C12
         body = {
             "content": f"**[{severity.upper()}]** {title}",
             "embeds": [
@@ -194,9 +289,13 @@ def _send_webhook_sync(req: urllib.request.Request) -> None:
 
 
 def _maybe_notify_webhook(
-    webhook_url: str, alert: dict[str, Any], webhook_format: str = "generic"
+    webhook_url: str,
+    alert: dict[str, Any],
+    webhook_format: str = "generic",
+    *,
+    settings: dict[str, Any] | None = None,
 ) -> None:
-    if not webhook_url or alert.get("severity") not in ("suspicious", "worth_a_look"):
+    if not webhook_url or not should_notify_webhook(alert, settings):
         return
     parsed = urllib.parse.urlparse(webhook_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -300,7 +399,7 @@ def evaluate_new_device(
         created_at=device.get("first_seen"),
     )
     if is_new:
-        _maybe_notify_webhook(eff_url, alert, eff_fmt)
+        _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
     return alert
 
 
@@ -354,7 +453,7 @@ def evaluate_wifi_event(
         created_at=ts,
     )
     if is_new:
-        _maybe_notify_webhook(eff_url, alert, eff_fmt)
+        _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
     return alert
 
 
@@ -432,7 +531,7 @@ def evaluate_dns_query(
             )
             created_alerts.append(alert)
             if is_new:
-                _maybe_notify_webhook(eff_url, alert, eff_fmt)
+                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
     # Rule B: Global SERVFAIL spike (upstream DNS / ISP issue)
     if rcode == "SERVFAIL" and not db.is_muted(
@@ -456,7 +555,7 @@ def evaluate_dns_query(
             )
             created_alerts.append(alert)
             if is_new:
-                _maybe_notify_webhook(eff_url, alert, eff_fmt)
+                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
     if action != "query" or not domain:
         return created_alerts
@@ -482,7 +581,7 @@ def evaluate_dns_query(
         )
         created_alerts.append(alert)
         if is_new:
-            _maybe_notify_webhook(eff_url, alert, eff_fmt)
+            _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
     # Rule D: Suspicious TLD or high-entropy DGA-like domain
     if (analysis["is_high_risk_tld"] or analysis["is_high_entropy"]) and not db.is_muted(
@@ -517,7 +616,7 @@ def evaluate_dns_query(
         )
         created_alerts.append(alert)
         if is_new:
-            _maybe_notify_webhook(eff_url, alert, eff_fmt)
+            _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
     # Rule E: Burst of newly seen domains within 10 minutes
     if is_new_domain and client_key and not db.is_muted(
@@ -551,7 +650,7 @@ def evaluate_dns_query(
             )
             created_alerts.append(alert)
             if is_new:
-                _maybe_notify_webhook(eff_url, alert, eff_fmt)
+                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
     # Rule F: Rolling per-device query volume spike within 5 minutes
     if client_key and not db.is_muted(
@@ -590,7 +689,7 @@ def evaluate_dns_query(
             )
             created_alerts.append(alert)
             if is_new:
-                _maybe_notify_webhook(eff_url, alert, eff_fmt)
+                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
     # Rule G: DNS tunneling / exfiltration heuristic
     if client_key and not db.is_muted(
@@ -634,7 +733,7 @@ def evaluate_dns_query(
                 )
                 created_alerts.append(alert)
                 if is_new:
-                    _maybe_notify_webhook(eff_url, alert, eff_fmt)
+                    _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
         if not tunnel_triggered and query_type in ("TXT", "NULL"):
             five_min_ago = _minutes_ago_iso(ts, 5)
@@ -665,6 +764,308 @@ def evaluate_dns_query(
                 )
                 created_alerts.append(alert)
                 if is_new:
-                    _maybe_notify_webhook(eff_url, alert, eff_fmt)
+                    _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+
+    return created_alerts
+
+
+def evaluate_wan_down(
+    db: WatchdogDB,
+    *,
+    consecutive_failed_sweeps: int,
+    targets_down: Sequence[str],
+    outage: dict[str, Any] | None = None,
+    timestamp: str | None = None,
+    webhook_url: str = "",
+    webhook_format: str = "generic",
+) -> dict[str, Any] | None:
+    """Trigger a suspicious ``wan_down`` alert after N consecutive all-target failed sweeps."""
+    settings = _load_rule_settings(db)
+    threshold = _setting_int(
+        settings, "wan_down_consecutive_sweeps", WAN_DOWN_CONSECUTIVE_SWEEPS
+    )
+    if consecutive_failed_sweeps < threshold:
+        return None
+    if db.is_muted(rule_id="wan_down"):
+        return None
+
+    eff_url, eff_fmt = _resolve_webhook(settings, webhook_url, webhook_format)
+    targets_list = sorted({str(t).strip() for t in targets_down if str(t).strip()})
+    ts = (timestamp or "").strip() or utc_now_iso()
+    targets_label = ", ".join(targets_list) if targets_list else "all probe targets"
+
+    alert, is_new = db.create_or_rollup_alert(
+        severity="suspicious",
+        rule_id="wan_down",
+        title=f"WAN connectivity down ({consecutive_failed_sweeps} consecutive failed sweeps)",
+        summary=(
+            f"All WAN probe targets ({targets_label}) failed for {consecutive_failed_sweeps} "
+            f"consecutive sweeps (threshold: {threshold}). Check your ISP link, modem, or OpenWrt WAN interface."
+        ),
+        client_mac=None,
+        client_ip="wan",
+        evidence={
+            "consecutive_failed_sweeps": consecutive_failed_sweeps,
+            "threshold_sweeps": threshold,
+            "targets_down": targets_list,
+            "outage_id": outage.get("id") if outage else None,
+            "outage_started_at": outage.get("started_at") if outage else None,
+        },
+        created_at=ts,
+    )
+    if is_new:
+        _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+    return alert
+
+
+def process_wan_probe_sweep(
+    db: WatchdogDB,
+    tracker: WanOutageTracker,
+    results: Sequence[dict[str, Any]],
+    *,
+    webhook_url: str = "",
+    webhook_format: str = "generic",
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Update ``WanOutageTracker`` and evaluate ``wan_down`` on one completed probe sweep."""
+    outage_event = tracker.process_sweep(results)
+    if tracker.consecutive_failed_sweeps <= 0 or tracker.open_outage is None:
+        return outage_event, None
+
+    latest_ts = max(
+        (str(r.get("timestamp") or "") for r in results if str(r.get("timestamp") or "")),
+        default=utc_now_iso(),
+    )
+    alert = evaluate_wan_down(
+        db,
+        consecutive_failed_sweeps=tracker.consecutive_failed_sweeps,
+        targets_down=tracker.open_outage.get("targets_down") or [],
+        outage=tracker.open_outage,
+        timestamp=latest_ts,
+        webhook_url=webhook_url,
+        webhook_format=webhook_format,
+    )
+    return outage_event, alert
+
+
+def evaluate_router_health(
+    db: WatchdogDB,
+    snapshot: dict[str, Any],
+    *,
+    webhook_url: str = "",
+    webhook_format: str = "generic",
+) -> list[dict[str, Any]]:
+    """Evaluate sustained router SoC temperature and available RAM health rules."""
+    created_alerts: list[dict[str, Any]] = []
+    ts = str(snapshot.get("timestamp") or utc_now_iso())
+    router_name = str(snapshot.get("router_name") or "OpenWrt")
+
+    settings = _load_rule_settings(db)
+    eff_url, eff_fmt = _resolve_webhook(settings, webhook_url, webhook_format)
+    sustained = _setting_int(
+        settings, "router_health_sustained_samples", ROUTER_HEALTH_SUSTAINED_SAMPLES
+    )
+    warn_c = _setting_float(
+        settings, "router_high_temp_warn_c", ROUTER_HIGH_TEMP_WARN_C, min_val=30.0
+    )
+    suspicious_c = _setting_float(
+        settings,
+        "router_high_temp_suspicious_c",
+        ROUTER_HIGH_TEMP_SUSPICIOUS_C,
+        min_val=30.0,
+    )
+    eff_suspicious_c = max(warn_c, suspicious_c)
+    min_free_mem_pct = _setting_float(
+        settings, "router_min_free_mem_pct", ROUTER_MIN_FREE_MEM_PCT, min_val=1.0
+    )
+
+    window_since = _minutes_ago_iso(ts, 30)
+    recent = db.get_recent_router_snapshots(limit=sustained, since_iso=window_since)
+    if len(recent) < sustained:
+        return created_alerts
+
+    # Rule H: Sustained high router SoC temperature
+    if not db.is_muted(rule_id="router_high_temp"):
+        temps = [
+            float(r["temp_c"])
+            for r in recent
+            if r.get("temp_c") is not None
+        ]
+        if len(temps) == sustained:
+            latest_temp = temps[0]
+            severity: str | None = None
+            threshold_hit = warn_c
+            if all(t >= eff_suspicious_c for t in temps):
+                severity = "suspicious"
+                threshold_hit = eff_suspicious_c
+            elif all(t >= warn_c for t in temps):
+                severity = "worth_a_look"
+                threshold_hit = warn_c
+
+            if severity is not None:
+                level_word = "critical" if severity == "suspicious" else "elevated"
+                alert, is_new = db.create_or_rollup_alert(
+                    severity=severity,
+                    rule_id="router_high_temp",
+                    title=f"Router SoC temperature {level_word}: {latest_temp:.1f} °C ({router_name})",
+                    summary=(
+                        f"{router_name} SoC temperature remained at or above {threshold_hit:.1f} °C "
+                        f"for {sustained} consecutive snapshots (latest: {latest_temp:.1f} °C, "
+                        f"recent: {', '.join(f'{t:.1f} °C' for t in temps)}). Check ventilation, load, or ambient heat."
+                    ),
+                    client_mac=None,
+                    client_ip="router",
+                    evidence={
+                        "router_name": router_name,
+                        "temp_c": latest_temp,
+                        "recent_temps_c": temps,
+                        "warn_threshold_c": warn_c,
+                        "suspicious_threshold_c": eff_suspicious_c,
+                        "sustained_samples": sustained,
+                    },
+                    created_at=ts,
+                )
+                created_alerts.append(alert)
+                if is_new:
+                    _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+
+    # Rule I: Sustained low router available RAM
+    if not db.is_muted(rule_id="router_high_memory"):
+        free_pcts: list[float] = []
+        for r in recent:
+            tot = r.get("mem_total_kb")
+            avail = r.get("mem_available_kb")
+            if tot is not None and tot > 0 and avail is not None and avail >= 0:
+                free_pcts.append(round((float(avail) / float(tot)) * 100.0, 1))
+        if len(free_pcts) == sustained and all(fp < min_free_mem_pct for fp in free_pcts):
+            latest_free = free_pcts[0]
+            latest_used = round(max(0.0, min(100.0, 100.0 - latest_free)), 1)
+            mem_avail_kb = recent[0].get("mem_available_kb")
+            mem_total_kb = recent[0].get("mem_total_kb")
+            alert, is_new = db.create_or_rollup_alert(
+                severity="worth_a_look",
+                rule_id="router_high_memory",
+                title=f"Router available RAM low: {latest_free:.1f}% free ({router_name})",
+                summary=(
+                    f"{router_name} available RAM stayed below {min_free_mem_pct:.1f}% free "
+                    f"({latest_used:.1f}% used; {mem_avail_kb} / {mem_total_kb} KiB) "
+                    f"for {sustained} consecutive snapshots."
+                ),
+                client_mac=None,
+                client_ip="router",
+                evidence={
+                    "router_name": router_name,
+                    "free_mem_pct": latest_free,
+                    "used_mem_pct": latest_used,
+                    "recent_free_mem_pcts": free_pcts,
+                    "mem_available_kb": mem_avail_kb,
+                    "mem_total_kb": mem_total_kb,
+                    "threshold_min_free_pct": min_free_mem_pct,
+                    "sustained_samples": sustained,
+                },
+                created_at=ts,
+            )
+            created_alerts.append(alert)
+            if is_new:
+                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+
+    return created_alerts
+
+
+def evaluate_weak_wifi_signals(
+    db: WatchdogDB,
+    *,
+    timestamp: str | None = None,
+    webhook_url: str = "",
+    webhook_format: str = "generic",
+) -> list[dict[str, Any]]:
+    """Flag associated Wi-Fi clients persistently below dBm threshold (<= 1 alert / 24h / client)."""
+    created_alerts: list[dict[str, Any]] = []
+    settings = _load_rule_settings(db)
+    eff_url, eff_fmt = _resolve_webhook(settings, webhook_url, webhook_format)
+    threshold_dbm = _setting_neg_int(
+        settings, "weak_wifi_signal_dbm", WEAK_WIFI_SIGNAL_DBM
+    )
+    sustained = _setting_int(
+        settings, "weak_wifi_sustained_samples", WEAK_WIFI_SUSTAINED_SAMPLES
+    )
+    severe_dbm = threshold_dbm - 7
+
+    for client in db.get_wifi_clients_for_rules():
+        mac = str(client.get("mac") or "").strip().lower()
+        sig = client.get("signal_dbm")
+        if not mac or sig is None:
+            continue
+        if db.is_muted(rule_id="weak_wifi_signal", client_mac=mac):
+            continue
+
+        hist = client.get("signal_history") or []
+        tail = hist[-sustained:]
+        if len(tail) < sustained:
+            continue
+        signals = [
+            int(item["signal_dbm"])
+            for item in tail
+            if isinstance(item, dict) and item.get("signal_dbm") is not None
+        ]
+        if len(signals) < sustained or not all(s < threshold_dbm for s in signals):
+            continue
+
+        ev_ts = (timestamp or "").strip() or str(client.get("updated_at") or utc_now_iso())
+        rate_limit_since = _minutes_ago_iso(ev_ts, WEAK_WIFI_RATE_LIMIT_HOURS * 60)
+        recent_alert = db.get_latest_alert_for_rule(
+            rule_id="weak_wifi_signal",
+            client_mac=mac,
+            since_iso=rate_limit_since,
+        )
+        if recent_alert is not None:
+            rollup_since = _minutes_ago_iso(ev_ts, 30)
+            can_rollup = (
+                recent_alert.get("status") == "open"
+                and str(recent_alert.get("last_seen_at") or "") >= rollup_since
+            )
+            if not can_rollup:
+                continue
+
+        severity = "worth_a_look" if all(s <= severe_dbm for s in signals) else "normal"
+        dev = db.get_device(mac)
+        client_ip = (str(dev.get("ip") or "") or None) if dev else None
+        label = _device_label(db, mac, client_ip)
+        avg_sig = round(sum(signals) / len(signals), 1)
+        ssid = str(client.get("ssid") or "")
+        band = str(client.get("band") or "")
+        iface = str(client.get("iface") or "")
+        net_desc = ssid or iface or "WLAN"
+        if band:
+            net_desc = f"{net_desc} ({band})"
+
+        alert, is_new = db.create_or_rollup_alert(
+            severity=severity,
+            rule_id="weak_wifi_signal",
+            title=f"Weak Wi-Fi signal on {label} ({int(sig)} dBm)",
+            summary=(
+                f"Wi-Fi client {label} ({mac}) on {net_desc} stayed below {threshold_dbm} dBm "
+                f"for {len(signals)} consecutive readings (latest: {int(sig)} dBm, avg: {avg_sig} dBm)."
+            ),
+            client_mac=mac,
+            client_ip=client_ip,
+            evidence={
+                "mac": mac,
+                "iface": iface,
+                "ssid": ssid,
+                "band": band,
+                "signal_dbm": int(sig),
+                "avg_signal_dbm": avg_sig,
+                "recent_signals_dbm": signals,
+                "threshold_dbm": threshold_dbm,
+                "severe_threshold_dbm": severe_dbm,
+                "sustained_samples": len(signals),
+                "rx_rate_mbps": client.get("rx_rate_mbps"),
+                "tx_rate_mbps": client.get("tx_rate_mbps"),
+            },
+            created_at=ev_ts,
+        )
+        created_alerts.append(alert)
+        if is_new:
+            _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
 
     return created_alerts

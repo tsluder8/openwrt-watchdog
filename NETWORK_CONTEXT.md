@@ -12,7 +12,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/oui_data.py` — Offline IEEE OUI vendor prefix table (zero external dependencies).
 - `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, default device category inference, local domain tagging/threat heuristics, Shannon entropy, CDN/reverse-DNS high-entropy exemptions, and host-side WAN IPv4 exposure classification (`public`, `cgnat`, `private`, `unknown`).
 - `backend/app/wan_probe.py` — Zero-router-load ThinkPad-side TCP connect WAN latency/reachability probe and `WanOutageTracker` discrete outage episode state machine (no raw ICMP sockets; compatible with rootless Podman `--cap-drop=ALL`).
-- `backend/app/rules.py` — 9 deterministic anomaly detection rules + `app_settings` threshold loading + mute/allowlist checks + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`).
+- `backend/app/rules.py` — 13 deterministic anomaly & health detection rules + `app_settings` threshold loading + mute/allowlist checks + global/per-category/per-rule webhook notification levels (`none`, `urgent`, `all`) + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`).
 - `backend/app/explain.py` — Generates Markdown investigation prompts & `openwrt-explain://` URIs (alerts, devices, logs, filtered slices).
 - `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP + router/Wi-Fi telemetry simulator (`POST /api/simulate`, disabled by default in Podman via `WATCHDOG_ENABLE_SIMULATOR=0`).
 - `backend/app/security.py` — Constant-time bearer token verification, Origin/Fetch Metadata CSRF checks, one-time Explain nonces, and IP/CIDR allowlist enforcement.
@@ -81,7 +81,7 @@ Deterministic anomalies with automatic 30-minute roll-up (`hit_count`, `last_see
 | `created_at` / `last_seen_at` | TEXT | First and latest trigger timestamps |
 | `hit_count` | INTEGER | Roll-up count for repeated triggers |
 | `severity` | TEXT | `normal`, `worth_a_look`, or `suspicious` |
-| `rule_id` | TEXT | `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, `doh_canary`, `dns_tunneling`, `wifi_auth_failure_burst` |
+| `rule_id` | TEXT | `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, `doh_canary`, `dns_tunneling`, `wifi_auth_failure_burst`, `wan_down`, `router_high_temp`, `router_high_memory`, `weak_wifi_signal` |
 | `title` / `summary` | TEXT | Plain-English description |
 | `client_mac` / `client_ip` | TEXT | Related device |
 | `evidence_json` | TEXT | JSON evidence object |
@@ -118,6 +118,7 @@ Latest associated Wi-Fi station table keyed by normalized lowercase MAC address 
 | `band` | TEXT | Frequency band (e.g., `2.4 GHz`, `5 GHz`, `6 GHz`) |
 | `signal_dbm` | INTEGER | Signal strength in dBm (nullable) |
 | `rx_rate_mbps` / `tx_rate_mbps` | REAL | Last reported RX/TX PHY link rates in Mbps (nullable) |
+| `signal_history_json` | TEXT | JSON array of recent `{ts, signal_dbm}` observations within the last 60 minutes (up to 20 samples) used for sustained `weak_wifi_signal` evaluation |
 | `updated_at` | TEXT | ISO-8601 UTC timestamp of latest observation |
 
 ### `wifi_events`
@@ -166,10 +167,10 @@ Discrete WAN outage episodes derived on the host from consecutive failed `wan_pr
 | `targets_down` | TEXT | Comma-separated sorted list of failing `host:port` targets (hydrated to a string list in `/api/router/status`) |
 
 ### `app_settings`
-Runtime-configurable rule thresholds and webhook overrides managed via the Settings UI (`GET`/`PATCH /api/settings`).
+Runtime-configurable rule thresholds, webhook overrides, and notification granularity managed via the Settings UI (`GET`/`PATCH /api/settings`).
 | Column | Type | Description |
 |---|---|---|
-| `key` | TEXT PK | Setting key (`new_domain_burst_threshold`, `new_domain_burst_suspicious`, `query_spike_floor`, `query_spike_multiplier`, `nxdomain_burst_threshold`, `servfail_spike_threshold`, `dns_tunneling_subdomains`, `dns_tunneling_txt_burst`, `wifi_auth_failure_threshold`, `webhook_url`, `webhook_format`) |
+| `key` | TEXT PK | Setting key (`new_domain_burst_threshold`, `new_domain_burst_suspicious`, `query_spike_floor`, `query_spike_multiplier`, `nxdomain_burst_threshold`, `servfail_spike_threshold`, `dns_tunneling_subdomains`, `dns_tunneling_txt_burst`, `wifi_auth_failure_threshold`, `wan_down_consecutive_sweeps`, `router_high_temp_warn_c`, `router_high_temp_suspicious_c`, `router_min_free_mem_pct`, `router_health_sustained_samples`, `weak_wifi_signal_dbm`, `weak_wifi_sustained_samples`, `webhook_url`, `webhook_format`, `notify_level`, `notify_categories`, `notify_rules`) |
 | `value_json` | TEXT | JSON-encoded setting value |
 | `updated_at` | TEXT | ISO-8601 UTC timestamp of last update |
 
@@ -177,8 +178,19 @@ Runtime-configurable rule thresholds and webhook overrides managed via the Setti
 
 ## 3. Deterministic Rules (`backend/app/rules.py`)
 
-Thresholds below show built-in defaults; all numeric thresholds (plus webhook URL/format) can be customized live via the `app_settings` table or Settings UI (`PATCH /api/settings`), and any rule can be scoped/silenced via `mute_rules`.
+Thresholds below show built-in defaults; all numeric thresholds, webhook URL/format, and webhook notification levels can be customized live via the `app_settings` table or Settings UI (`PATCH /api/settings`), and any rule can be scoped/silenced via `mute_rules`.
 
+### Webhook Notification Granularity
+Webhook dispatch resolves the effective notification level (`none` = feed only, `urgent` = `suspicious` alerts only, `all` = all alert severities) using precedence: `notify_rules[rule_id]` > `notify_categories[category]` > global `notify_level` (default `all`). Categories map rules as:
+- **`security`**: `suspicious_domain`, `dns_tunneling`, `doh_canary`
+- **`dns`**: `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`
+- **`devices`**: `new_device`
+- **`router`**: `wan_down`, `router_high_temp`, `router_high_memory`
+- **`wifi`**: `wifi_auth_failure_burst`, `weak_wifi_signal`
+
+Alerts suppressed from webhooks remain visible in the dashboard alert feed.
+
+### Rules
 1. **`new_device` (`worth_a_look`)**: First time a MAC appears in DHCP leases or passive ARP/NDP/Wi-Fi telemetry.
 2. **`suspicious_domain` (`suspicious`)**: High-risk/uncommon TLD (`.ru`, `.su`, `.tk`, `.top`, `.xyz`, `.pw`, `.cc`, `.gq`, `.ml`, `.cf`, `.ga`, `.zip`, `.mov`) or high-entropy DGA-like label (longest non-TLD label ≥ 18 chars & Shannon entropy ≥ 3.8, or total FQDN ≥ 65 chars).
    - **CDN & reverse-DNS high-entropy exemptions (`backend/app/enrichment.py`):** Reverse-DNS (`in-addr.arpa`, `ip6.arpa`), local/mDNS/DNS-SD (`.local`, `home.arpa`, `_dns-sd`, `._tcp`, `._udp`), and known CDN/cloud suffixes (`cloudfront.net`, `akamaiedge.net`, `akamaihd.net`, `akadns.net`, `amazonaws.com`, `googleusercontent.com`, `gstatic.com`, `azureedge.net`, `fastly.net`, `fbcdn.net`, `apple-dns.net`, `icloud-content.com`, `mzstatic.com`, `cdninstagram.com`, `nflxvideo.net`, `googlevideo.com`, `edgekey.net`, `edgesuite.net`, `cloudflare.net`) are exempt from high-entropy flagging to prevent false positives.
@@ -189,6 +201,10 @@ Thresholds below show built-in defaults; all numeric thresholds (plus webhook UR
 7. **`doh_canary` (`worth_a_look`)**: Client queried DoH / Private Relay canary domains (`use-application-dns.net`, `mask.icloud.com`, `mask-h2.icloud.com`, `dns.google`, `dns.quad9.net`, `cloudflare-dns.com`, `mozilla.cloudflare-dns.com`, `doh.opendns.com`).
 8. **`dns_tunneling` (`suspicious`)**: Triggers on either (a) ≥ 12 distinct deep/long subdomains (multi-label prefix ≥ 12 chars or single prefix ≥ 22 chars) under the same apex domain within 10 minutes, exempting CDN/reverse-DNS/`.arpa`/`.local` domains (`dns_tunneling_subdomains`), or (b) ≥ 20 `TXT`/`NULL` queries from a client in 5 minutes (`dns_tunneling_txt_burst`).
 9. **`wifi_auth_failure_burst` (`worth_a_look`)**: ≥ 5 `hostapd` WPA/PSK authentication failures (`psk_mismatch` or `auth_failed`) for a client MAC in 10 minutes (`wifi_auth_failure_threshold`).
+10. **`wan_down` (`suspicious`)**: All WAN probe targets fail for ≥ 2 consecutive sweeps (`wan_down_consecutive_sweeps`, integrated with `WanOutageTracker` so single-sweep blips and post-sleep/resume grace sweeps do not trigger false alerts; rolls up on `client_ip='wan'`).
+11. **`router_high_temp` (`worth_a_look` / `suspicious`)**: Router SoC temperature remains at or above `70.0 °C` (`router_high_temp_warn_c`) or `80.0 °C` (`router_high_temp_suspicious_c`) across ≥ 2 consecutive telemetry snapshots within 30 minutes (`router_health_sustained_samples`; rolls up on `client_ip='router'` and escalates severity cleanly).
+12. **`router_high_memory` (`worth_a_look`)**: Router available RAM stays below `10.0%` free / >90% used (`router_min_free_mem_pct`) across ≥ 2 consecutive telemetry snapshots within 30 minutes (`router_health_sustained_samples`; rolls up on `client_ip='router'`).
+13. **`weak_wifi_signal` (`normal` / `worth_a_look`)**: Associated Wi-Fi client stays below `-75 dBm` (`weak_wifi_signal_dbm`; `worth_a_look` when `<= threshold - 7 dBm`, i.e. `<= -82 dBm`) across ≥ 3 consecutive telemetry readings within 60 minutes (`weak_wifi_sustained_samples`), rate-limited to at most one alert per 24 hours per client MAC (still supporting 30-min roll-up while open).
 
 ---
 

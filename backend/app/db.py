@@ -19,8 +19,18 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "dns_tunneling_subdomains": 12,
     "dns_tunneling_txt_burst": 20,
     "wifi_auth_failure_threshold": 5,
+    "wan_down_consecutive_sweeps": 2,
+    "router_high_temp_warn_c": 70.0,
+    "router_high_temp_suspicious_c": 80.0,
+    "router_min_free_mem_pct": 10.0,
+    "router_health_sustained_samples": 2,
+    "weak_wifi_signal_dbm": -75,
+    "weak_wifi_sustained_samples": 3,
     "webhook_url": "",
     "webhook_format": "",
+    "notify_level": "all",
+    "notify_categories": {},
+    "notify_rules": {},
 }
 
 
@@ -178,6 +188,7 @@ CREATE TABLE IF NOT EXISTS wifi_clients (
     signal_dbm INTEGER,
     rx_rate_mbps REAL,
     tx_rate_mbps REAL,
+    signal_history_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL
 );
 
@@ -282,6 +293,7 @@ class WatchdogDB:
             ("dns_queries", "domain_tag", "TEXT NOT NULL DEFAULT ''"),
             ("alerts", "last_seen_at", "TEXT NOT NULL DEFAULT ''"),
             ("alerts", "hit_count", "INTEGER NOT NULL DEFAULT 1"),
+            ("wifi_clients", "signal_history_json", "TEXT NOT NULL DEFAULT '[]'"),
         ]
         for table, col, ddl in migrations:
             cols = {
@@ -963,7 +975,7 @@ class WatchdogDB:
                     """,
                     (rule_id, client_mac, window_since),
                 ).fetchone()
-            else:
+            elif client_ip is not None:
                 existing = self._conn.execute(
                     """
                     SELECT * FROM alerts
@@ -971,6 +983,15 @@ class WatchdogDB:
                     ORDER BY id DESC LIMIT 1
                     """,
                     (rule_id, client_ip, window_since),
+                ).fetchone()
+            else:
+                existing = self._conn.execute(
+                    """
+                    SELECT * FROM alerts
+                    WHERE status = 'open' AND rule_id = ? AND client_mac IS NULL AND client_ip IS NULL AND last_seen_at >= ?
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (rule_id, window_since),
                 ).fetchone()
 
             if existing is not None:
@@ -1004,11 +1025,16 @@ class WatchdogDB:
                     new_ev.setdefault("first_domain", seen_domains[0])
 
                 sev_rank = {"normal": 0, "worth_a_look": 1, "suspicious": 2}
+                prev_severity = str(existing["severity"])
                 merged_severity = (
                     severity
-                    if sev_rank.get(severity, 0) > sev_rank.get(existing["severity"], 0)
-                    else existing["severity"]
+                    if sev_rank.get(severity, 0) > sev_rank.get(prev_severity, 0)
+                    else prev_severity
                 )
+                escalated = sev_rank.get(merged_severity, 0) > sev_rank.get(
+                    prev_severity, 0
+                )
+                merged_title = title if escalated else existing["title"]
                 merged_evidence_str = json.dumps(new_ev, sort_keys=True)
 
                 self._conn.execute(
@@ -1017,16 +1043,27 @@ class WatchdogDB:
                     SET hit_count = hit_count + 1,
                         last_seen_at = ?,
                         severity = ?,
+                        title = ?,
                         summary = ?,
                         evidence_json = ?
                     WHERE id = ?
                     """,
-                    (ts, merged_severity, summary, merged_evidence_str, existing["id"]),
+                    (
+                        ts,
+                        merged_severity,
+                        merged_title,
+                        summary,
+                        merged_evidence_str,
+                        existing["id"],
+                    ),
                 )
                 row = self._conn.execute(
                     "SELECT * FROM alerts WHERE id = ?", (existing["id"],)
                 ).fetchone()
-                should_notify = rule_id == "suspicious_domain" and has_unseen_domain
+                should_notify = (
+                    (rule_id == "suspicious_domain" and has_unseen_domain)
+                    or (escalated and merged_severity == "suspicious")
+                )
                 return self._hydrate_alert(row), should_notify
 
             cur = self._conn.execute(
@@ -1066,6 +1103,33 @@ class WatchdogDB:
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM alerts WHERE id = ?", (alert_id,)
+            ).fetchone()
+            return self._hydrate_alert(row) if row else None
+
+    def get_latest_alert_for_rule(
+        self,
+        *,
+        rule_id: str,
+        client_mac: str | None = None,
+        client_ip: str | None = None,
+        since_iso: str | None = None,
+    ) -> dict[str, Any] | None:
+        clauses = ["rule_id = ?"]
+        params: list[Any] = [rule_id]
+        if client_mac:
+            clauses.append("client_mac = ?")
+            params.append(client_mac.strip().lower())
+        elif client_ip:
+            clauses.append("client_ip = ?")
+            params.append(client_ip)
+        if since_iso:
+            clauses.append("created_at >= ?")
+            params.append(since_iso)
+        where = " AND ".join(clauses)
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT * FROM alerts WHERE {where} ORDER BY created_at DESC, id DESC LIMIT 1",
+                params,
             ).fetchone()
             return self._hydrate_alert(row) if row else None
 
@@ -2096,6 +2160,31 @@ class WatchdogDB:
         d["wan_exposure_hint"] = exposure["hint"]
         return d
 
+    def get_recent_router_snapshots(
+        self, *, limit: int = 5, since_iso: str | None = None
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if since_iso:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM router_snapshots
+                    WHERE timestamp >= ?
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (since_iso, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM router_snapshots
+                    ORDER BY timestamp DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+            return [self._hydrate_router_snapshot(r) for r in rows]
+
     def get_router_status(self) -> dict[str, Any]:
         since_24h = (utc_now() - timedelta(hours=24)).isoformat()
         with self._lock:
@@ -2213,7 +2302,21 @@ class WatchdogDB:
         self, clients: list[dict[str, Any]], *, updated_at: str | None = None
     ) -> int:
         ts = updated_at or utc_now_iso()
+        now_dt = _parse_iso_dt(ts) or utc_now()
+        history_cutoff = now_dt - timedelta(minutes=60)
         with self._lock:
+            prev_rows = self._conn.execute(
+                "SELECT mac, signal_history_json FROM wifi_clients"
+            ).fetchall()
+            prev_history_by_mac: dict[str, list[dict[str, Any]]] = {}
+            for pr in prev_rows:
+                try:
+                    parsed_hist = json.loads(pr["signal_history_json"] or "[]")
+                except json.JSONDecodeError:
+                    parsed_hist = []
+                if isinstance(parsed_hist, list):
+                    prev_history_by_mac[str(pr["mac"]).strip().lower()] = parsed_hist
+
             self._conn.execute("DELETE FROM wifi_clients")
             active_macs: set[str] = set()
             for c in clients:
@@ -2228,11 +2331,31 @@ class WatchdogDB:
                 sig_int = int(sig) if sig is not None else None
                 rx_rate = c.get("rx_rate_mbps")
                 tx_rate = c.get("tx_rate_mbps")
+
+                hist: list[dict[str, Any]] = []
+                for item in prev_history_by_mac.get(mac, []):
+                    if not isinstance(item, dict):
+                        continue
+                    item_dt = _parse_iso_dt(str(item.get("ts") or ""))
+                    if item_dt is None or item_dt < history_cutoff or item_dt > now_dt:
+                        continue
+                    if item.get("signal_dbm") is not None:
+                        hist.append(
+                            {
+                                "ts": str(item["ts"]),
+                                "signal_dbm": int(item["signal_dbm"]),
+                            }
+                        )
+                if sig_int is not None:
+                    hist.append({"ts": ts, "signal_dbm": sig_int})
+                hist_json = json.dumps(hist[-20:])
+
                 self._conn.execute(
                     """
                     INSERT OR REPLACE INTO wifi_clients (
-                        mac, iface, ssid, band, signal_dbm, rx_rate_mbps, tx_rate_mbps, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        mac, iface, ssid, band, signal_dbm, rx_rate_mbps, tx_rate_mbps,
+                        signal_history_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         mac,
@@ -2242,6 +2365,7 @@ class WatchdogDB:
                         sig_int,
                         float(rx_rate) if rx_rate is not None else None,
                         float(tx_rate) if tx_rate is not None else None,
+                        hist_json,
                         ts,
                     ),
                 )
@@ -2269,6 +2393,20 @@ class WatchdogDB:
                     "UPDATE devices SET wifi_iface = '', wifi_ssid = '', wifi_signal = NULL WHERE wifi_iface != '' OR wifi_signal IS NOT NULL"
                 )
             return len(active_macs)
+
+    def get_wifi_clients_for_rules(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM wifi_clients").fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                hist = json.loads(d.pop("signal_history_json", "[]") or "[]")
+            except json.JSONDecodeError:
+                hist = []
+            d["signal_history"] = hist if isinstance(hist, list) else []
+            result.append(d)
+        return result
 
     def insert_wifi_event(
         self,
@@ -2637,6 +2775,30 @@ class WatchdogDB:
                 ).fetchone()
             return str(row["ts"]) if row and row["ts"] else None
 
+    def count_failed_wan_probe_sweeps(
+        self, *, since_iso: str, cluster_gap_seconds: float = 5.0
+    ) -> int:
+        """Count distinct failed probe sweeps since ``since_iso`` by timestamp clusters."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT timestamp FROM wan_probes
+                WHERE success = 0 AND timestamp >= ?
+                ORDER BY timestamp ASC, id ASC
+                """,
+                (since_iso,),
+            ).fetchall()
+        sweeps = 0
+        last_dt: datetime | None = None
+        for r in rows:
+            dt = _parse_iso_dt(str(r["timestamp"]))
+            if dt is None:
+                continue
+            if last_dt is None or (dt - last_dt).total_seconds() > cluster_gap_seconds:
+                sweeps += 1
+            last_dt = dt
+        return sweeps
+
     def list_wan_outages(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
@@ -2676,7 +2838,10 @@ class WatchdogDB:
         }
 
     def get_settings(self) -> dict[str, Any]:
-        merged = dict(DEFAULT_APP_SETTINGS)
+        merged: dict[str, Any] = {
+            k: (dict(v) if isinstance(v, dict) else v)
+            for k, v in DEFAULT_APP_SETTINGS.items()
+        }
         with self._lock:
             rows = self._conn.execute("SELECT key, value_json FROM app_settings").fetchall()
         for r in rows:
@@ -2684,9 +2849,12 @@ class WatchdogDB:
             if key not in DEFAULT_APP_SETTINGS:
                 continue
             try:
-                merged[key] = json.loads(r["value_json"])
+                val = json.loads(r["value_json"])
             except json.JSONDecodeError:
                 continue
+            if isinstance(DEFAULT_APP_SETTINGS[key], dict) and not isinstance(val, dict):
+                continue
+            merged[key] = val
         return merged
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:

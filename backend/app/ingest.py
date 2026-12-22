@@ -13,7 +13,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.db import WatchdogDB, utc_now, utc_now_iso
 from app.enrichment import analyze_domain, infer_default_category, lookup_oui_vendor
-from app.rules import evaluate_dns_query, evaluate_new_device, evaluate_wifi_event
+from app.rules import (
+    evaluate_dns_query,
+    evaluate_new_device,
+    evaluate_router_health,
+    evaluate_weak_wifi_signals,
+    evaluate_wifi_event,
+)
 from app.security import IPNetwork, is_ip_allowed
 
 logger = logging.getLogger(__name__)
@@ -1191,6 +1197,13 @@ def ingest_router_telemetry(
     )
     new_devices = 0
     alerts_created = 0
+    health_alerts = evaluate_router_health(
+        db,
+        snapshot,
+        webhook_url=webhook_url,
+        webhook_format=webhook_format,
+    )
+    alerts_created += len(health_alerts)
     for mac, ips in neighbors.items():
         vendor = lookup_oui_vendor(mac)
         category = infer_default_category(vendor, "")
@@ -1234,6 +1247,13 @@ def ingest_router_telemetry(
             payload.get("wifi_clients"),
         )
         wifi_count = db.replace_wifi_clients(wifi_clients, updated_at=ts)
+        wifi_signal_alerts = evaluate_weak_wifi_signals(
+            db,
+            timestamp=ts,
+            webhook_url=webhook_url,
+            webhook_format=webhook_format,
+        )
+        alerts_created += len(wifi_signal_alerts)
 
     wg_count = 0
     if payload.get("wireguard_raw") is not None or payload.get("wireguard_peers") is not None:
