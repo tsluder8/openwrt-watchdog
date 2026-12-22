@@ -509,6 +509,7 @@ def ingest_syslog_lines(
 ) -> dict[str, int]:
     ingested = 0
     wifi_ingested = 0
+    wifi_roaming_count = 0
     alerts_created = 0
     latest_ts: str | None = timestamp
     for line in lines:
@@ -546,6 +547,19 @@ def ingest_syslog_lines(
 
         wifi_ev = parse_hostapd_line(line)
         if wifi_ev is not None:
+            if (
+                wifi_ev.event_type == "connected"
+                and wifi_ev.iface
+                and wifi_ev.mac
+            ):
+                roam = db.detect_and_record_hostapd_roaming(
+                    mac=wifi_ev.mac,
+                    iface=wifi_ev.iface,
+                    timestamp=ts,
+                    to_band=_infer_band(iface=wifi_ev.iface),
+                )
+                if roam is not None:
+                    wifi_roaming_count += 1
             ev_row = db.insert_wifi_event(
                 timestamp=ts,
                 iface=wifi_ev.iface,
@@ -580,6 +594,7 @@ def ingest_syslog_lines(
     return {
         "ingested": ingested,
         "wifi_events": wifi_ingested,
+        "wifi_roaming_events": wifi_roaming_count,
         "alerts_created": alerts_created,
     }
 
@@ -1179,6 +1194,8 @@ def _infer_band(freq_mhz: int | None = None, channel: int | None = None, iface: 
             return "5 GHz"
         return "6 GHz"
     low = iface.lower()
+    if "6g" in low or "phy2" in low or "wlan2" in low:
+        return "6 GHz"
     if "5g" in low or "phy1" in low or "wlan1" in low:
         return "5 GHz"
     if "2g" in low or "phy0" in low or "wlan0" in low:
@@ -1186,10 +1203,33 @@ def _infer_band(freq_mhz: int | None = None, channel: int | None = None, iface: 
     return ""
 
 
-def _parse_wifi_raw(
-    raw: str | None, structured: list[dict[str, Any]] | None = None
-) -> list[dict[str, Any]]:
+_INVALID_WIFI_WIDTHS = {"unknown", "none", "n/a", "-", ""}
+
+
+def _parse_wifi_telemetry(
+    raw: str | None,
+    structured_clients: list[dict[str, Any]] | None = None,
+    structured_radios: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     clients_by_mac: dict[str, dict[str, Any]] = {}
+    radios_by_iface: dict[str, dict[str, Any]] = {}
+
+    def _ensure_radio(ifname: str) -> dict[str, Any]:
+        clean = ifname.strip()[:32]
+        radio = radios_by_iface.get(clean)
+        if radio is None:
+            radio = {
+                "iface": clean,
+                "ssid": "",
+                "band": _infer_band(iface=clean),
+                "channel": None,
+                "frequency_mhz": None,
+                "width": "",
+                "noise_dbm": None,
+                "tx_power_dbm": None,
+            }
+            radios_by_iface[clean] = radio
+        return radio
 
     if raw:
         iface_meta: dict[str, dict[str, str]] = {}
@@ -1219,8 +1259,12 @@ def _parse_wifi_raw(
             freq = parsed.get("freq")
             freq_int = int(freq) if isinstance(freq, (int, float)) else None
             if freq_int is not None and iface_name:
+                band_val = _infer_band(freq_mhz=freq_int, iface=iface_name)
                 meta = iface_meta.setdefault(iface_name, {"ssid": "", "band": ""})
-                meta["band"] = _infer_band(freq_mhz=freq_int, iface=iface_name)
+                meta["band"] = band_val
+                radio = _ensure_radio(iface_name)
+                radio["frequency_mhz"] = freq_int
+                radio["band"] = band_val
             clients_obj = parsed.get("clients")
             if not isinstance(clients_obj, dict):
                 return
@@ -1276,33 +1320,19 @@ def _parse_wifi_raw(
                 ifname = hdr.group(1).strip()
                 cur_dev_iface = ifname
                 freq = int(hdr.group(3)) if hdr.group(3) else None
+                ssid_hdr = (hdr.group(2) or "").strip()
+                band_hdr = _infer_band(freq_mhz=freq, iface=ifname)
                 iface_meta[ifname] = {
-                    "ssid": (hdr.group(2) or "").strip(),
-                    "band": _infer_band(freq_mhz=freq, iface=ifname),
+                    "ssid": ssid_hdr,
+                    "band": band_hdr,
                 }
-                continue
-
-            # `iwinfo <iface> info` metadata lines (`ESSID: "HomeWiFi"`, `Channel: 36 (5.180 GHz)`)
-            m_essid = re.search(r'ESSID:\s*"([^"]+)"', line)
-            if m_essid and cur_dev_iface:
-                ssid_val = m_essid.group(1).strip()
-                iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})["ssid"] = ssid_val
-                for c in clients_by_mac.values():
-                    if c.get("iface") == cur_dev_iface and not c.get("ssid"):
-                        c["ssid"] = ssid_val
-                continue
-
-            m_iwinfo_chan = re.search(
-                r"Channel:\s*(\d+)\s*\((\d+(?:\.\d+)?)\s*GHz", line, re.IGNORECASE
-            )
-            if m_iwinfo_chan and cur_dev_iface:
-                ch = int(m_iwinfo_chan.group(1))
-                freq_mhz = int(round(float(m_iwinfo_chan.group(2)) * 1000))
-                band_val = _infer_band(freq_mhz=freq_mhz, channel=ch, iface=cur_dev_iface)
-                iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})["band"] = band_val
-                for c in clients_by_mac.values():
-                    if c.get("iface") == cur_dev_iface and not c.get("band"):
-                        c["band"] = band_val
+                radio = _ensure_radio(ifname)
+                if ssid_hdr:
+                    radio["ssid"] = ssid_hdr
+                if freq is not None:
+                    radio["frequency_mhz"] = freq
+                if band_hdr:
+                    radio["band"] = band_hdr
                 continue
 
             # `iw dev` output
@@ -1311,25 +1341,8 @@ def _parse_wifi_raw(
                 _flush_station()
                 cur_dev_iface = m_iface.group(1).strip()
                 iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})
+                _ensure_radio(cur_dev_iface)
                 continue
-
-            if cur_dev_iface and cur_station is None:
-                m_ssid = re.match(r"^ssid\s+(.+)$", line)
-                if m_ssid:
-                    iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})[
-                        "ssid"
-                    ] = m_ssid.group(1).strip()
-                    continue
-                m_chan = re.match(r"^channel\s+(\d+)\s+\((\d+)\s*MHz", line)
-                if m_chan:
-                    iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})[
-                        "band"
-                    ] = _infer_band(
-                        freq_mhz=int(m_chan.group(2)),
-                        channel=int(m_chan.group(1)),
-                        iface=cur_dev_iface,
-                    )
-                    continue
 
             # `iw dev <iface> station dump`
             m_sta = re.match(
@@ -1385,10 +1398,163 @@ def _parse_wifi_raw(
                     cur_station["tx_rate_mbps"] = round(float(m_tx.group(1)), 1)
                     continue
 
+            # Standalone `iwinfo <iface> info` header without `===IFACE:...===`
+            if raw_line and not raw_line[0].isspace():
+                m_bare_iwinfo = re.match(
+                    r'^([A-Za-z0-9_.:@-]+)\s+ESSID:\s*(?:"([^"]*)"|unknown\b)',
+                    raw_line,
+                )
+                if m_bare_iwinfo:
+                    _flush_station()
+                    cur_dev_iface = m_bare_iwinfo.group(1).strip()
+                    iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})
+                    _ensure_radio(cur_dev_iface)
+
+            if cur_dev_iface and cur_station is None:
+                matched_radio_meta = False
+
+                # `iwinfo <iface> info` ESSID
+                m_essid = re.search(r'ESSID:\s*"([^"]+)"', line)
+                if m_essid:
+                    ssid_val = m_essid.group(1).strip()
+                    iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})[
+                        "ssid"
+                    ] = ssid_val
+                    _ensure_radio(cur_dev_iface)["ssid"] = ssid_val
+                    for c in clients_by_mac.values():
+                        if c.get("iface") == cur_dev_iface and not c.get("ssid"):
+                            c["ssid"] = ssid_val
+                    matched_radio_meta = True
+
+                # `iwinfo <iface> info` Channel + Frequency (may share line with HT Mode)
+                m_iwinfo_chan = re.search(
+                    r"Channel:\s*(\d+)\s*\((\d+(?:\.\d+)?)\s*(GHz|MHz)\)",
+                    line,
+                    re.IGNORECASE,
+                )
+                if m_iwinfo_chan:
+                    ch = int(m_iwinfo_chan.group(1))
+                    freq_raw = float(m_iwinfo_chan.group(2))
+                    unit = m_iwinfo_chan.group(3).lower()
+                    freq_mhz = (
+                        int(round(freq_raw * 1000))
+                        if unit == "ghz"
+                        else int(round(freq_raw))
+                    )
+                    band_val = _infer_band(
+                        freq_mhz=freq_mhz, channel=ch, iface=cur_dev_iface
+                    )
+                    iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})[
+                        "band"
+                    ] = band_val
+                    radio = _ensure_radio(cur_dev_iface)
+                    radio["channel"] = ch
+                    radio["frequency_mhz"] = freq_mhz
+                    radio["band"] = band_val
+                    for c in clients_by_mac.values():
+                        if c.get("iface") == cur_dev_iface and not c.get("band"):
+                            c["band"] = band_val
+                    matched_radio_meta = True
+                else:
+                    m_iwinfo_chan_only = re.search(
+                        r"\bChannel:\s*(\d+)\b", line, re.IGNORECASE
+                    )
+                    if m_iwinfo_chan_only:
+                        ch = int(m_iwinfo_chan_only.group(1))
+                        band_val = _infer_band(channel=ch, iface=cur_dev_iface)
+                        radio = _ensure_radio(cur_dev_iface)
+                        radio["channel"] = ch
+                        if band_val:
+                            radio["band"] = band_val
+                            iface_meta.setdefault(
+                                cur_dev_iface, {"ssid": "", "band": ""}
+                            )["band"] = band_val
+                        matched_radio_meta = True
+
+                # `iwinfo <iface> info` HT Mode (e.g. HT20, VHT80, HE80, EHT160, NOHT)
+                m_ht_mode = re.search(
+                    r"HT\s*Mode:\s*([A-Za-z0-9_+.-]+)", line, re.IGNORECASE
+                )
+                if m_ht_mode:
+                    ht_val = m_ht_mode.group(1).strip()
+                    if ht_val.lower() not in _INVALID_WIFI_WIDTHS:
+                        _ensure_radio(cur_dev_iface)["width"] = ht_val.upper()
+                    matched_radio_meta = True
+
+                # `iwinfo <iface> info` Noise floor (e.g. `Noise: -92 dBm`)
+                m_noise = re.search(
+                    r"\bNoise:\s*(-?\d+)\s*dBm", line, re.IGNORECASE
+                )
+                if m_noise:
+                    noise_val = int(m_noise.group(1))
+                    if -130 <= noise_val <= 0:
+                        _ensure_radio(cur_dev_iface)["noise_dbm"] = noise_val
+                    matched_radio_meta = True
+
+                # `iwinfo <iface> info` TX Power (e.g. `Tx-Power: 20 dBm`)
+                m_txp = re.search(
+                    r"\bTx-?Power:\s*(-?\d+(?:\.\d+)?)\s*dBm",
+                    line,
+                    re.IGNORECASE,
+                )
+                if m_txp:
+                    txp_val = float(m_txp.group(1))
+                    if 0.0 <= txp_val <= 40.0:
+                        _ensure_radio(cur_dev_iface)["tx_power_dbm"] = int(
+                            round(txp_val)
+                        )
+                    matched_radio_meta = True
+
+                if matched_radio_meta:
+                    continue
+
+                # `iw dev` metadata lines
+                m_ssid = re.match(r"^ssid\s+(.+)$", line)
+                if m_ssid:
+                    ssid_val = m_ssid.group(1).strip()
+                    iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})[
+                        "ssid"
+                    ] = ssid_val
+                    _ensure_radio(cur_dev_iface)["ssid"] = ssid_val
+                    continue
+                m_chan = re.match(
+                    r"^channel\s+(\d+)\s+\((\d+)\s*MHz\)(?:.*?\bwidth:\s*(\d+\s*MHz(?:\s*\(no HT\))?))?",
+                    line,
+                    re.IGNORECASE,
+                )
+                if m_chan:
+                    ch = int(m_chan.group(1))
+                    freq_mhz = int(m_chan.group(2))
+                    band_val = _infer_band(
+                        freq_mhz=freq_mhz,
+                        channel=ch,
+                        iface=cur_dev_iface,
+                    )
+                    iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})[
+                        "band"
+                    ] = band_val
+                    radio = _ensure_radio(cur_dev_iface)
+                    radio["channel"] = ch
+                    radio["frequency_mhz"] = freq_mhz
+                    radio["band"] = band_val
+                    if m_chan.group(3):
+                        radio["width"] = m_chan.group(3).strip()
+                    continue
+                m_iw_txp = re.match(
+                    r"^txpower\s+(-?\d+(?:\.\d+)?)\s*dBm", line, re.IGNORECASE
+                )
+                if m_iw_txp:
+                    txp_val = float(m_iw_txp.group(1))
+                    if 0.0 <= txp_val <= 40.0:
+                        _ensure_radio(cur_dev_iface)["tx_power_dbm"] = int(
+                            round(txp_val)
+                        )
+                    continue
+
         _flush_station()
 
-    if isinstance(structured, list):
-        for item in structured:
+    if isinstance(structured_clients, list):
+        for item in structured_clients:
             if not isinstance(item, dict):
                 continue
             mac = str(item.get("mac") or "").strip().lower()
@@ -1411,7 +1577,62 @@ def _parse_wifi_raw(
                 else None,
             }
 
-    return list(clients_by_mac.values())
+    if isinstance(structured_radios, list):
+        for item in structured_radios:
+            if not isinstance(item, dict):
+                continue
+            iface = str(item.get("iface") or "").strip()[:32]
+            if not iface:
+                continue
+            ch_val = (
+                int(item["channel"])
+                if isinstance(item.get("channel"), (int, float))
+                and not isinstance(item.get("channel"), bool)
+                else None
+            )
+            freq_val = (
+                int(item["frequency_mhz"])
+                if isinstance(item.get("frequency_mhz"), (int, float))
+                and not isinstance(item.get("frequency_mhz"), bool)
+                else None
+            )
+            noise_val = (
+                int(item["noise_dbm"])
+                if isinstance(item.get("noise_dbm"), (int, float))
+                and not isinstance(item.get("noise_dbm"), bool)
+                else None
+            )
+            txp_val = (
+                int(round(float(item["tx_power_dbm"])))
+                if isinstance(item.get("tx_power_dbm"), (int, float))
+                and not isinstance(item.get("tx_power_dbm"), bool)
+                else None
+            )
+            width_val = str(item.get("width") or "").strip()
+            if width_val.lower() in _INVALID_WIFI_WIDTHS:
+                width_val = ""
+            radios_by_iface[iface] = {
+                "iface": iface,
+                "ssid": str(item.get("ssid") or "").strip()[:120],
+                "band": str(
+                    item.get("band")
+                    or _infer_band(freq_mhz=freq_val, channel=ch_val, iface=iface)
+                ).strip()[:32],
+                "channel": ch_val,
+                "frequency_mhz": freq_val,
+                "width": width_val[:32],
+                "noise_dbm": noise_val,
+                "tx_power_dbm": txp_val,
+            }
+
+    return list(clients_by_mac.values()), list(radios_by_iface.values())
+
+
+def _parse_wifi_raw(
+    raw: str | None, structured: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    clients, _ = _parse_wifi_telemetry(raw, structured_clients=structured)
+    return clients
 
 
 def _parse_wireguard(
@@ -1598,25 +1819,41 @@ def ingest_router_telemetry(
                 )
 
     wifi_count = 0
+    wifi_radio_count = 0
+    wifi_roaming_events: list[dict[str, Any]] = []
     current_wifi_ifaces: set[str] = set()
-    if payload.get("wifi_raw") is not None or payload.get("wifi_clients") is not None:
-        wifi_clients = _parse_wifi_raw(
+    has_wifi_clients_input = (
+        payload.get("wifi_raw") is not None or payload.get("wifi_clients") is not None
+    )
+    has_wifi_radios_input = payload.get("wifi_radios") is not None
+    if has_wifi_clients_input or has_wifi_radios_input:
+        wifi_clients, wifi_radios = _parse_wifi_telemetry(
             payload.get("wifi_raw"),
             payload.get("wifi_clients"),
+            payload.get("wifi_radios"),
         )
         current_wifi_ifaces = {
             str(c.get("iface") or "").strip().lower()
             for c in wifi_clients
             if str(c.get("iface") or "").strip()
+        } | {
+            str(r.get("iface") or "").strip().lower()
+            for r in wifi_radios
+            if str(r.get("iface") or "").strip()
         }
-        wifi_count = db.replace_wifi_clients(wifi_clients, updated_at=ts)
-        wifi_signal_alerts = evaluate_weak_wifi_signals(
-            db,
-            timestamp=ts,
-            webhook_url=webhook_url,
-            webhook_format=webhook_format,
-        )
-        alerts_created += len(wifi_signal_alerts)
+        if wifi_radios or has_wifi_radios_input:
+            wifi_radio_count = db.replace_wifi_radios(wifi_radios, updated_at=ts)
+        if has_wifi_clients_input:
+            wifi_count = db.replace_wifi_clients(
+                wifi_clients, updated_at=ts, roaming_out=wifi_roaming_events
+            )
+            wifi_signal_alerts = evaluate_weak_wifi_signals(
+                db,
+                timestamp=ts,
+                webhook_url=webhook_url,
+                webhook_format=webhook_format,
+            )
+            alerts_created += len(wifi_signal_alerts)
 
     wired_ports_mapped = 0
     if payload.get("bridge_fdb_raw") is not None or payload.get("bridge_fdb") is not None:
@@ -1646,6 +1883,8 @@ def ingest_router_telemetry(
         "neighbors_processed": len(neighbors),
         "new_devices": new_devices,
         "wifi_clients": wifi_count,
+        "wifi_radios": wifi_radio_count,
+        "wifi_roaming_events": len(wifi_roaming_events),
         "wired_ports_mapped": wired_ports_mapped,
         "wireguard_peers": wg_count,
         "alerts_created": alerts_created,
