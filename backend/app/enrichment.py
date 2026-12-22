@@ -1,10 +1,44 @@
 from __future__ import annotations
 
+import ipaddress
 import math
 from collections import Counter
 from collections.abc import Iterable
 
 from app.oui_data import OUI_VENDORS
+
+_WAN_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")  # privacy-ok (RFC 6598)
+_WAN_RFC1918_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
+# RFC 5737 TEST-NET prefixes are used as synthetic public WAN IP placeholders in
+# tests and the simulator; Python's ipaddress marks them non-global, so list them explicitly.
+_WAN_DOC_PUBLIC_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("192.0.2.0/24"),
+    ipaddress.IPv4Network("198.51.100.0/24"),
+    ipaddress.IPv4Network("203.0.113.0/24"),
+)
+
+_WAN_EXPOSURE_META: dict[str, tuple[str, str]] = {
+    "public": (
+        "Public",
+        "Publicly routable IPv4 held by router; inbound WireGuard and port forwarding are supported.",
+    ),
+    "cgnat": (
+        "CGNAT",
+        "Carrier-grade NAT (RFC 6598); inbound WireGuard and port forwarding are blocked.",
+    ),
+    "private": (
+        "Double-NAT",
+        "Private WAN IP (RFC 1918) behind another router; inbound WireGuard and port forwarding require upstream forwarding or bridge mode.",
+    ),
+    "unknown": (
+        "Unknown",
+        "WAN IPv4 is missing or non-routable; inbound reachability cannot be determined.",
+    ),
+}
 
 SUSPICIOUS_TLDS: frozenset[str] = frozenset(
     {
@@ -475,3 +509,41 @@ def analyze_domain(domain: str) -> dict[str, object]:
     }
     info["tag"] = classify_domain_tag(clean, info)
     return info
+
+
+def classify_wan_exposure(wan_ip: str | None) -> dict[str, str]:
+    """Classify a router-reported WAN IPv4 address purely on the host.
+
+    Returns a dictionary with:
+      - ``classification``: ``"public"``, ``"cgnat"``, ``"private"``, or ``"unknown"``
+      - ``label``: short human-readable badge label
+      - ``hint``: short consequence hint for inbound connectivity
+    """
+    raw = (wan_ip or "").strip()
+    classification = "unknown"
+    if raw:
+        try:
+            addr = (
+                ipaddress.ip_interface(raw).ip
+                if "/" in raw
+                else ipaddress.ip_address(raw)
+            )
+        except ValueError:
+            addr = None
+
+        if isinstance(addr, ipaddress.IPv4Address):
+            if addr in _WAN_CGNAT_NETWORK:
+                classification = "cgnat"
+            elif any(addr in net for net in _WAN_RFC1918_NETWORKS):
+                classification = "private"
+            elif (addr.is_global and not addr.is_multicast) or any(
+                addr in net for net in _WAN_DOC_PUBLIC_NETWORKS
+            ):
+                classification = "public"
+
+    label, hint = _WAN_EXPOSURE_META[classification]
+    return {
+        "classification": classification,
+        "label": label,
+        "hint": hint,
+    }

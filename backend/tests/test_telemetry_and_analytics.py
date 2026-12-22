@@ -18,6 +18,7 @@ from app.db import WatchdogDB, utc_now
 from app.enrichment import (
     analyze_domain,
     classify_local_threat,
+    classify_wan_exposure,
     extract_apex_domain,
     is_randomized_mac,
     lookup_oui_vendor,
@@ -134,6 +135,81 @@ def test_classify_local_threat_builtin_and_custom_blocklist() -> None:
 
     # Benign domain
     assert classify_local_threat("api.github.com", custom) == ""
+
+
+def test_classify_wan_exposure_all_categories() -> None:
+    # Public IPv4 (real allowed examples, RFC 5737 placeholders, CIDR, and CGNAT/RFC1918 boundaries)
+    public_ips = [
+        "93.184.216.34",
+        "1.1.1.1",
+        "192.0.2.10",
+        "198.51.100.25",
+        "203.0.113.42",
+        "203.0.113.42/24",
+        "100.63.255.255",  # privacy-ok (boundary below RFC 6598)
+        "100.128.0.0",  # privacy-ok (boundary above RFC 6598)
+        "172.15.255.255",  # privacy-ok (boundary below RFC 1918 172.16/12)
+        "172.32.0.1",  # privacy-ok (boundary above RFC 1918 172.16/12)
+    ]
+    for ip in public_ips:
+        res = classify_wan_exposure(ip)
+        assert res["classification"] == "public", f"Expected public for {ip}, got {res}"
+        assert res["label"] == "Public"
+        assert res["hint"]
+
+    # RFC 6598 CGNAT shared address space
+    cgnat_ips = [
+        "100.64.0.0",  # privacy-ok (RFC 6598 start)
+        "100.64.0.1",  # privacy-ok (RFC 6598 sample)
+        "100.100.100.100",  # privacy-ok (RFC 6598 sample)
+        "100.127.255.254",  # privacy-ok (RFC 6598 end)
+        "100.127.255.255",  # privacy-ok (RFC 6598 broadcast)
+        "100.64.1.2/10",  # privacy-ok (RFC 6598 CIDR)
+    ]
+    for ip in cgnat_ips:
+        res = classify_wan_exposure(ip)
+        assert res["classification"] == "cgnat", f"Expected cgnat for {ip}, got {res}"
+        assert res["label"] == "CGNAT"
+        assert "blocked" in res["hint"].lower()
+
+    # RFC 1918 Private (Double-NAT)
+    private_ips = [
+        "10.0.0.1",
+        "10.255.255.254",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.0.1",
+        "192.168.1.254/24",
+    ]
+    for ip in private_ips:
+        res = classify_wan_exposure(ip)
+        assert res["classification"] == "private", f"Expected private for {ip}, got {res}"
+        assert res["label"] == "Double-NAT"
+        assert "upstream" in res["hint"].lower()
+
+    # Missing, loopback, link-local, unspecified, multicast, reserved, IPv6, invalid
+    unknown_ips: list[str | None] = [
+        None,
+        "",
+        "   ",
+        "127.0.0.1",
+        "169.254.1.1",
+        "0.0.0.0",
+        "0.1.2.3",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+        "2001:db8::1",
+        "fe80::1",
+        "::1",
+        "not-an-ip",
+        "203.0.113.10/bad",
+    ]
+    for ip in unknown_ips:
+        res = classify_wan_exposure(ip)
+        assert res["classification"] == "unknown", f"Expected unknown for {ip!r}, got {res}"
+        assert res["label"] == "Unknown"
+        assert res["hint"]
 
 
 # ---------------------------------------------------------------------------
@@ -809,6 +885,9 @@ def test_passive_telemetry_ingest_both_apps_deltas_neighbors_wifi_and_wireguard(
         assert latest["temp_c"] == 52.4
         assert latest["wan_up"] is True
         assert latest["wan_ip"] == "203.0.113.10"
+        assert latest["wan_exposure"] == "public"
+        assert latest["wan_exposure_label"] == "Public"
+        assert latest["wan_exposure_hint"]
         assert latest["wan_gateway"] == "203.0.113.1"
 
         eth1 = next(i for i in latest["interfaces"] if i["name"] == "eth1")
@@ -955,6 +1034,37 @@ def test_passive_telemetry_ingest_both_apps_deltas_neighbors_wifi_and_wireguard(
             assert ingest_db.get_router_status()["latest"]["temp_c"] == 46.5
     finally:
         ingest_db.close()
+
+
+def test_router_status_wan_exposure_classifications(tmp_path: Path) -> None:
+    cases = [
+        ("203.0.113.25", "public", "Public"),
+        ("100.64.12.34", "cgnat", "CGNAT"),  # privacy-ok (RFC 6598 synthetic sample)
+        ("192.168.0.2", "private", "Double-NAT"),
+        ("169.254.10.5", "unknown", "Unknown"),
+        ("2001:db8::1", "unknown", "Unknown"),
+        ("", "unknown", "Unknown"),
+    ]
+    with _make_client(tmp_path) as client:
+        for wan_ip, expected_cls, expected_label in cases:
+            wan_payload = json.dumps(
+                {
+                    "up": bool(wan_ip),
+                    "proto": "dhcp",
+                    "l3_device": "eth1",
+                    "wan_ip": wan_ip,
+                }
+            )
+            res = client.post(
+                "/api/ingest/telemetry",
+                json={"router_name": "OpenWrt", "wan_status_raw": wan_payload},
+            )
+            assert res.status_code == 200
+            latest = client.get("/api/router/status").json()["latest"]
+            assert latest["wan_ip"] == wan_ip
+            assert latest["wan_exposure"] == expected_cls
+            assert latest["wan_exposure_label"] == expected_label
+            assert isinstance(latest["wan_exposure_hint"], str) and latest["wan_exposure_hint"]
 
 
 def test_hostapd_syslog_parsing_and_auth_failure_burst(tmp_path: Path) -> None:

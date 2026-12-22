@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from app.enrichment import classify_wan_exposure
+
 DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "new_domain_burst_threshold": 10,
     "new_domain_burst_suspicious": 25,
@@ -2078,6 +2080,10 @@ class WatchdogDB:
             d["mem_used_pct"] = round(((mem_tot - mem_avail) / mem_tot) * 100.0, 1)
         else:
             d["mem_used_pct"] = None
+        exposure = classify_wan_exposure(str(d.get("wan_ip") or ""))
+        d["wan_exposure"] = exposure["classification"]
+        d["wan_exposure_label"] = exposure["label"]
+        d["wan_exposure_hint"] = exposure["hint"]
         return d
 
     def get_router_status(self) -> dict[str, Any]:
