@@ -20,14 +20,17 @@ import {
 import { AdminLoginScreen } from "./components/AdminLoginScreen";
 import { AlertFeed } from "./components/AlertFeed";
 import { AnalyticsPanel } from "./components/AnalyticsPanel";
+import { CommandPalette } from "./components/CommandPalette";
 import { DeviceDetailDrawer } from "./components/DeviceDetailDrawer";
 import { DeviceRoster } from "./components/DeviceRoster";
 import { DnsStream } from "./components/DnsStream";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ExplainModal } from "./components/ExplainModal";
 import { NetworkHealthCard } from "./components/NetworkHealthCard";
 import { RouterHealthPanel } from "./components/RouterHealthPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { TimelineChart } from "./components/TimelineChart";
+import type { PaletteAction } from "./lib/commandPalette";
 import {
   computeNetworkHealthScore,
   type HealthReason,
@@ -39,6 +42,15 @@ type RefreshInterval = 0 | 10 | 30;
 type AuthState = "checking" | "authenticated" | "unauthenticated";
 
 const LOG_PAGE_SIZE = 100;
+
+const TAB_SECTION_LABELS: Record<TabKey, string> = {
+  alerts: "Alerts",
+  router: "Router & Wi-Fi",
+  analytics: "Analytics",
+  devices: "Devices",
+  logs: "DNS Stream",
+  context: "Agent Context",
+};
 
 function formatTs(ts: string | null | undefined): string {
   if (!ts) return "never";
@@ -91,6 +103,10 @@ export default function App() {
   const [contextDoc, setContextDoc] = useState("");
   const [explainPayload, setExplainPayload] = useState<ExplainPayload | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [paletteDevices, setPaletteDevices] = useState<DeviceSummary[] | null>(null);
+  const [paletteOpenAlerts, setPaletteOpenAlerts] = useState<AlertItem[] | null>(null);
+  const [highlightedAlertId, setHighlightedAlertId] = useState<number | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -130,6 +146,10 @@ export default function App() {
     setContextDoc("");
     setExplainPayload(null);
     setSettingsOpen(false);
+    setCommandPaletteOpen(false);
+    setPaletteDevices(null);
+    setPaletteOpenAlerts(null);
+    setHighlightedAlertId(null);
   }, []);
 
   const checkSession = useCallback(async () => {
@@ -180,8 +200,14 @@ export default function App() {
     setTimeline(tl);
     setRouterStatus(rs);
     setAlerts(al);
+    if (alertFilter === "all") {
+      setPaletteOpenAlerts(al);
+    }
     setMutes(mu);
     setDevices(dv);
+    if (devCategory === "all") {
+      setPaletteDevices(dv);
+    }
   }, [alertFilter, devCategory, range]);
 
   const refreshLogs = useCallback(async () => {
@@ -293,10 +319,10 @@ export default function App() {
     }
   };
 
-  const handleLogFiltersChange = (next: LogFilters) => {
+  const handleLogFiltersChange = useCallback((next: LogFilters) => {
     setLogsOffset(0);
     setLogFilters(next);
-  };
+  }, []);
 
   const handleLogsGroupedChange = (grouped: boolean) => {
     setLogsOffset(0);
@@ -319,14 +345,17 @@ export default function App() {
     }
   };
 
-  const handleSelectDevice = async (mac: string) => {
-    try {
-      const detail = await api.getDeviceDetail(mac);
-      setDeviceDetail(detail);
-    } catch (e) {
-      handleApiError(e, "Could not load device");
-    }
-  };
+  const handleSelectDevice = useCallback(
+    async (mac: string) => {
+      try {
+        const detail = await api.getDeviceDetail(mac);
+        setDeviceDetail(detail);
+      } catch (e) {
+        handleApiError(e, "Could not load device");
+      }
+    },
+    [handleApiError]
+  );
 
   const handleSaveDevice = async (
     mac: string,
@@ -427,6 +456,92 @@ export default function App() {
     [notify]
   );
 
+  // Global Cmd+K / Ctrl+K shortcut for CommandPalette
+  useEffect(() => {
+    if (authState !== "authenticated") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [authState]);
+
+  // Ensure CommandPalette sees full devices & open alerts even when tab filters are narrowed
+  useEffect(() => {
+    if (!commandPaletteOpen || authState !== "authenticated") return;
+    let cancelled = false;
+    if (devCategory !== "all") {
+      api
+        .getDevices("all")
+        .then((allDevices) => {
+          if (!cancelled) setPaletteDevices(allDevices);
+        })
+        .catch(() => undefined);
+    }
+    if (alertFilter !== "all") {
+      api
+        .getAlerts("open", "all")
+        .then((openAlerts) => {
+          if (!cancelled) setPaletteOpenAlerts(openAlerts);
+        })
+        .catch(() => undefined);
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [commandPaletteOpen, authState, devCategory, alertFilter]);
+
+  const handlePaletteAction = useCallback(
+    (action: PaletteAction) => {
+      if (action.kind === "tab") {
+        setTab(action.tab);
+        window.requestAnimationFrame(() => {
+          tabContentRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "nearest",
+          });
+        });
+        return;
+      }
+      if (action.kind === "settings") {
+        setSettingsOpen(true);
+        return;
+      }
+      if (action.kind === "device") {
+        void handleSelectDevice(action.mac);
+        return;
+      }
+      if (action.kind === "alert") {
+        setAlertFilter(action.filter);
+        setHighlightedAlertId(action.alertId);
+        setTab("alerts");
+        notify(`Jumped to alert #${action.alertId}`);
+        window.requestAnimationFrame(() => {
+          tabContentRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "nearest",
+          });
+        });
+        return;
+      }
+      if (action.kind === "filter_dns_domain") {
+        handleLogFiltersChange({ search: action.domain });
+        setTab("logs");
+        notify(`Filtered DNS Stream to ${action.domain}`);
+        window.requestAnimationFrame(() => {
+          tabContentRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "nearest",
+          });
+        });
+      }
+    },
+    [notify, handleSelectDevice, handleLogFiltersChange]
+  );
+
   if (sessionError) {
     return (
       <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)] flex items-center justify-center p-4">
@@ -482,6 +597,13 @@ export default function App() {
 
   const activeFilterCount = Object.values(logFilters).filter(Boolean).length;
   const simulatorEnabled = health?.simulator_enabled !== false;
+  const isMacPlatform =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const commandShortcutLabel = isMacPlatform ? "⌘K" : "Ctrl K";
+  const commandPaletteDevices = paletteDevices ?? devices;
+  const commandPaletteAlerts =
+    paletteOpenAlerts ?? alerts.filter((a) => a.status === "open");
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)]">
@@ -532,6 +654,19 @@ export default function App() {
                 </button>
               ))}
             </div>
+
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              title={`Open command palette (${commandShortcutLabel})`}
+              aria-label="Open command palette"
+              className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--muted)] hover:text-[var(--fg)] transition cursor-pointer"
+            >
+              <span>Search</span>
+              <kbd className="mono text-[11px] px-1 py-0.2 rounded bg-[var(--bg)] border border-[var(--border)] text-[var(--muted)]">
+                {commandShortcutLabel}
+              </kbd>
+            </button>
 
             <button
               disabled={refreshing}
@@ -621,10 +756,12 @@ export default function App() {
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-5 space-y-5">
         {/* Network Health Score */}
-        <NetworkHealthCard
-          result={networkHealth}
-          onSelectReason={handleSelectHealthReason}
-        />
+        <ErrorBoundary sectionName="Network Health" compact>
+          <NetworkHealthCard
+            result={networkHealth}
+            onSelectReason={handleSelectHealthReason}
+          />
+        </ErrorBoundary>
 
         {/* KPI Strip */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -687,30 +824,40 @@ export default function App() {
         </section>
 
         {/* Timeline */}
-        <TimelineChart
-          buckets={timeline}
-          range={range}
-          onRangeChange={setRange}
-          onSelectBucket={(b) => {
-            handleLogFiltersChange({
-              ...logFilters,
-              since: b.since,
-              until: b.until,
-              bucketLabel: b.label,
-            });
-            setTab("logs");
-            notify(`Filtered DNS Stream to ${b.label}`);
-          }}
-        />
+        <ErrorBoundary sectionName="DNS Timeline" resetKey={range} compact>
+          <TimelineChart
+            buckets={timeline}
+            range={range}
+            onRangeChange={setRange}
+            onSelectBucket={(b) => {
+              handleLogFiltersChange({
+                ...logFilters,
+                since: b.since,
+                until: b.until,
+                bucketLabel: b.label,
+              });
+              setTab("logs");
+              notify(`Filtered DNS Stream to ${b.label}`);
+            }}
+          />
+        </ErrorBoundary>
 
         {/* Active Tab View */}
         <div ref={tabContentRef}>
+        <ErrorBoundary
+          sectionName={TAB_SECTION_LABELS[tab]}
+          resetKey={tab}
+        >
         {tab === "alerts" && (
           <AlertFeed
             alerts={alerts}
             mutes={mutes}
             filter={alertFilter}
-            onFilterChange={setAlertFilter}
+            highlightedAlertId={highlightedAlertId}
+            onFilterChange={(next) => {
+              setHighlightedAlertId(null);
+              setAlertFilter(next);
+            }}
             onAck={async (id) => {
               try {
                 await api.ackAlert(id);
@@ -884,38 +1031,76 @@ export default function App() {
             </pre>
           </section>
         )}
+        </ErrorBoundary>
         </div>
       </main>
 
-      <DeviceDetailDrawer
-        detail={deviceDetail}
-        onClose={() => setDeviceDetail(null)}
-        onSave={handleSaveDevice}
-        onDelete={handleDeleteDevice}
-        onExplain={async (mac) => {
-          try {
-            setExplainPayload(await api.explainDevice(mac));
-          } catch (e) {
-            handleApiError(e, "Explain failed");
-          }
-        }}
-        onJumpToLogs={(ip) => {
-          handleLogFiltersChange({ client_ip: ip });
-          setTab("logs");
-        }}
-      />
+      <ErrorBoundary
+        sectionName="Device Detail Drawer"
+        resetKey={deviceDetail?.device.mac ?? null}
+        compact
+        onReset={() => setDeviceDetail(null)}
+      >
+        <DeviceDetailDrawer
+          detail={deviceDetail}
+          onClose={() => setDeviceDetail(null)}
+          onSave={handleSaveDevice}
+          onDelete={handleDeleteDevice}
+          onExplain={async (mac) => {
+            try {
+              setExplainPayload(await api.explainDevice(mac));
+            } catch (e) {
+              handleApiError(e, "Explain failed");
+            }
+          }}
+          onJumpToLogs={(ip) => {
+            handleLogFiltersChange({ client_ip: ip });
+            setTab("logs");
+          }}
+        />
+      </ErrorBoundary>
 
-      <ExplainModal
-        payload={explainPayload}
-        onClose={() => setExplainPayload(null)}
-        onNotify={notify}
-      />
+      <ErrorBoundary
+        sectionName="Agent Explain Modal"
+        resetKey={explainPayload?.uri ?? null}
+        compact
+        onReset={() => setExplainPayload(null)}
+      >
+        <ExplainModal
+          payload={explainPayload}
+          onClose={() => setExplainPayload(null)}
+          onNotify={notify}
+        />
+      </ErrorBoundary>
 
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        onNotify={notify}
-      />
+      <ErrorBoundary
+        sectionName="Settings Modal"
+        resetKey={settingsOpen ? "open" : "closed"}
+        compact
+        onReset={() => setSettingsOpen(false)}
+      >
+        <SettingsModal
+          open={settingsOpen}
+          onClose={() => setSettingsOpen(false)}
+          onNotify={notify}
+        />
+      </ErrorBoundary>
+
+      <ErrorBoundary
+        sectionName="Command Palette"
+        resetKey={commandPaletteOpen ? "open" : "closed"}
+        compact
+        onReset={() => setCommandPaletteOpen(false)}
+      >
+        <CommandPalette
+          open={commandPaletteOpen}
+          onClose={() => setCommandPaletteOpen(false)}
+          devices={commandPaletteDevices}
+          alerts={commandPaletteAlerts}
+          currentTab={tab}
+          onAction={handlePaletteAction}
+        />
+      </ErrorBoundary>
 
       {toast && (
         <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg bg-[var(--card)] border border-[var(--primary)] text-xs shadow-lg">

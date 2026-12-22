@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test tests/*.test.ts",
+    "check:budget": "node scripts/check-bundle-budget.mjs"
   },
   "dependencies": {
     "react": "^19.0.0",
