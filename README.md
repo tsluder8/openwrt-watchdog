@@ -102,7 +102,8 @@ To access the dashboard from your phone while connected to your private Tailscal
    WATCHDOG_CORS_ORIGINS="https://<node>.<tailnet>.ts.net:8443" \
    ./scripts/run-podman.sh
    ```
-3. Open `https://<node>.<tailnet>.ts.net:8443` on your phone with Tailscale active.
+3. Make sure your tailnet access policy (admin console → **Access controls**) allows your phone to reach this machine on `tcp:8443`. If the policy only lists ports like `22` and `443`, the phone's connections are silently dropped and `journalctl -u tailscaled` shows `Drop: TCP{<phone-ip>:… > <host-ip>:8443} … no rules matched`. Check the allowed ports with `tailscale debug netmap | jq '.PacketFilterRules'`.
+4. Open `https://<node>.<tailnet>.ts.net:8443` on your phone with Tailscale active.
 
 > **Notes:** `127.0.0.1:8080` remains loopback-only. If you share your tailnet with other users, consider also setting `WATCHDOG_ADMIN_TOKEN` (the UI provides an Unlock modal backed by `sessionStorage`). In the **Explain** modal on mobile, **Copy Markdown Prompt** and **Download .md** work over HTTPS, while **Launch in Omarchy Agent** (`openwrt-explain://`) is desktop-only.
 
