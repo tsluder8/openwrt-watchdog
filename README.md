@@ -72,6 +72,10 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_INGEST_TOKEN` | Auto-generated in `data/.ingest_token` | Shared bearer secret required by `:8081` (`Authorization: Bearer <token>`). |
 | `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Host interface for the dashboard/API (`:8080`). `run-podman.sh` refuses non-loopback binds unless `WATCHDOG_ADMIN_TOKEN` is also set. |
 | `WATCHDOG_ADMIN_TOKEN` | *(empty)* | Required alongside non-loopback `WATCHDOG_HTTP_BIND`; enforces auth on all management API routes (browser UI prompts to sign in for an `HttpOnly` session cookie; CLI/API clients use `Authorization: Bearer <token>` or `X-Watchdog-Token`). |
+| `WATCHDOG_CORS_ORIGINS` | *(empty)* | Comma-separated trusted browser origins (e.g. `https://<node>.<tailnet>.ts.net:8443`) allowed by CSRF Origin checks when accessing the dashboard through a loopback reverse proxy like Tailscale Serve. |
+| `WATCHDOG_DATA_DIR` | `./data` | Override the host directory bind-mounted to `/app/data` (`watchdog.db` and `.ingest_token`). |
+| `WATCHDOG_USE_SYSTEMD` | `auto` | `auto`/`1` start the container via `systemd-run --user` so it is owned by your user session (not the invoking terminal or agent scope); `0` falls back to a plain `podman start`. |
+| `WATCHDOG_SYSTEMD_UNIT` | `openwrt-watchdog-container` | Transient `systemd --user` unit name used when `WATCHDOG_USE_SYSTEMD` is enabled. |
 | `WATCHDOG_ENABLE_SIMULATOR` | `0` (`1` in local dev) | Disables `POST /api/simulate` in Podman so live data cannot be polluted; set `1` to re-enable. |
 | `WATCHDOG_RETENTION_DAYS` | `14` | Days to retain `dns_queries`, `router_snapshots`, `wifi_events`, `wan_probes`, and acknowledged alerts before periodic pruning (runs at startup and every 6 hours). |
 | `WATCHDOG_WEBHOOK_URL` | *(empty)* | Optional `http://` or `https://` webhook for `worth_a_look` / `suspicious` alerts (redirects blocked; can also be set in the Settings UI). |
@@ -80,6 +84,27 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_WAN_PROBE_INTERVAL_SECONDS` | `60` | Interval in seconds between host-side WAN probe sweeps (minimum `10`). |
 | `WATCHDOG_WAN_PROBE_TARGETS` | `1.1.1.1:53,9.9.9.9:53` | Comma-separated `host:port` TCP targets probed from the Watchdog host. |
 | `WATCHDOG_HTTP_PORT` / `WATCHDOG_INGEST_PORT` / `WATCHDOG_SYSLOG_PORT` | `8080` / `8081` / `5514` | Override host port mappings in `scripts/run-podman.sh`. |
+
+---
+
+## Mobile / Remote Access via Tailscale Serve
+
+To access the dashboard from your phone while connected to your private Tailscale tailnet — without exposing port `8080` on the LAN or the public internet (Tailscale Serve is tailnet-only, unlike Funnel):
+
+1. Configure Tailscale Serve on a dedicated HTTPS port (default `:8443`, leaving `:443` free for other services):
+   ```bash
+   ./scripts/setup-tailscale-serve.sh
+   ```
+   *(Check status with `./scripts/setup-tailscale-serve.sh --status`, or disable just this port with `./scripts/setup-tailscale-serve.sh --off`.)*
+2. Start or restart the Podman container with `WATCHDOG_CORS_ORIGINS` set to the printed `https://<node>.<tailnet>.ts.net:8443` origin so browser `POST`/`PATCH`/`DELETE` actions pass CSRF Origin checks behind Tailscale Serve's loopback proxy:
+   ```bash
+   WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" \
+   WATCHDOG_CORS_ORIGINS="https://<node>.<tailnet>.ts.net:8443" \
+   ./scripts/run-podman.sh
+   ```
+3. Open `https://<node>.<tailnet>.ts.net:8443` on your phone with Tailscale active.
+
+> **Notes:** `127.0.0.1:8080` remains loopback-only. If you share your tailnet with other users, consider also setting `WATCHDOG_ADMIN_TOKEN` (the UI provides an Unlock modal backed by `sessionStorage`). In the **Explain** modal on mobile, **Copy Markdown Prompt** and **Download .md** work over HTTPS, while **Launch in Omarchy Agent** (`openwrt-explain://`) is desktop-only.
 
 ---
 

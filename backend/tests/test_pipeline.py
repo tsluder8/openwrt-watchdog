@@ -487,6 +487,19 @@ def test_security_headers_csrf_cors_and_input_bounds(tmp_path: Path) -> None:
             == 200
         )
 
+        # Reverse-proxied Tailscale Serve origin is blocked unless allowlisted
+        assert (
+            client.post(
+                "/api/simulate",
+                headers={
+                    "Host": "127.0.0.1:8080",
+                    "Origin": "https://watchdog-host.tail12345.ts.net:8443",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            ).status_code
+            == 403
+        )
+
         # Input bounds enforced (prevent OOM / OverflowError)
         assert (
             client.post("/api/logs/explain", json={"limit": 999999}).status_code == 422
@@ -505,6 +518,50 @@ def test_security_headers_csrf_cors_and_input_bounds(tmp_path: Path) -> None:
             ).status_code
             == 422
         )
+
+
+def test_tailscale_serve_reverse_proxy_origin_allowlist(tmp_path: Path) -> None:
+    ts_origin = "https://watchdog-host.tail12345.ts.net:8443"
+    repo_root = Path(__file__).resolve().parents[2]
+    settings = Settings(
+        db_path=tmp_path / "ts-proxy.db",
+        syslog_host="127.0.0.1",
+        syslog_port=0,
+        enable_syslog=False,
+        retention_days=14,
+        repo_root=repo_root,
+        frontend_dist=tmp_path / "nonexistent-dist",
+        api_base_url="http://localhost:8080",
+        webhook_url="",
+        cors_origins=(ts_origin,),
+    )
+    with TestClient(create_app(settings)) as client:
+        # Reverse-proxied same-origin mutation (Host rewritten to loopback by Tailscale Serve)
+        ok = client.post(
+            "/api/logs/explain",
+            json={"limit": 10},
+            headers={
+                "Host": "127.0.0.1:8080",
+                "Origin": ts_origin,
+                "Sec-Fetch-Site": "same-origin",
+                "X-Forwarded-Host": "watchdog-host.tail12345.ts.net:8443",
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert ok.status_code == 200
+        assert ok.headers.get("access-control-allow-origin") == ts_origin
+
+        # Unrelated cross-site origins remain blocked
+        blocked = client.post(
+            "/api/logs/explain",
+            json={"limit": 10},
+            headers={
+                "Host": "127.0.0.1:8080",
+                "Origin": "https://evil.example",
+                "Sec-Fetch-Site": "cross-site",
+            },
+        )
+        assert blocked.status_code == 403
 
 
 def test_async_udp_queue_and_full_table_pruning(tmp_path: Path) -> None:
