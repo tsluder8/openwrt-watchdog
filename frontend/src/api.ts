@@ -7,6 +7,7 @@ export interface HealthStatus {
   admin_auth_enabled: boolean;
   simulator_enabled: boolean;
   wan_probe_enabled: boolean;
+  release_check_enabled?: boolean;
   last_syslog_at: string | null;
   last_lease_sync_at: string | null;
   last_telemetry_at: string | null;
@@ -186,6 +187,20 @@ export interface WanOutage {
   targets_down: string[];
 }
 
+export type OpenWrtReleaseSupportStatus = "supported" | "eol" | "unknown";
+
+export interface RouterReleaseStatus {
+  status: OpenWrtReleaseSupportStatus;
+  label: string;
+  hint: string;
+  series: string | null;
+  latest_stable: string | null;
+  supported_series: string[];
+  enabled: boolean;
+  checked_at: string | null;
+  source: "upstream" | "disabled" | "unparsed" | "error";
+}
+
 export interface RouterStatusPayload {
   has_telemetry: boolean;
   latest: RouterSnapshot | null;
@@ -196,6 +211,7 @@ export interface RouterStatusPayload {
   wan_probes: WanProbeSummary;
   wan_outages?: WanOutage[];
   wan_outages_24h_count?: number;
+  release_status?: RouterReleaseStatus;
 }
 
 export interface WifiClient {

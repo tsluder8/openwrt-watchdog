@@ -30,6 +30,8 @@ class Settings:
     wan_probe_interval_seconds: int = 60
     wan_probe_targets: tuple[str, ...] = ("1.1.1.1:53", "9.9.9.9:53")
     syslog_tz: str = ""
+    enable_release_check: bool = False
+    release_check_cache_ttl_seconds: int = 24 * 3600
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -66,6 +68,17 @@ class Settings:
         wan_probe_interval = max(
             10, int(os.environ.get("WATCHDOG_WAN_PROBE_INTERVAL_SECONDS", "60"))
         )
+        release_check_cache_ttl = max(
+            60,
+            int(
+                os.environ.get(
+                    "WATCHDOG_RELEASE_CHECK_CACHE_TTL_SECONDS", str(24 * 3600)
+                )
+            ),
+        )
+        enable_release_check = os.environ.get(
+            "WATCHDOG_ENABLE_RELEASE_CHECK", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
         return cls(
             db_path=Path(os.environ.get("WATCHDOG_DB_PATH", str(default_db))),
             syslog_host=os.environ.get("WATCHDOG_SYSLOG_HOST", "0.0.0.0"),
@@ -99,4 +112,6 @@ class Settings:
             wan_probe_interval_seconds=wan_probe_interval,
             wan_probe_targets=wan_probe_targets,
             syslog_tz=os.environ.get("WATCHDOG_SYSLOG_TZ", "").strip(),
+            enable_release_check=enable_release_check,
+            release_check_cache_ttl_seconds=release_check_cache_ttl,
         )
