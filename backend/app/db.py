@@ -32,6 +32,7 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "notify_level": "all",
     "notify_categories": {},
     "notify_rules": {},
+    "push_notify_level": "urgent",
 }
 
 
@@ -271,6 +272,19 @@ CREATE TABLE IF NOT EXISTS query_spike_baselines (
     slots_json TEXT NOT NULL DEFAULT '{}',
     last_bucket INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    endpoint TEXT NOT NULL UNIQUE,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT '',
+    label TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_success_at TEXT,
+    last_error TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_dns_queries_ts ON dns_queries(timestamp DESC);
@@ -3668,6 +3682,124 @@ class WatchdogDB:
                     (key, json.dumps(val), now_iso),
                 )
         return self.get_settings()
+
+    # --- Web Push Subscriptions ---
+    def upsert_push_subscription(
+        self,
+        *,
+        endpoint: str,
+        p256dh: str,
+        auth: str,
+        user_agent: str = "",
+        label: str = "",
+    ) -> dict[str, Any]:
+        now_iso = utc_now_iso()
+        clean_ep = endpoint.strip()
+        clean_p256dh = p256dh.strip()
+        clean_auth = auth.strip()
+        clean_ua = user_agent.strip()[:256]
+        clean_label = label.strip()[:120]
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO push_subscriptions (
+                    endpoint, p256dh, auth, user_agent, label,
+                    created_at, updated_at, last_success_at, last_error
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, '')
+                ON CONFLICT(endpoint) DO UPDATE SET
+                    p256dh = excluded.p256dh,
+                    auth = excluded.auth,
+                    user_agent = CASE
+                        WHEN excluded.user_agent != '' THEN excluded.user_agent
+                        ELSE push_subscriptions.user_agent
+                    END,
+                    label = CASE
+                        WHEN excluded.label != '' THEN excluded.label
+                        ELSE push_subscriptions.label
+                    END,
+                    updated_at = excluded.updated_at,
+                    last_error = ''
+                """,
+                (
+                    clean_ep,
+                    clean_p256dh,
+                    clean_auth,
+                    clean_ua,
+                    clean_label,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM push_subscriptions WHERE endpoint = ?",
+                (clean_ep,),
+            ).fetchone()
+            return dict(row)
+
+    def delete_push_subscription(self, endpoint: str) -> bool:
+        clean_ep = endpoint.strip()
+        if not clean_ep:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM push_subscriptions WHERE endpoint = ?",
+                (clean_ep,),
+            )
+            return cur.rowcount > 0
+
+    def delete_push_subscription_by_id(self, sub_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM push_subscriptions WHERE id = ?",
+                (int(sub_id),),
+            )
+            return cur.rowcount > 0
+
+    def list_push_subscriptions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM push_subscriptions ORDER BY id DESC"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_push_subscriptions(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM push_subscriptions"
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def record_push_delivery_result(
+        self,
+        endpoint: str,
+        *,
+        success: bool,
+        error: str = "",
+    ) -> None:
+        clean_ep = endpoint.strip()
+        if not clean_ep:
+            return
+        now_iso = utc_now_iso()
+        clean_err = (error or "").strip()[:240]
+        with self._lock:
+            if success:
+                self._conn.execute(
+                    """
+                    UPDATE push_subscriptions
+                    SET last_success_at = ?, last_error = '', updated_at = ?
+                    WHERE endpoint = ?
+                    """,
+                    (now_iso, now_iso, clean_ep),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE push_subscriptions
+                    SET last_error = ?, updated_at = ?
+                    WHERE endpoint = ?
+                    """,
+                    (clean_err, now_iso, clean_ep),
+                )
 
     def get_db_size_bytes(self) -> int:
         total = 0

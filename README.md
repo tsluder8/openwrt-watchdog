@@ -17,7 +17,7 @@ Instead of running a heavyweight local LLM, Watchdog pairs **9 fast deterministi
 - **Offline Enrichment & Host-Side WAN Probes:** Enriches devices with an offline IEEE OUI vendor table, randomized-MAC detection, local domain tags, and CDN/reverse-DNS-exempt Shannon entropy, paired with a lightweight host-side TCP WAN latency probe (`1.1.1.1:53`, `9.9.9.9:53` — standard TCP sockets, works under `--cap-drop=ALL`, zero router load).
 - **9 Deterministic Rules & Configurable Alerts:** `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, `doh_canary`, `dns_tunneling`, and `wifi_auth_failure_burst` — with UI-tunable thresholds (`app_settings`), gap-aware rolling baselines, 30-minute roll-up, mute/allowlist rules, and async webhook delivery (`generic`, `ntfy`, `discord`, `slack`).
 - **Hardened Explain Workflow:** Isolates untrusted LAN telemetry inside `<untrusted_network_data>` tags and uses 5-minute one-time launch nonces (`openwrt-explain://`) for safe `sqlite3 -readonly` agent investigation.
-- **Installable Mobile PWA via Tailscale:** Optionally serve the dashboard over HTTPS on your private tailnet (`Tailscale Serve`) with `HttpOnly` cookie sign-in and home-screen PWA support.
+- **Installable Mobile PWA & Native Web Push via Tailscale:** Optionally serve the dashboard over HTTPS on your private tailnet (`Tailscale Serve`) with `HttpOnly` cookie sign-in, home-screen PWA support, and opt-in native Web Push (VAPID) notifications for `suspicious` alerts even when the PWA is closed.
 
 ---
 
@@ -157,6 +157,7 @@ Access the dashboard from your phone over your private Tailscale tailnet — wit
    ```
 3. **Verify tailnet ACLs:** Ensure your Tailscale access policy allows your phone to reach this host on the chosen port (`tcp:443` by default). You can inspect active rules with `tailscale debug netmap | jq '.PacketFilterRules'`.
 4. **Open & install as a PWA:** Visit `https://<node>.<tailnet>.ts.net` on your phone and use **Add to Home Screen** to install Watchdog as a standalone mobile app.
+5. **Optional — Enable Native Web Push alerts:** Open **⚙ Settings → Mobile Web Push (Native PWA Alerts)** on your phone and click **Enable Push on This Device**. Watchdog auto-generates a persistent VAPID keypair (`data/.vapid_keys.json`, mode `0600`) and delivers encrypted `aes128gcm` notifications directly to your installed PWA (defaulting to `suspicious` alerts with per-alert `tag` deduplication and automatic HTTP `404`/`410` subscription cleanup; optionally customize the VAPID `sub` URI with `WATCHDOG_VAPID_SUBJECT`). On iOS/iPadOS, add Watchdog to the Home Screen first so Safari exposes `PushManager`.
 
 > **Notes:** `127.0.0.1:8080` remains loopback-only. If you share your tailnet with other users, also set `WATCHDOG_ADMIN_TOKEN` (the UI presents a sign-in screen that issues an `HttpOnly` session cookie). In the **Explain** modal on mobile, **Copy Markdown Prompt** and **Download .md** work over HTTPS, while **Launch in Omarchy Agent** (`openwrt-explain://`) is desktop-only.
 

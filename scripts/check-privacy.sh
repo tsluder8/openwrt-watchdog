@@ -32,6 +32,7 @@ FORBIDDEN_PATH_RES = [
     re.compile(r"(^|/)data(/|$)"),
     re.compile(r"\.db(-wal|-shm)?$", re.I),
     re.compile(r"(^|/)\.ingest_token$"),
+    re.compile(r"(^|/)\.vapid_keys\.json$"),
     re.compile(r"(^|/)\.env(\..+)?$"),
     re.compile(r"\.(pem|key|p12|pfx)$", re.I),
     re.compile(r"\.tsbuildinfo$", re.I),

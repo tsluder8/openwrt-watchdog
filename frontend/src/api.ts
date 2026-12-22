@@ -402,12 +402,62 @@ export interface WatchdogSettings {
   notify_level: NotifyLevel;
   notify_categories: Partial<Record<NotifyCategory, NotifyLevel>>;
   notify_rules: Record<string, NotifyLevel>;
+  push_notify_level?: NotifyLevel;
   env_webhook_configured?: boolean;
 }
 
 export interface WebhookTestResult {
   ok: boolean;
   status_code?: number;
+  error?: string;
+}
+
+export interface PushVapidKeyResponse {
+  public_key: string;
+  subject: string;
+}
+
+export interface PushSubscriptionInfo {
+  id: number;
+  endpoint_host: string;
+  endpoint_hash: string;
+  label: string;
+  user_agent: string;
+  created_at: string;
+  updated_at: string;
+  last_success_at: string | null;
+  last_error: string;
+}
+
+export interface PushStatusResponse {
+  vapid_ready: boolean;
+  public_key: string;
+  push_notify_level: NotifyLevel;
+  subscription_count: number;
+  subscriptions: PushSubscriptionInfo[];
+}
+
+export interface PushSubscribeResult {
+  subscribed: boolean;
+  subscription: PushSubscriptionInfo;
+  subscription_count: number;
+}
+
+export interface PushDeliveryItemResult {
+  id: number | null;
+  endpoint_host: string;
+  ok: boolean;
+  status_code: number | null;
+  removed: boolean;
+  error: string;
+}
+
+export interface PushTestResult {
+  ok: boolean;
+  sent: number;
+  failed: number;
+  removed: number;
+  results: PushDeliveryItemResult[];
   error?: string;
 }
 
@@ -666,6 +716,36 @@ export const api = {
     }),
   testWebhook: (body?: { webhook_url?: string; webhook_format?: string }) =>
     fetchJson<WebhookTestResult>("/api/webhook/test", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
+  getPushVapidPublicKey: () =>
+    fetchJson<PushVapidKeyResponse>("/api/push/vapid-public-key"),
+  getPushStatus: () => fetchJson<PushStatusResponse>("/api/push/status"),
+  subscribePush: (body: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+    label?: string;
+  }) =>
+    fetchJson<PushSubscribeResult>("/api/push/subscribe", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  unsubscribePush: (body: { endpoint?: string; id?: number }) =>
+    fetchJson<{ deleted: boolean; subscription_count: number }>(
+      "/api/push/unsubscribe",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      }
+    ),
+  deletePushSubscription: (id: number) =>
+    fetchJson<{ deleted: boolean; subscription_count: number }>(
+      `/api/push/subscriptions/${id}`,
+      { method: "DELETE" }
+    ),
+  testPush: (body?: { endpoint?: string }) =>
+    fetchJson<PushTestResult>("/api/push/test", {
       method: "POST",
       body: JSON.stringify(body ?? {}),
     }),

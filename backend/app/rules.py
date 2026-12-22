@@ -22,6 +22,7 @@ from app.domain_heuristics import (
     summarize_new_domain_burst,
 )
 from app.enrichment import analyze_domain, is_randomized_mac
+from app.webpush import maybe_notify_webpush
 
 if TYPE_CHECKING:
     from app.wan_probe import WanOutageTracker
@@ -319,6 +320,24 @@ def _maybe_notify_webhook(
         logger.debug("Failed to enqueue webhook notification", exc_info=True)
 
 
+def _dispatch_alert_notifications(
+    db: WatchdogDB,
+    webhook_url: str,
+    alert: dict[str, Any],
+    webhook_format: str = "generic",
+    *,
+    settings: dict[str, Any] | None = None,
+) -> None:
+    _maybe_notify_webhook(webhook_url, alert, webhook_format, settings=settings)
+    rule_id = str(alert.get("rule_id") or "")
+    maybe_notify_webpush(
+        db,
+        alert,
+        settings=settings,
+        resolved_rule_level=resolve_notify_level(rule_id, settings),
+    )
+
+
 def send_test_webhook(
     webhook_url: str, webhook_format: str = "generic"
 ) -> dict[str, Any]:
@@ -428,7 +447,7 @@ def evaluate_new_device(
         created_at=device.get("first_seen"),
     )
     if is_new:
-        _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+        _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
     return alert
 
 
@@ -482,7 +501,7 @@ def evaluate_wifi_event(
         created_at=ts,
     )
     if is_new:
-        _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+        _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
     return alert
 
 
@@ -560,7 +579,7 @@ def evaluate_dns_query(
             )
             created_alerts.append(alert)
             if is_new:
-                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+                _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     # Rule B: Global SERVFAIL spike (upstream DNS / ISP issue)
     if rcode == "SERVFAIL" and not db.is_muted(
@@ -584,7 +603,7 @@ def evaluate_dns_query(
             )
             created_alerts.append(alert)
             if is_new:
-                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+                _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     if action != "query" or not domain:
         return created_alerts
@@ -610,7 +629,7 @@ def evaluate_dns_query(
         )
         created_alerts.append(alert)
         if is_new:
-            _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+            _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     # Rule D: Suspicious TLD or high-entropy DGA-like domain
     suspicious_eval = assess_suspicious_domain(domain, base_analysis=analysis)
@@ -640,7 +659,7 @@ def evaluate_dns_query(
         )
         created_alerts.append(alert)
         if is_new:
-            _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+            _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     # Rule E: Burst of newly seen non-benign registrable parent domains within 10 minutes
     if (
@@ -707,7 +726,7 @@ def evaluate_dns_query(
             )
             created_alerts.append(alert)
             if is_new:
-                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+                _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     # Rule F: Time-of-week log1p(x) Welford->EWMA per-device query volume spike (5 min)
     if client_key and not db.is_muted(
@@ -760,7 +779,7 @@ def evaluate_dns_query(
             )
             created_alerts.append(alert)
             if is_new:
-                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+                _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     # Rule G: DNS tunneling / exfiltration heuristic
     if client_key and not db.is_muted(
@@ -809,7 +828,7 @@ def evaluate_dns_query(
                 )
                 created_alerts.append(alert)
                 if is_new:
-                    _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+                    _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
         if not tunnel_triggered and not is_exempt and query_type in ("TXT", "NULL"):
             five_min_ago = _minutes_ago_iso(ts, 5)
@@ -840,7 +859,7 @@ def evaluate_dns_query(
                 )
                 created_alerts.append(alert)
                 if is_new:
-                    _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+                    _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     return created_alerts
 
@@ -890,7 +909,7 @@ def evaluate_wan_down(
         created_at=ts,
     )
     if is_new:
-        _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+        _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
     return alert
 
 
@@ -1002,7 +1021,7 @@ def evaluate_router_health(
                 )
                 created_alerts.append(alert)
                 if is_new:
-                    _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+                    _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     # Rule I: Sustained low router available RAM
     if not db.is_muted(rule_id="router_high_memory"):
@@ -1042,7 +1061,7 @@ def evaluate_router_health(
             )
             created_alerts.append(alert)
             if is_new:
-                _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+                _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     return created_alerts
 
@@ -1142,6 +1161,6 @@ def evaluate_weak_wifi_signals(
         )
         created_alerts.append(alert)
         if is_new:
-            _maybe_notify_webhook(eff_url, alert, eff_fmt, settings=settings)
+            _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     return created_alerts

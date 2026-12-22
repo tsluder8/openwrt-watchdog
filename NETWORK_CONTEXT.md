@@ -14,7 +14,8 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, default device category inference, local domain tagging/threat heuristics, Shannon entropy, CDN/reverse-DNS high-entropy exemptions, and host-side WAN IPv4 exposure classification (`public`, `cgnat`, `private`, `unknown`).
 - `backend/app/domain_heuristics.py` — Pure, zero-dependency benign cloud/CDN/streaming/OS/ad-tech parent suffix tables, local/reverse-DNS filters (`.lan`, `.local`, `.arpa`), token-level DGA/entropy inspection, DNS tunneling label-encoding checks, and parent-domain burst deduplication helpers.
 - `backend/app/wan_probe.py` — Zero-router-load ThinkPad-side TCP connect WAN latency/reachability probe and `WanOutageTracker` discrete outage episode state machine (no raw ICMP sockets; compatible with rootless Podman `--cap-drop=ALL`).
-- `backend/app/rules.py` — 13 deterministic anomaly & health detection rules + `app_settings` threshold loading + mute/allowlist checks + global/per-category/per-rule webhook notification levels (`none`, `urgent`, `all`) + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`).
+- `backend/app/rules.py` — 13 deterministic anomaly & health detection rules + `app_settings` threshold loading + mute/allowlist checks + global/per-category/per-rule webhook notification levels (`none`, `urgent`, `all`) + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`) + opt-in native Web Push dispatch.
+- `backend/app/webpush.py` — Native Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID ES256) keypair persistence (`data/.vapid_keys.json`, mode `0600`), alert `tag` deduplication, push notification severity filtering (`push_notify_level`), and automatic HTTP `404`/`410` subscription cleanup.
 - `backend/app/explain.py` — Generates Markdown investigation prompts & `openwrt-explain://` URIs (alerts, devices, logs, filtered slices).
 - `backend/app/mcp.py` — Opt-in, disabled-by-default read-only MCP JSON-RPC 2.0 / Streamable HTTP endpoint (`/mcp`) with dedicated `WATCHDOG_MCP_TOKEN` bearer auth (rejecting cookies and admin/ingest tokens), per-IP rate limiting, structured audit logging (`app.mcp.audit`), and `<untrusted_network_data>` sanitization across 8 read-only tools (`overview`, `list_alerts`, `list_devices`, `get_device_detail`, `dns_analytics`, `query_dns_logs`, `router_status`, `wan_probes`).
 - `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP + router/Wi-Fi telemetry simulator (`POST /api/simulate`, disabled by default in Podman via `WATCHDOG_ENABLE_SIMULATOR=0`).
@@ -198,7 +199,7 @@ Discrete WAN outage episodes derived on the host from consecutive failed `wan_pr
 Runtime-configurable rule thresholds, webhook overrides, and notification granularity managed via the Settings UI (`GET`/`PATCH /api/settings`).
 | Column | Type | Description |
 |---|---|---|
-| `key` | TEXT PK | Setting key (`new_domain_burst_threshold`, `new_domain_burst_suspicious`, `query_spike_floor`, `query_spike_multiplier`, `nxdomain_burst_threshold`, `servfail_spike_threshold`, `dns_tunneling_subdomains`, `dns_tunneling_txt_burst`, `wifi_auth_failure_threshold`, `wan_down_consecutive_sweeps`, `router_high_temp_warn_c`, `router_high_temp_suspicious_c`, `router_min_free_mem_pct`, `router_health_sustained_samples`, `weak_wifi_signal_dbm`, `weak_wifi_sustained_samples`, `webhook_url`, `webhook_format`, `notify_level`, `notify_categories`, `notify_rules`) |
+| `key` | TEXT PK | Setting key (`new_domain_burst_threshold`, `new_domain_burst_suspicious`, `query_spike_floor`, `query_spike_multiplier`, `nxdomain_burst_threshold`, `servfail_spike_threshold`, `dns_tunneling_subdomains`, `dns_tunneling_txt_burst`, `wifi_auth_failure_threshold`, `wan_down_consecutive_sweeps`, `router_high_temp_warn_c`, `router_high_temp_suspicious_c`, `router_min_free_mem_pct`, `router_health_sustained_samples`, `weak_wifi_signal_dbm`, `weak_wifi_sustained_samples`, `webhook_url`, `webhook_format`, `notify_level`, `notify_categories`, `notify_rules`, `push_notify_level`) |
 | `value_json` | TEXT | JSON-encoded setting value |
 | `updated_at` | TEXT | ISO-8601 UTC timestamp of last update |
 
@@ -210,6 +211,20 @@ Compact per-client 168 hour-of-week `log1p(x)` baseline state persisted periodic
 | `slots_json` | TEXT | Compact sparse JSON object mapping UTC hour-of-week slot (`"0"` = Mon 00:00 .. `"167"` = Sun 23:00) to `[count, log_mean, log_var]` in `log1p(x)` space |
 | `last_bucket` | INTEGER | Highest completed 5-minute epoch bucket (`epoch // 300`) already absorbed into the baseline |
 | `updated_at` | TEXT | ISO-8601 UTC timestamp of last batched flush |
+
+### `push_subscriptions`
+Opt-in mobile/desktop PWA Web Push subscriptions (RFC 8291 `aes128gcm` + RFC 8292 VAPID). VAPID keypairs are auto-generated and stored with mode `0600` in `data/.vapid_keys.json` (compatible with `--read-only` rootfs). Active subscriptions are never deleted by `prune_old_records()`, and expired endpoints returning HTTP `404` or `410` are removed automatically on delivery.
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment subscription ID |
+| `endpoint` | TEXT UNIQUE | Push service `https://` endpoint URL |
+| `p256dh` | TEXT | Base64url uncompressed P-256 client public key (65 bytes) |
+| `auth` | TEXT | Base64url client authentication secret (16 bytes) |
+| `user_agent` | TEXT | Client `User-Agent` captured at subscription time |
+| `label` | TEXT | Friendly device label (user-supplied or inferred from `User-Agent`) |
+| `created_at` / `updated_at` | TEXT | ISO-8601 UTC creation and update timestamps |
+| `last_success_at` | TEXT | ISO-8601 UTC timestamp of latest successful push delivery (nullable) |
+| `last_error` | TEXT | Most recent delivery error string (empty on success) |
 
 ---
 
@@ -226,6 +241,12 @@ Webhook dispatch resolves the effective notification level (`none` = feed only, 
 - **`wifi`**: `wifi_auth_failure_burst`, `weak_wifi_signal`
 
 Alerts suppressed from webhooks remain visible in the dashboard alert feed.
+
+### Native Web Push (VAPID) Notification Delivery
+When one or more browser/PWA devices are subscribed via Settings (`/api/push/subscribe`), eligible alerts are also encrypted (`aes128gcm`) and pushed directly to subscribed endpoints without an external webhook relay:
+- **Granularity (`push_notify_level`):** Defaults to `urgent` (`suspicious` alerts only) while honoring any rule, category, or global `none` override from `notify_rules` / `notify_categories` / `notify_level`. Setting `push_notify_level` to `all` mirrors full notification granularity; `none` pauses push delivery.
+- **Tag deduplication:** Each push payload carries a deterministic `tag` (`watchdog-<rule_id>-<client_scope>`) with `renotify: false` and a matching RFC 8030 `Topic` header so rolled-up alerts replace the existing phone notification instead of flooding.
+- **Lifecycle:** Subscriptions returning HTTP `404` or `410` are automatically removed from `push_subscriptions`.
 
 ### Rules
 1. **`new_device` (`worth_a_look`)**: First time a MAC appears in DHCP leases or passive ARP/NDP/Wi-Fi telemetry.

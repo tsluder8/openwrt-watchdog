@@ -1,12 +1,23 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ApiError,
   api,
   type NotifyCategory,
   type NotifyLevel,
+  type PushStatusResponse,
+  type PushTestResult,
   type WatchdogSettings,
   type WebhookTestResult,
 } from "../api";
+import {
+  defaultDeviceLabel,
+  detectWebPushEnvironment,
+  getCurrentPushSubscription,
+  sha256HexPrefix,
+  subscribeBrowserPush,
+  unsubscribeBrowserPush,
+  type WebPushEnvironment,
+} from "../lib/webpush";
 
 interface Props {
   open: boolean;
@@ -165,11 +176,54 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
   const [testResult, setTestResult] = useState<WebhookTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [pushEnv, setPushEnv] = useState<WebPushEnvironment>(() =>
+    detectWebPushEnvironment()
+  );
+  const [pushStatus, setPushStatus] = useState<PushStatusResponse | null>(null);
+  const [localPushEndpoint, setLocalPushEndpoint] = useState<string | null>(null);
+  const [localPushRegistered, setLocalPushRegistered] = useState(false);
+  const [pushLabel, setPushLabel] = useState<string>(() => defaultDeviceLabel());
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushTesting, setPushTesting] = useState(false);
+  const [pushTestResult, setPushTestResult] = useState<PushTestResult | null>(null);
+  const [pushError, setPushError] = useState<string | null>(null);
+
+  const refreshPushState = useCallback(async () => {
+    const env = detectWebPushEnvironment();
+    setPushEnv(env);
+    try {
+      const [status, currentSub] = await Promise.all([
+        api.getPushStatus(),
+        env.supported ? getCurrentPushSubscription().catch(() => null) : Promise.resolve(null),
+      ]);
+      setPushStatus(status);
+      const endpoint = currentSub?.endpoint ?? null;
+      setLocalPushEndpoint(endpoint);
+      if (endpoint) {
+        const hash = await sha256HexPrefix(endpoint);
+        const match = status.subscriptions.some(
+          (s) => Boolean(hash) && s.endpoint_hash === hash
+        );
+        setLocalPushRegistered(match);
+      } else {
+        setLocalPushRegistered(false);
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onClose();
+        return;
+      }
+      setPushError((e as Error).message);
+    }
+  }, [onClose]);
+
   useEffect(() => {
     if (!open) return;
     setLoading(true);
     setError(null);
     setTestResult(null);
+    setPushError(null);
+    setPushTestResult(null);
     api
       .getSettings()
       .then((s) =>
@@ -178,6 +232,7 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
           notify_level: s.notify_level || "all",
           notify_categories: s.notify_categories || {},
           notify_rules: s.notify_rules || {},
+          push_notify_level: s.push_notify_level || "urgent",
         })
       )
       .catch((e) => {
@@ -188,7 +243,8 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
         setError((e as Error).message);
       })
       .finally(() => setLoading(false));
-  }, [open, onClose]);
+    refreshPushState();
+  }, [open, onClose, refreshPushState]);
 
   if (!open) return null;
 
@@ -250,6 +306,7 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
         notify_level: form.notify_level || "all",
         notify_categories: form.notify_categories || {},
         notify_rules: form.notify_rules || {},
+        push_notify_level: form.push_notify_level || "urgent",
       });
       setForm(updated);
       onNotify("Saved detection thresholds & alert notification settings");
@@ -284,6 +341,85 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
       setTestResult({ ok: false, error: (e as Error).message });
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleTogglePush = async () => {
+    setPushBusy(true);
+    setPushError(null);
+    setPushTestResult(null);
+    try {
+      if (localPushEndpoint && localPushRegistered) {
+        try {
+          await api.unsubscribePush({ endpoint: localPushEndpoint });
+        } finally {
+          await unsubscribeBrowserPush().catch(() => null);
+        }
+        await refreshPushState();
+        onNotify("Disabled Web Push notifications on this device");
+      } else {
+        const vapid = await api.getPushVapidPublicKey();
+        const sub = await subscribeBrowserPush(vapid.public_key);
+        await api.subscribePush({
+          endpoint: sub.endpoint,
+          keys: sub.keys,
+          label: pushLabel.trim() || defaultDeviceLabel(),
+        });
+        await refreshPushState();
+        onNotify("Enabled Web Push notifications on this device");
+      }
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onClose();
+        return;
+      }
+      setPushError((e as Error).message);
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleRemovePushDevice = async (subId: number) => {
+    setPushBusy(true);
+    setPushError(null);
+    try {
+      await api.deletePushSubscription(subId);
+      await refreshPushState();
+      onNotify("Removed push device subscription");
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onClose();
+        return;
+      }
+      setPushError((e as Error).message);
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleTestPush = async () => {
+    setPushTesting(true);
+    setPushTestResult(null);
+    setPushError(null);
+    try {
+      const res = await api.testPush();
+      setPushTestResult(res);
+      await refreshPushState();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onClose();
+        return;
+      }
+      setPushTestResult({
+        ok: false,
+        sent: 0,
+        failed: 1,
+        removed: 0,
+        results: [],
+        error: (e as Error).message,
+      });
+    } finally {
+      setPushTesting(false);
     }
   };
 
@@ -366,6 +502,177 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
                     </label>
                   ))}
                 </div>
+              </div>
+
+              <div className="space-y-3 pt-4 border-t border-[var(--border)]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">
+                      Mobile Web Push (Native PWA Alerts)
+                    </h4>
+                    <p className="text-[11px] text-[var(--muted)] mt-0.5">
+                      Receive native push notifications on your phone over Tailscale Serve HTTPS
+                      even when the PWA is closed — no external webhook service required.
+                    </p>
+                  </div>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[11px] border ${
+                      localPushRegistered
+                        ? "bg-[var(--success)]/15 text-[var(--success)] border-[var(--success)]/30"
+                        : "bg-[var(--bg)] text-[var(--muted)] border-[var(--border)]"
+                    }`}
+                  >
+                    {localPushRegistered
+                      ? "Subscribed on this device"
+                      : `${pushStatus?.subscription_count ?? 0} device(s) subscribed`}
+                  </span>
+                </div>
+
+                {!pushEnv.supported && pushEnv.reason && (
+                  <div className="p-2.5 rounded-md bg-[var(--warning)]/10 border border-[var(--warning)]/30 text-[var(--warning)] text-[11px]">
+                    {pushEnv.reason}
+                  </div>
+                )}
+
+                {pushEnv.supported && pushEnv.permission === "denied" && (
+                  <div className="p-2.5 rounded-md bg-[var(--error)]/10 border border-[var(--error)]/30 text-[var(--error)] text-[11px]">
+                    Notifications are blocked for this site in your browser or OS settings. Allow
+                    notifications and reload to subscribe.
+                  </div>
+                )}
+
+                {pushError && (
+                  <div className="p-2.5 rounded-md bg-[var(--error)]/15 border border-[var(--error)]/30 text-[var(--error)] text-[11px]">
+                    {pushError}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <label className="space-y-1">
+                    <span className="text-[var(--muted)]">Web Push Alert Level</span>
+                    <select
+                      value={form.push_notify_level || "urgent"}
+                      onChange={(e) =>
+                        setForm({
+                          ...form,
+                          push_notify_level: e.target.value as NotifyLevel,
+                        })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded bg-[var(--bg)] border border-[var(--border)] text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]"
+                    >
+                      <option value="urgent">Urgent only (suspicious alerts — recommended)</option>
+                      <option value="all">Follow notification levels (all/category/rule)</option>
+                      <option value="none">Paused (do not send push alerts)</option>
+                    </select>
+                  </label>
+
+                  {pushEnv.supported && !localPushRegistered && (
+                    <label className="space-y-1">
+                      <span className="text-[var(--muted)]">This Device Label</span>
+                      <input
+                        type="text"
+                        maxLength={120}
+                        value={pushLabel}
+                        onChange={(e) => setPushLabel(e.target.value)}
+                        placeholder="e.g. iPhone Safari"
+                        className="w-full px-2.5 py-1.5 rounded bg-[var(--bg)] border border-[var(--border)] text-[var(--fg)] focus:outline-none focus:border-[var(--primary)]"
+                      />
+                    </label>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={pushBusy || !pushEnv.supported || pushEnv.permission === "denied"}
+                    onClick={handleTogglePush}
+                    className={`px-3 py-1.5 rounded-md font-medium transition cursor-pointer disabled:opacity-50 ${
+                      localPushRegistered
+                        ? "bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--error)] hover:text-[var(--error)]"
+                        : "bg-[var(--primary)] text-[var(--primary-fg)] hover:opacity-90"
+                    }`}
+                  >
+                    {pushBusy
+                      ? "Working..."
+                      : localPushRegistered
+                      ? "Disable Push on This Device"
+                      : localPushEndpoint
+                      ? "Re-sync Push Subscription"
+                      : "Enable Push on This Device"}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={pushTesting || (pushStatus?.subscription_count ?? 0) === 0}
+                    onClick={handleTestPush}
+                    className="px-3 py-1.5 rounded-md bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--primary)] disabled:opacity-50 transition cursor-pointer"
+                  >
+                    {pushTesting ? "Sending..." : "Send Test Push"}
+                  </button>
+
+                  {pushTestResult && (
+                    <span
+                      className={`px-2.5 py-1 rounded border mono ${
+                        pushTestResult.ok
+                          ? "bg-[var(--success)]/15 text-[var(--success)] border-[var(--success)]/30"
+                          : "bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30"
+                      }`}
+                    >
+                      {pushTestResult.ok
+                        ? `Sent to ${pushTestResult.sent} device(s)${
+                            pushTestResult.removed > 0
+                              ? ` (${pushTestResult.removed} expired removed)`
+                              : ""
+                          }`
+                        : `Failed: ${
+                            pushTestResult.error ||
+                            pushTestResult.results[0]?.error ||
+                            "delivery failed"
+                          }`}
+                    </span>
+                  )}
+                </div>
+
+                {pushStatus && pushStatus.subscriptions.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] text-[var(--muted)] font-medium">
+                      Registered Push Devices ({pushStatus.subscriptions.length})
+                    </div>
+                    <div className="space-y-1.5">
+                      {pushStatus.subscriptions.map((sub) => (
+                        <div
+                          key={sub.id}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-[var(--bg)] border border-[var(--border)]"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-medium text-[var(--fg)] truncate">
+                              {sub.label || "PWA Device"}{" "}
+                              <span className="text-[10px] font-normal text-[var(--muted)] mono">
+                                ({sub.endpoint_host || "push service"})
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-[var(--muted)] truncate">
+                              {sub.last_error
+                                ? `Last error: ${sub.last_error}`
+                                : sub.last_success_at
+                                ? `Last delivered: ${sub.last_success_at.replace("T", " ").slice(0, 19)}`
+                                : `Subscribed: ${sub.created_at.replace("T", " ").slice(0, 19)}`}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={pushBusy}
+                            onClick={() => handleRemovePushDevice(sub.id)}
+                            title="Remove device subscription"
+                            className="shrink-0 text-[11px] px-2 py-0.5 rounded border border-[var(--border)] text-[var(--muted)] hover:border-[var(--error)] hover:text-[var(--error)] disabled:opacity-50 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-3 pt-4 border-t border-[var(--border)]">
