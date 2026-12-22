@@ -20,7 +20,8 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/mcp.py` — Opt-in, disabled-by-default read-only MCP JSON-RPC 2.0 / Streamable HTTP endpoint (`/mcp`) with dedicated `WATCHDOG_MCP_TOKEN` bearer auth (rejecting cookies and admin/ingest tokens), per-IP rate limiting, structured audit logging (`app.mcp.audit`), and `<untrusted_network_data>` sanitization across 8 read-only tools (`overview`, `list_alerts`, `list_devices`, `get_device_detail`, `dns_analytics`, `query_dns_logs`, `router_status`, `wan_probes`).
 - `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP + router/Wi-Fi telemetry simulator (`POST /api/simulate`, disabled by default in Podman via `WATCHDOG_ENABLE_SIMULATOR=0`).
 - `backend/app/security.py` — Constant-time bearer token verification, Origin/Fetch Metadata CSRF checks, one-time Explain nonces, and IP/CIDR allowlist enforcement.
-- `backend/app/main.py` — Localhost-bound FastAPI REST API + static React frontend hosting (`127.0.0.1:8080`) and dedicated token-authenticated LAN ingest server (`:8081`).
+- `backend/app/sse.py` — Thread-safe bounded Server-Sent Events hub (`SSEHub`, `GET /api/stream`, default `WATCHDOG_MAX_SSE_CLIENTS=16`, HTTP `503` when full, 30s `:hb` heartbeats, HTTP/2-safe `Cache-Control: no-cache` + `X-Accel-Buffering: no`) emitting coarse, coalesced invalidation events (`alert`, `telemetry`, `leases`) so the React dashboard refreshes only affected slices without polling or streaming raw DNS lines.
+- `backend/app/main.py` — Localhost-bound FastAPI REST API + SSE stream (`/api/stream`) + static React frontend hosting (`127.0.0.1:8080`) and dedicated token-authenticated LAN ingest server (`:8081`).
 
 ---
 

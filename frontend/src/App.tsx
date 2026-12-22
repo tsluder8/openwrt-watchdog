@@ -36,6 +36,10 @@ import {
   type HealthReason,
 } from "./lib/healthScore";
 import { startPollLoop } from "./lib/pollLoop";
+import {
+  startSseClient,
+  type SseConnectionState,
+} from "./lib/sseClient";
 
 type TabKey = "alerts" | "router" | "analytics" | "devices" | "logs" | "context";
 type RefreshInterval = 0 | 10 | 30;
@@ -72,6 +76,7 @@ export default function App() {
   const [range, setRange] = useState<"1h" | "24h" | "7d">("24h");
   const [refreshSeconds, setRefreshSeconds] = useState<RefreshInterval>(30);
   const [refreshing, setRefreshing] = useState(false);
+  const [sseState, setSseState] = useState<SseConnectionState>("paused");
 
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -229,6 +234,72 @@ export default function App() {
     setWifiStatus(wf);
   }, []);
 
+  const refreshAlertsSlice = useCallback(async () => {
+    const statusParam = alertFilter === "acknowledged" ? "acknowledged" : "open";
+    const sevParam =
+      alertFilter === "suspicious" || alertFilter === "worth_a_look"
+        ? alertFilter
+        : "all";
+    const [ov, al, mu] = await Promise.all([
+      api.getOverview(),
+      api.getAlerts(statusParam, sevParam),
+      api.getMutes(),
+    ]);
+    setOverview(ov);
+    setAlerts(al);
+    if (alertFilter === "all") {
+      setPaletteOpenAlerts(al);
+    }
+    setMutes(mu);
+  }, [alertFilter]);
+
+  const refreshTelemetrySlice = useCallback(async () => {
+    if (tab === "router") {
+      const [h, rs, wf] = await Promise.all([
+        api.getHealth(),
+        api.getRouterStatus(),
+        api.getWifi(),
+      ]);
+      setHealth(h);
+      setRouterStatus(rs);
+      setWifiStatus(wf);
+      return;
+    }
+    const [h, rs] = await Promise.all([
+      api.getHealth(),
+      api.getRouterStatus(),
+    ]);
+    setHealth(h);
+    setRouterStatus(rs);
+  }, [tab]);
+
+  const refreshLeasesSlice = useCallback(async () => {
+    const [h, ov, dv] = await Promise.all([
+      api.getHealth(),
+      api.getOverview(),
+      api.getDevices(devCategory),
+    ]);
+    setHealth(h);
+    setOverview(ov);
+    setDevices(dv);
+    if (devCategory === "all") {
+      setPaletteDevices(dv);
+    }
+  }, [devCategory]);
+
+  const refreshDnsSlices = useCallback(async () => {
+    try {
+      const jobs: Promise<unknown>[] = [
+        api.getTimeline(range).then(setTimeline),
+      ];
+      if (tab === "logs") jobs.push(refreshLogs());
+      if (tab === "analytics") jobs.push(refreshAnalytics());
+      await Promise.all(jobs);
+    } catch (e) {
+      handleApiError(e, "Refresh failed");
+    }
+  }, [range, tab, refreshLogs, refreshAnalytics, handleApiError]);
+
   const refreshActive = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -242,6 +313,17 @@ export default function App() {
       setRefreshing(false);
     }
   }, [refreshCore, refreshLogs, refreshAnalytics, refreshRouter, tab, handleApiError]);
+
+  const refreshAlertsSliceRef = useRef(refreshAlertsSlice);
+  const refreshTelemetrySliceRef = useRef(refreshTelemetrySlice);
+  const refreshLeasesSliceRef = useRef(refreshLeasesSlice);
+  const refreshActiveRef = useRef(refreshActive);
+  const handleApiErrorRef = useRef(handleApiError);
+  refreshAlertsSliceRef.current = refreshAlertsSlice;
+  refreshTelemetrySliceRef.current = refreshTelemetrySlice;
+  refreshLeasesSliceRef.current = refreshLeasesSlice;
+  refreshActiveRef.current = refreshActive;
+  handleApiErrorRef.current = handleApiError;
 
   useEffect(() => {
     if (authState !== "authenticated") return;
@@ -280,12 +362,46 @@ export default function App() {
     }
   }, [authState, tab, contextDoc]);
 
-  // Visibility-aware, non-overlapping auto-refresh loop
+  // Lightweight SSE push stream for real-time alert, telemetry, and lease updates.
+  // Stays open across tab/filter switches, closes while hidden or unauthenticated,
+  // and refreshes only the affected slice per event.
+  useEffect(() => {
+    if (authState !== "authenticated") {
+      setSseState("paused");
+      return;
+    }
+    const client = startSseClient({
+      url: api.streamUrl,
+      onEvent: (eventType) => {
+        if (eventType === "alert") return refreshAlertsSliceRef.current();
+        if (eventType === "telemetry") return refreshTelemetrySliceRef.current();
+        return refreshLeasesSliceRef.current();
+      },
+      onStateChange: setSseState,
+      onForegroundResume: () => refreshActiveRef.current(),
+      onError: (err) => handleApiErrorRef.current(err, "Live update failed"),
+    });
+    return () => client.stop();
+  }, [authState]);
+
+  // Visibility-aware, non-overlapping auto-refresh loop:
+  // - Falls back to full polling when SSE is disconnected/unavailable.
+  // - While SSE is live, suppresses aggressive 7-endpoint polling and only
+  //   refreshes DNS timeline/logs/analytics on a relaxed cadence.
   useEffect(() => {
     if (authState !== "authenticated" || refreshSeconds <= 0) return;
-    const loop = startPollLoop(refreshActive, refreshSeconds * 1000);
-    return () => loop.stop();
-  }, [authState, refreshSeconds, refreshActive]);
+    if (sseState === "open") {
+      const relaxedMs = Math.max(refreshSeconds * 2, 60) * 1000;
+      const loop = startPollLoop(refreshDnsSlices, relaxedMs, {
+        visibilitySource: null,
+      });
+      return () => loop.stop();
+    }
+    if (sseState === "disconnected") {
+      const loop = startPollLoop(refreshActive, refreshSeconds * 1000);
+      return () => loop.stop();
+    }
+  }, [authState, refreshSeconds, sseState, refreshActive, refreshDnsSlices]);
 
   // Register PWA service worker for Web Push and focus Alerts when a push notification is clicked
   useEffect(() => {
@@ -586,8 +702,17 @@ export default function App() {
       : collectorStatus === "stale"
       ? "bg-[var(--warning)]"
       : "bg-[var(--muted)]";
+  const sseStatusLabel =
+    sseState === "open"
+      ? "live (/api/stream)"
+      : sseState === "connecting"
+      ? "connecting"
+      : sseState === "paused"
+      ? "paused (background)"
+      : "polling fallback";
   const collectorTooltip = [
     `Collector: ${collectorStatus}`,
+    `Realtime updates: ${sseStatusLabel}`,
     `Last syslog: ${formatTs(health?.last_syslog_at ?? overview?.last_syslog_at)}`,
     `Last lease sync: ${formatTs(health?.last_lease_sync_at ?? overview?.last_lease_sync_at)}`,
     `Last telemetry: ${formatTs(health?.last_telemetry_at ?? overview?.last_telemetry_at)}`,
@@ -626,6 +751,9 @@ export default function App() {
                   <span className={`w-1.5 h-1.5 rounded-full ${collectorDotClass}`} />
                   <span className="capitalize text-[var(--fg)]">{collectorStatus}</span>
                   <span>• UDP :{health?.syslog_port ?? 5514}</span>
+                  {sseState === "open" && (
+                    <span className="text-[var(--success)] font-medium">• Live</span>
+                  )}
                 </span>
               </div>
               <p className="text-xs text-[var(--muted)] truncate">
