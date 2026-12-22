@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Local runtime data & secrets
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+
+# OS / Editor
+.DS_Store
+*.swp
