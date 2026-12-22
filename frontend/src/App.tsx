@@ -32,6 +32,7 @@ import {
   computeNetworkHealthScore,
   type HealthReason,
 } from "./lib/healthScore";
+import { startPollLoop } from "./lib/pollLoop";
 
 type TabKey = "alerts" | "router" | "analytics" | "devices" | "logs" | "context";
 type RefreshInterval = 0 | 10 | 30;
@@ -253,13 +254,11 @@ export default function App() {
     }
   }, [authState, tab, contextDoc]);
 
-  // Auto-refresh interval
+  // Visibility-aware, non-overlapping auto-refresh loop
   useEffect(() => {
     if (authState !== "authenticated" || refreshSeconds <= 0) return;
-    const id = window.setInterval(() => {
-      refreshActive();
-    }, refreshSeconds * 1000);
-    return () => window.clearInterval(id);
+    const loop = startPollLoop(refreshActive, refreshSeconds * 1000);
+    return () => loop.stop();
   }, [authState, refreshSeconds, refreshActive]);
 
   // Register PWA service worker for Web Push and focus Alerts when a push notification is clicked
