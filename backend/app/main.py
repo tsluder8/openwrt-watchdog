@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
+from app.cache import SingleFlightTTLCache
 from app.config import Settings
 from app.db import WatchdogDB
 from app.enrichment import OpenWrtReleaseChecker
@@ -72,6 +73,14 @@ from app.webpush import (
 logger = logging.getLogger(__name__)
 
 MAX_TELEMETRY_PAYLOAD_BYTES = 1_048_576
+
+# Cache keys/prefixes for expensive read-only SQLite aggregation endpoints.
+# Admin mutations, maintenance prunes, and low-frequency HTTP ingest endpoints
+# explicitly invalidate affected keys; high-frequency UDP syslog and background
+# WAN probe sweeps intentionally rely on the short TTL to avoid cache thrashing.
+CACHE_KEY_OVERVIEW = "overview"
+CACHE_PREFIX_TIMELINE = "timeline:"
+CACHE_PREFIX_ANALYTICS = "analytics:"
 
 _SECURITY_HEADERS: dict[str, str] = {
     "X-Frame-Options": "DENY",
@@ -296,6 +305,7 @@ def create_ingest_app(
     cfg: Settings,
     allowed_networks: tuple[IPNetwork, ...] = (),
     collector_stats: CollectorStats | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
 ) -> FastAPI:
     """Dedicated minimal FastAPI app for LAN-facing router ingestion only."""
     ingest_app = FastAPI(
@@ -328,17 +338,21 @@ def create_ingest_app(
 
     @ingest_app.post("/api/ingest/leases", dependencies=[Depends(_guard_ingest)])
     def ingest_leases_only(body: LeasesPayload) -> dict[str, Any]:
-        return ingest_dhcp_leases(
+        res = ingest_dhcp_leases(
             db,
             body.content,
             webhook_url=cfg.webhook_url,
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
         )
+        if read_cache is not None:
+            read_cache.invalidate(CACHE_KEY_OVERVIEW)
+            read_cache.invalidate_prefix(CACHE_PREFIX_ANALYTICS)
+        return res
 
     @ingest_app.post("/api/ingest/syslog", dependencies=[Depends(_guard_ingest)])
     def ingest_syslog_only(body: SyslogPayload) -> dict[str, Any]:
-        return ingest_syslog_lines(
+        res = ingest_syslog_lines(
             db,
             body.lines,
             webhook_url=cfg.webhook_url,
@@ -346,11 +360,14 @@ def create_ingest_app(
             stats=collector_stats,
             syslog_tz=cfg.syslog_tz,
         )
+        if read_cache is not None:
+            read_cache.clear()
+        return res
 
     @ingest_app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])
     async def ingest_telemetry_only(request: Request) -> dict[str, Any]:
         payload = await _parse_bounded_telemetry(request)
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             ingest_router_telemetry,
             db,
             payload.model_dump(exclude_none=True),
@@ -358,6 +375,9 @@ def create_ingest_app(
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
         )
+        if read_cache is not None:
+            read_cache.clear()
+        return res
 
     return ingest_app
 
@@ -375,6 +395,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         enabled=cfg.enable_release_check,
         cache_ttl_seconds=cfg.release_check_cache_ttl_seconds,
     )
+    read_cache = SingleFlightTTLCache(ttl_seconds=cfg.read_cache_ttl_seconds)
 
     def _guard_admin(request: Request) -> None:
         enforce_csrf_protection(request, allowed_origins=cfg.cors_origins)
@@ -421,6 +442,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     db.prune_old_records, cfg.retention_days
                 )
                 if deleted:
+                    _app.state.read_cache.clear()
                     logger.info(
                         "Pruned %d dns_queries older than %d days",
                         deleted,
@@ -577,7 +599,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         if cfg.ingest_port > 0:
             ingest_subapp = create_ingest_app(
-                db, cfg, allowed_networks, collector_stats=collector_stats
+                db,
+                cfg,
+                allowed_networks,
+                collector_stats=collector_stats,
+                read_cache=_app.state.read_cache,
             )
             ingest_config = uvicorn.Config(
                 ingest_subapp,
@@ -630,6 +656,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.collector_stats = collector_stats
     app.state.release_checker = release_checker
+    app.state.read_cache = read_cache
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
@@ -750,26 +777,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/overview", dependencies=[Depends(_guard_admin)])
     def overview() -> dict[str, Any]:
-        data = db.get_overview()
+        base = app.state.read_cache.get_or_load(CACHE_KEY_OVERVIEW, db.get_overview)
         snap = collector_stats.snapshot()
-        data.update(
-            {
-                "collector_status": snap["collector_status"],
-                "last_syslog_at": snap["last_syslog_at"],
-                "last_lease_sync_at": snap["last_lease_sync_at"],
-                "last_telemetry_at": snap["last_telemetry_at"],
-                "db_size_bytes": db.get_db_size_bytes(),
-            }
-        )
-        return data
+        return {
+            **base,
+            "collector_status": snap["collector_status"],
+            "last_syslog_at": snap["last_syslog_at"],
+            "last_lease_sync_at": snap["last_lease_sync_at"],
+            "last_telemetry_at": snap["last_telemetry_at"],
+            "db_size_bytes": db.get_db_size_bytes(),
+        }
 
     @app.get("/api/timeline", dependencies=[Depends(_guard_admin)])
     def timeline(range: str = Query(default="24h", pattern="^(1h|24h|7d)$")) -> list[dict[str, Any]]:
-        return db.get_timeline(range)
+        return app.state.read_cache.get_or_load(
+            f"{CACHE_PREFIX_TIMELINE}{range}",
+            lambda: db.get_timeline(range),
+        )
 
     @app.get("/api/analytics", dependencies=[Depends(_guard_admin)])
     def analytics(range: str = Query(default="24h", pattern="^(1h|24h|7d)$")) -> dict[str, Any]:
-        return db.get_analytics(range)
+        return app.state.read_cache.get_or_load(
+            f"{CACHE_PREFIX_ANALYTICS}{range}",
+            lambda: db.get_analytics(range),
+        )
 
     @app.get("/api/alerts", dependencies=[Depends(_guard_admin)])
     def list_alerts(
@@ -788,6 +819,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> dict[str, int]:
         eff_severity = severity or (body.severity if body else None)
         count = db.ack_all_alerts(severity=eff_severity)
+        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
         return {"acknowledged": count}
 
     @app.post("/api/alerts/{alert_id}/ack", dependencies=[Depends(_guard_admin)])
@@ -795,6 +827,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         alert = db.set_alert_status(alert_id, "acknowledged")
         if alert is None:
             raise HTTPException(status_code=404, detail="Alert not found")
+        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
         return alert
 
     @app.post("/api/alerts/{alert_id}/reopen", dependencies=[Depends(_guard_admin)])
@@ -802,6 +835,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         alert = db.set_alert_status(alert_id, "open")
         if alert is None:
             raise HTTPException(status_code=404, detail="Alert not found")
+        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
         return alert
 
     @app.get("/api/alerts/{alert_id}/explain", dependencies=[Depends(_guard_admin)])
@@ -817,19 +851,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/mutes", dependencies=[Depends(_guard_admin)])
     def create_mute(body: MuteRuleCreatePayload) -> dict[str, Any]:
-        return db.create_mute_rule(
+        rule = db.create_mute_rule(
             rule_id=body.rule_id,
             client_mac=body.client_mac,
             domain_suffix=body.domain_suffix,
             expires_hours=body.expires_hours,
             reason=body.reason,
         )
+        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+        return rule
 
     @app.delete("/api/mutes/{mute_id}", dependencies=[Depends(_guard_admin)])
     def delete_mute(mute_id: int) -> dict[str, bool]:
         ok = db.delete_mute_rule(mute_id)
         if not ok:
             raise HTTPException(status_code=404, detail="Mute rule not found")
+        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
         return {"deleted": True}
 
     @app.get("/api/devices", dependencies=[Depends(_guard_admin)])
@@ -855,6 +892,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if updated is None:
             raise HTTPException(status_code=404, detail="Device not found")
+        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+        app.state.read_cache.invalidate_prefix(CACHE_PREFIX_ANALYTICS)
         return updated
 
     @app.delete("/api/devices/{mac}", dependencies=[Depends(_guard_admin)])
@@ -862,6 +901,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ok = db.delete_device(mac)
         if not ok:
             raise HTTPException(status_code=404, detail="Device not found")
+        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+        app.state.read_cache.invalidate_prefix(CACHE_PREFIX_ANALYTICS)
         return {"deleted": True, "mac": mac.strip().lower()}
 
     @app.get("/api/devices/{mac}/explain", dependencies=[Depends(_guard_admin)])
@@ -1116,6 +1157,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             patch["push_notify_level"] = plvl
         db.update_settings(patch)
+        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
         return _effective_settings()
 
     @app.post("/api/webhook/test", dependencies=[Depends(_guard_admin)])
@@ -1244,17 +1286,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/ingest/leases", dependencies=[Depends(_guard_ingest)])
     def ingest_leases_endpoint(body: LeasesPayload) -> dict[str, Any]:
-        return ingest_dhcp_leases(
+        res = ingest_dhcp_leases(
             db,
             body.content,
             webhook_url=cfg.webhook_url,
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
         )
+        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+        app.state.read_cache.invalidate_prefix(CACHE_PREFIX_ANALYTICS)
+        return res
 
     @app.post("/api/ingest/syslog", dependencies=[Depends(_guard_ingest)])
     def ingest_syslog_endpoint(body: SyslogPayload) -> dict[str, Any]:
-        return ingest_syslog_lines(
+        res = ingest_syslog_lines(
             db,
             body.lines,
             webhook_url=cfg.webhook_url,
@@ -1262,11 +1307,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stats=collector_stats,
             syslog_tz=cfg.syslog_tz,
         )
+        app.state.read_cache.clear()
+        return res
 
     @app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])
     async def ingest_telemetry_endpoint(request: Request) -> dict[str, Any]:
         payload = await _parse_bounded_telemetry(request)
-        return await asyncio.to_thread(
+        res = await asyncio.to_thread(
             ingest_router_telemetry,
             db,
             payload.model_dump(exclude_none=True),
@@ -1274,6 +1321,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
         )
+        app.state.read_cache.clear()
+        return res
 
     @app.post("/api/simulate", dependencies=[Depends(_guard_admin)])
     def simulate() -> dict[str, Any]:
@@ -1283,6 +1332,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         collector_stats.record_leases()
         collector_stats.record_syslog(int(res.get("syslog", {}).get("ingested", 0)))
         collector_stats.record_telemetry()
+        app.state.read_cache.clear()
         return res
 
     @app.get(
