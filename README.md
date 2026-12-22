@@ -176,7 +176,7 @@ Every alert, device profile, DNS log entry, and filtered log slice includes an *
 2. [`scripts/omarchy-explain-handler.sh`](./scripts/omarchy-explain-handler.sh) validates the URI parameters and confirms `WATCHDOG_API_BASE_URL` is loopback-only (`127.0.0.1` / `localhost`), then consumes the nonce once via `POST /api/explain/consume`.
 3. The handler rewrites container paths (`/app/...`) to your host checkout, passes the sanitized prompt (with untrusted LAN telemetry isolated inside `<untrusted_network_data>` tags) to your agent (`WATCHDOG_AGENT_CMD`, default `agy -i`) in a terminal (`xdg-terminal-exec`, `ghostty`, or `alacritty`), and directs the agent to query `data/watchdog.db` strictly with `sqlite3 -readonly`.
 
-Optional handler environment variables: `WATCHDOG_AGENT_CMD` (default `agy`), `WATCHDOG_API_BASE_URL` (default `http://127.0.0.1:8080`), and `WATCHDOG_ADMIN_TOKEN` (when admin auth is enabled).
+Optional handler environment variables: `WATCHDOG_AGENT_CMD` (default `agy`, falling back to `omarchy-agent` if `agy` is absent; `omarchy-agent` automatically receives `--inline --prompt`), `WATCHDOG_API_BASE_URL` (default `http://127.0.0.1:8080`), and `WATCHDOG_ADMIN_TOKEN` (when admin auth is enabled).
 
 ### Opt-In Read-Only MCP Endpoint (`/mcp`)
 For AI assistants that do not have direct local `sqlite3` access (for example, remote clients over your private Tailscale tailnet), Watchdog includes a **disabled-by-default**, strictly read-only Model Context Protocol (MCP) JSON-RPC 2.0 / Streamable HTTP endpoint at `POST /mcp`:
