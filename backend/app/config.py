@@ -35,6 +35,7 @@ class Settings:
     enable_mcp: bool = False
     mcp_token: str = ""
     mcp_rate_limit_per_minute: int = 60
+    read_cache_ttl_seconds: float = 5.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -89,6 +90,10 @@ class Settings:
         mcp_rate_limit_per_minute = max(
             1, int(os.environ.get("WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE", "60"))
         )
+        read_cache_ttl_seconds = max(
+            0.0,
+            float(os.environ.get("WATCHDOG_READ_CACHE_TTL_SECONDS") or "5.0"),
+        )
         return cls(
             db_path=Path(os.environ.get("WATCHDOG_DB_PATH", str(default_db))),
             syslog_host=os.environ.get("WATCHDOG_SYSLOG_HOST", "0.0.0.0"),
@@ -127,4 +132,5 @@ class Settings:
             enable_mcp=enable_mcp,
             mcp_token=mcp_token,
             mcp_rate_limit_per_minute=mcp_rate_limit_per_minute,
+            read_cache_ttl_seconds=read_cache_ttl_seconds,
         )
