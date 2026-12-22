@@ -2,6 +2,10 @@
 
 Local-first OpenWrt DNS/DHCP watchdog dashboard running in **Podman** on Linux, built with **Python (FastAPI + SQLite)** and **React (Vite + TypeScript)**. Instead of running a local LLM, alerts and logs include an **Explain** workflow backed by [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) for on-demand investigation with your Omarchy agent or any frontier model.
 
+## How It Works
+
+![OpenWrt Network Watchdog Architecture](./docs/architecture.svg)
+
 ## Quickstart (Local Dev)
 
 ### 1. Backend
