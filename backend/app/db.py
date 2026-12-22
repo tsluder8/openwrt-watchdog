@@ -181,7 +181,8 @@ CREATE TABLE IF NOT EXISTS router_snapshots (
     wan_proto TEXT NOT NULL DEFAULT '',
     wan_device TEXT NOT NULL DEFAULT '',
     wan_uptime_seconds INTEGER,
-    interfaces_json TEXT NOT NULL DEFAULT '[]'
+    interfaces_json TEXT NOT NULL DEFAULT '[]',
+    eth_ports_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS wifi_clients (
@@ -335,6 +336,7 @@ class WatchdogDB:
             ("alerts", "last_seen_at", "TEXT NOT NULL DEFAULT ''"),
             ("alerts", "hit_count", "INTEGER NOT NULL DEFAULT 1"),
             ("wifi_clients", "signal_history_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("router_snapshots", "eth_ports_json", "TEXT NOT NULL DEFAULT '[]'"),
         ]
         for table, col, ddl in migrations:
             cols = {
@@ -2294,10 +2296,12 @@ class WatchdogDB:
         wan_device: str = "",
         wan_uptime_seconds: int | None = None,
         interfaces: list[dict[str, Any]] | None = None,
+        eth_ports: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         ts = timestamp or utc_now_iso()
         wan_up_int = None if wan_up is None else (1 if wan_up else 0)
         iface_json = json.dumps(interfaces or [], sort_keys=True)
+        eth_ports_json = json.dumps(eth_ports or [], sort_keys=True)
         with self._lock:
             cur = self._conn.execute(
                 """
@@ -2305,8 +2309,8 @@ class WatchdogDB:
                     timestamp, router_name, openwrt_version, uptime_seconds,
                     load_1m, load_5m, load_15m, mem_total_kb, mem_available_kb,
                     temp_c, wan_up, wan_ip, wan_gateway, wan_proto, wan_device,
-                    wan_uptime_seconds, interfaces_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    wan_uptime_seconds, interfaces_json, eth_ports_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -2326,6 +2330,7 @@ class WatchdogDB:
                     wan_device,
                     wan_uptime_seconds,
                     iface_json,
+                    eth_ports_json,
                 ),
             )
             row = self._conn.execute(
@@ -2341,6 +2346,11 @@ class WatchdogDB:
         except json.JSONDecodeError:
             ifaces = []
         d["interfaces"] = ifaces if isinstance(ifaces, list) else []
+        try:
+            eth_ports = json.loads(d.pop("eth_ports_json", "[]") or "[]")
+        except json.JSONDecodeError:
+            eth_ports = []
+        d["eth_ports"] = eth_ports if isinstance(eth_ports, list) else []
         if d.get("wan_up") is not None:
             d["wan_up"] = bool(d["wan_up"])
         mem_tot = d.get("mem_total_kb")
@@ -2354,6 +2364,80 @@ class WatchdogDB:
         d["wan_exposure_label"] = exposure["label"]
         d["wan_exposure_hint"] = exposure["hint"]
         return d
+
+    @staticmethod
+    def _enrich_eth_ports(
+        ports: list[dict[str, Any]],
+        prev_max_speeds: dict[str, int],
+    ) -> list[dict[str, Any]]:
+        enriched: list[dict[str, Any]] = []
+        for item in ports:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            operstate = str(item.get("operstate") or "").strip().lower()
+            raw_speed = item.get("speed_mbps")
+            speed_mbps: int | None = None
+            if isinstance(raw_speed, (int, float)) and not isinstance(raw_speed, bool):
+                s_int = int(raw_speed)
+                if 0 < s_int <= 400_000 and s_int != 65535:
+                    speed_mbps = s_int
+            duplex = str(item.get("duplex") or "").strip().lower()
+            carrier_raw = item.get("carrier")
+            if isinstance(carrier_raw, bool):
+                carrier: bool | None = carrier_raw
+            elif carrier_raw == 1:
+                carrier = True
+            elif carrier_raw == 0:
+                carrier = False
+            else:
+                carrier = None
+
+            link_up = operstate == "up" or (
+                operstate in ("", "unknown") and carrier is True
+            )
+            prev_max = prev_max_speeds.get(name)
+
+            reasons: list[str] = []
+            reason_texts: list[str] = []
+            if link_up:
+                if (
+                    prev_max is not None
+                    and prev_max >= 1000
+                    and speed_mbps is not None
+                    and speed_mbps < prev_max
+                ):
+                    reasons.append("speed_drop")
+                    reason_texts.append(
+                        f"Link speed dropped from {prev_max} Mbps to {speed_mbps} Mbps"
+                    )
+                if speed_mbps is not None and speed_mbps <= 100:
+                    reasons.append("low_speed")
+                    if "speed_drop" not in reasons:
+                        reason_texts.append(
+                            f"Link negotiated at {speed_mbps} Mbps (expected 1000+ Mbps)"
+                        )
+                if duplex == "half":
+                    reasons.append("half_duplex")
+                    reason_texts.append("Half-duplex link")
+
+            enriched.append(
+                {
+                    "name": name,
+                    "operstate": operstate,
+                    "speed_mbps": speed_mbps,
+                    "duplex": duplex,
+                    "carrier": carrier,
+                    "link_up": link_up,
+                    "previous_max_speed_mbps": prev_max,
+                    "degraded": bool(reasons),
+                    "degraded_reasons": reasons,
+                    "degraded_reason": "; ".join(reason_texts),
+                }
+            )
+        return enriched
 
     def get_recent_router_snapshots(
         self, *, limit: int = 5, since_iso: str | None = None
@@ -2400,6 +2484,7 @@ class WatchdogDB:
             ).fetchall()
 
         latest: dict[str, Any] | None = None
+        eth_ports_out: list[dict[str, Any]] = []
         if recent_two:
             latest = self._hydrate_router_snapshot(recent_two[0])
             prev = (
@@ -2424,26 +2509,121 @@ class WatchdogDB:
             for item in latest.get("interfaces", []):
                 entry = dict(item)
                 name = str(entry.get("name") or "")
+                rx_errors = int(entry.get("rx_errors") or 0)
+                tx_errors = int(entry.get("tx_errors") or 0)
+                rx_drops = int(entry.get("rx_drops") or 0)
+                tx_drops = int(entry.get("tx_drops") or 0)
+                entry["rx_errors"] = rx_errors
+                entry["tx_errors"] = tx_errors
+                entry["rx_drops"] = rx_drops
+                entry["tx_drops"] = tx_drops
+
                 rx_bps: float | None = None
                 tx_bps: float | None = None
                 rx_bytes_sec: float | None = None
                 tx_bytes_sec: float | None = None
+                rx_errors_delta: int | None = None
+                tx_errors_delta: int | None = None
+                rx_drops_delta: int | None = None
+                tx_drops_delta: int | None = None
+                errors_per_min: float | None = None
+                drops_per_min: float | None = None
+
                 if 0.0 < dt_sec <= max_rate_gap_sec and name in prev_ifaces:
                     p = prev_ifaces[name]
-                    rx_delta = int(entry.get("rx_bytes", 0)) - int(p.get("rx_bytes", 0))
-                    tx_delta = int(entry.get("tx_bytes", 0)) - int(p.get("tx_bytes", 0))
+                    rx_delta = int(entry.get("rx_bytes") or 0) - int(
+                        p.get("rx_bytes") or 0
+                    )
+                    tx_delta = int(entry.get("tx_bytes") or 0) - int(
+                        p.get("tx_bytes") or 0
+                    )
                     if rx_delta >= 0:
                         rx_bytes_sec = round(rx_delta / dt_sec, 1)
                         rx_bps = round(rx_bytes_sec * 8.0, 1)
                     if tx_delta >= 0:
                         tx_bytes_sec = round(tx_delta / dt_sec, 1)
                         tx_bps = round(tx_bytes_sec * 8.0, 1)
+
+                    rx_err_diff = rx_errors - int(p.get("rx_errors") or 0)
+                    tx_err_diff = tx_errors - int(p.get("tx_errors") or 0)
+                    rx_drop_diff = rx_drops - int(p.get("rx_drops") or 0)
+                    tx_drop_diff = tx_drops - int(p.get("tx_drops") or 0)
+                    if rx_err_diff >= 0:
+                        rx_errors_delta = rx_err_diff
+                    if tx_err_diff >= 0:
+                        tx_errors_delta = tx_err_diff
+                    if rx_drop_diff >= 0:
+                        rx_drops_delta = rx_drop_diff
+                    if tx_drop_diff >= 0:
+                        tx_drops_delta = tx_drop_diff
+                    if rx_errors_delta is not None and tx_errors_delta is not None:
+                        errors_per_min = round(
+                            ((rx_errors_delta + tx_errors_delta) / dt_sec) * 60.0, 2
+                        )
+                    if rx_drops_delta is not None and tx_drops_delta is not None:
+                        drops_per_min = round(
+                            ((rx_drops_delta + tx_drops_delta) / dt_sec) * 60.0, 2
+                        )
+
                 entry["rx_bps"] = rx_bps
                 entry["tx_bps"] = tx_bps
                 entry["rx_bytes_sec"] = rx_bytes_sec
                 entry["tx_bytes_sec"] = tx_bytes_sec
+                entry["rx_errors_delta"] = rx_errors_delta
+                entry["tx_errors_delta"] = tx_errors_delta
+                entry["rx_drops_delta"] = rx_drops_delta
+                entry["tx_drops_delta"] = tx_drops_delta
+                entry["errors_per_min"] = errors_per_min
+                entry["drops_per_min"] = drops_per_min
                 enriched_ifaces.append(entry)
             latest["interfaces"] = enriched_ifaces
+
+            prev_max_speeds: dict[str, int] = {}
+            latest_id = latest.get("id")
+            if latest_id is not None and latest.get("eth_ports"):
+                with self._lock:
+                    prior_eth_rows = self._conn.execute(
+                        """
+                        SELECT eth_ports_json
+                        FROM router_snapshots
+                        WHERE id < ? AND eth_ports_json != '[]' AND eth_ports_json != ''
+                        ORDER BY id DESC
+                        LIMIT 1000
+                        """,
+                        (int(latest_id),),
+                    ).fetchall()
+                for pr in prior_eth_rows:
+                    try:
+                        parsed_ports = json.loads(pr["eth_ports_json"] or "[]")
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(parsed_ports, list):
+                        continue
+                    for pp in parsed_ports:
+                        if not isinstance(pp, dict):
+                            continue
+                        p_name = str(pp.get("name") or "").strip()
+                        p_oper = str(pp.get("operstate") or "").strip().lower()
+                        p_carrier = pp.get("carrier")
+                        p_was_up = p_oper == "up" or (
+                            p_oper in ("", "unknown") and p_carrier is not False
+                        )
+                        p_speed = pp.get("speed_mbps")
+                        if (
+                            p_name
+                            and p_was_up
+                            and isinstance(p_speed, (int, float))
+                            and not isinstance(p_speed, bool)
+                        ):
+                            s_val = int(p_speed)
+                            if 0 < s_val <= 400_000 and s_val != 65535:
+                                if s_val > prev_max_speeds.get(p_name, 0):
+                                    prev_max_speeds[p_name] = s_val
+
+            eth_ports_out = self._enrich_eth_ports(
+                latest.get("eth_ports", []), prev_max_speeds
+            )
+            latest["eth_ports"] = eth_ports_out
 
         # Downsample 24h history to at most 120 points for lightweight sparklines
         history: list[dict[str, Any]] = []
@@ -2497,6 +2677,7 @@ class WatchdogDB:
         return {
             "has_telemetry": latest is not None,
             "latest": latest,
+            "eth_ports": eth_ports_out,
             "telemetry_age_seconds": telemetry_age_seconds,
             "telemetry_stale": telemetry_stale,
             "history_24h": history,
