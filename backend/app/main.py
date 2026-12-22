@@ -58,6 +58,16 @@ from app.security import (
     verify_secret,
 )
 from app.simulator import run_simulation
+from app.webpush import (
+    VALID_PUSH_NOTIFY_LEVELS,
+    build_test_push_payload,
+    get_vapid_keypair_for_db,
+    infer_subscription_label,
+    sanitize_subscription_for_api,
+    send_push_notifications,
+    validate_push_endpoint,
+    validate_subscription_keys,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +84,7 @@ _SECURITY_HEADERS: dict[str, str] = {
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data:; "
         "connect-src 'self'; "
+        "worker-src 'self'; "
         "object-src 'none'; "
         "base-uri 'none'; "
         "frame-ancestors 'none'; "
@@ -170,6 +181,27 @@ class SettingsPatchPayload(BaseModel):
     notify_level: str | None = Field(default=None, pattern="^(none|urgent|all)$")
     notify_categories: dict[str, str] | None = None
     notify_rules: dict[str, str] | None = None
+    push_notify_level: str | None = Field(default=None, pattern="^(none|urgent|all)$")
+
+
+class PushSubscriptionKeysPayload(BaseModel):
+    p256dh: str = Field(..., min_length=16, max_length=256)
+    auth: str = Field(..., min_length=8, max_length=128)
+
+
+class PushSubscribePayload(BaseModel):
+    endpoint: str = Field(..., min_length=12, max_length=2048)
+    keys: PushSubscriptionKeysPayload
+    label: str = Field(default="", max_length=120)
+
+
+class PushUnsubscribePayload(BaseModel):
+    endpoint: str | None = Field(default=None, max_length=2048)
+    id: int | None = Field(default=None, ge=1)
+
+
+class PushTestPayload(BaseModel):
+    endpoint: str | None = Field(default=None, max_length=2048)
 
 
 class WebhookTestPayload(BaseModel):
@@ -1072,6 +1104,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
                 cleaned_rules[rid] = lvl
             patch["notify_rules"] = cleaned_rules
+        if "push_notify_level" in patch:
+            plvl = str(patch["push_notify_level"]).strip().lower()
+            if plvl not in VALID_PUSH_NOTIFY_LEVELS:
+                raise HTTPException(
+                    status_code=422,
+                    detail="push_notify_level must be none, urgent, or all",
+                )
+            patch["push_notify_level"] = plvl
         db.update_settings(patch)
         return _effective_settings()
 
@@ -1091,6 +1131,113 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else str(eff.get("webhook_format") or "generic")
         )
         return await asyncio.to_thread(send_test_webhook, url, fmt)
+
+    @app.get("/api/push/vapid-public-key", dependencies=[Depends(_guard_admin)])
+    def get_push_vapid_public_key(response: Response) -> dict[str, str]:
+        response.headers["Cache-Control"] = "no-store"
+        kp = get_vapid_keypair_for_db(db)
+        return {"public_key": kp.public_key_b64, "subject": kp.subject}
+
+    @app.get("/api/push/status", dependencies=[Depends(_guard_admin)])
+    def get_push_status(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        kp = get_vapid_keypair_for_db(db)
+        subs = db.list_push_subscriptions()
+        eff = _effective_settings()
+        return {
+            "vapid_ready": True,
+            "public_key": kp.public_key_b64,
+            "push_notify_level": str(eff.get("push_notify_level") or "urgent"),
+            "subscription_count": len(subs),
+            "subscriptions": [sanitize_subscription_for_api(s) for s in subs],
+        }
+
+    @app.post("/api/push/subscribe", dependencies=[Depends(_guard_admin)])
+    def subscribe_push(
+        body: PushSubscribePayload, request: Request
+    ) -> dict[str, Any]:
+        try:
+            endpoint = validate_push_endpoint(body.endpoint)
+            validate_subscription_keys(body.keys.p256dh, body.keys.auth)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # Ensure VAPID keypair is initialized on first subscription
+        get_vapid_keypair_for_db(db)
+        user_agent = request.headers.get("user-agent", "").strip()[:256]
+        label = body.label.strip() or infer_subscription_label(user_agent)
+        sub = db.upsert_push_subscription(
+            endpoint=endpoint,
+            p256dh=body.keys.p256dh.strip(),
+            auth=body.keys.auth.strip(),
+            user_agent=user_agent,
+            label=label,
+        )
+        return {
+            "subscribed": True,
+            "subscription": sanitize_subscription_for_api(sub),
+            "subscription_count": db.count_push_subscriptions(),
+        }
+
+    def _remove_push_subscription(
+        endpoint: str | None, sub_id: int | None
+    ) -> dict[str, Any]:
+        deleted = False
+        if endpoint and endpoint.strip():
+            deleted = db.delete_push_subscription(endpoint.strip())
+        elif sub_id is not None:
+            deleted = db.delete_push_subscription_by_id(sub_id)
+        else:
+            raise HTTPException(
+                status_code=422,
+                detail="Provide either endpoint or id to unsubscribe",
+            )
+        return {
+            "deleted": deleted,
+            "subscription_count": db.count_push_subscriptions(),
+        }
+
+    @app.post("/api/push/unsubscribe", dependencies=[Depends(_guard_admin)])
+    def unsubscribe_push_post(body: PushUnsubscribePayload) -> dict[str, Any]:
+        return _remove_push_subscription(body.endpoint, body.id)
+
+    @app.delete("/api/push/subscribe", dependencies=[Depends(_guard_admin)])
+    def unsubscribe_push_delete(
+        id: int | None = Query(default=None, ge=1),
+        body: PushUnsubscribePayload | None = Body(default=None),
+    ) -> dict[str, Any]:
+        ep = body.endpoint if body else None
+        eff_id = id if id is not None else (body.id if body else None)
+        return _remove_push_subscription(ep, eff_id)
+
+    @app.delete(
+        "/api/push/subscriptions/{sub_id}", dependencies=[Depends(_guard_admin)]
+    )
+    def delete_push_subscription_by_id(sub_id: int) -> dict[str, Any]:
+        deleted = db.delete_push_subscription_by_id(sub_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Push subscription not found")
+        return {
+            "deleted": True,
+            "subscription_count": db.count_push_subscriptions(),
+        }
+
+    @app.post("/api/push/test", dependencies=[Depends(_guard_admin)])
+    async def test_push(
+        body: PushTestPayload | None = Body(default=None),
+    ) -> dict[str, Any]:
+        ep_filter = (
+            body.endpoint.strip()
+            if body and body.endpoint and body.endpoint.strip()
+            else None
+        )
+        payload = build_test_push_payload()
+        return await asyncio.to_thread(
+            send_push_notifications,
+            db,
+            payload,
+            endpoint_filter=ep_filter,
+            urgency="normal",
+        )
 
     @app.post("/api/ingest/leases", dependencies=[Depends(_guard_ingest)])
     def ingest_leases_endpoint(body: LeasesPayload) -> dict[str, Any]:
@@ -1182,6 +1329,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not candidate.is_relative_to(dist_root):
                     raise HTTPException(status_code=404, detail="Not found")
                 if candidate.is_file():
+                    if full_path == "sw.js":
+                        return FileResponse(
+                            candidate,
+                            media_type="application/javascript",
+                            headers={
+                                "Cache-Control": "no-cache",
+                                "Service-Worker-Allowed": "/",
+                            },
+                        )
                     return FileResponse(candidate)
             # Revalidate the shell so clients pick up new asset/icon URLs after a deploy.
             return FileResponse(

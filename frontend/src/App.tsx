@@ -262,6 +262,26 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [authState, refreshSeconds, refreshActive]);
 
+  // Register PWA service worker for Web Push and focus Alerts when a push notification is clicked
+  useEffect(() => {
+    if (authState !== "authenticated") return;
+    if (!window.isSecureContext || !("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => undefined);
+
+    const onSwMessage = (event: MessageEvent) => {
+      const payload = event.data as { type?: string } | null;
+      if (payload?.type === "watchdog:notification-click") {
+        setTab("alerts");
+        setAlertFilter("all");
+        refreshCore().catch(() => undefined);
+      }
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    };
+  }, [authState, refreshCore]);
+
   const handleLogout = async () => {
     try {
       await api.logout();
