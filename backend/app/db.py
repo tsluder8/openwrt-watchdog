@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+from app.baselines import QuerySpikeBaselineStore
 from app.enrichment import classify_wan_exposure
 
 DEFAULT_APP_SETTINGS: dict[str, Any] = {
@@ -237,6 +238,13 @@ CREATE TABLE IF NOT EXISTS app_settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS query_spike_baselines (
+    client_key TEXT PRIMARY KEY,
+    slots_json TEXT NOT NULL DEFAULT '{}',
+    last_bucket INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_dns_queries_ts ON dns_queries(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_ip_ts ON dns_queries(client_ip, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_mac_ts ON dns_queries(client_mac, timestamp DESC);
@@ -261,6 +269,7 @@ class WatchdogDB:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._closed = False
         self._conn = sqlite3.connect(
             str(self.db_path),
             check_same_thread=False,
@@ -274,6 +283,7 @@ class WatchdogDB:
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(SCHEMA_SQL)
             self._run_migrations()
+        self.query_baselines = QuerySpikeBaselineStore(self)
 
     def _run_migrations(self) -> None:
         """Backwards-compatible column additions for existing watchdog.db files."""
@@ -307,8 +317,15 @@ class WatchdogDB:
         )
 
     def close(self) -> None:
+        if not self._closed:
+            try:
+                self.query_baselines.flush()
+            except sqlite3.Error:
+                pass
         with self._lock:
-            self._conn.close()
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
 
     def record_device_event(
         self,
@@ -490,8 +507,13 @@ class WatchdogDB:
         mac_norm = mac.strip().lower()
         with self._lock:
             self._conn.execute("DELETE FROM wifi_clients WHERE mac = ?", (mac_norm,))
+            self._conn.execute(
+                "DELETE FROM query_spike_baselines WHERE client_key = ?", (mac_norm,)
+            )
             cur = self._conn.execute("DELETE FROM devices WHERE mac = ?", (mac_norm,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        self.query_baselines.evict(mac_norm)
+        return deleted
 
     def get_device(self, mac: str) -> dict[str, Any] | None:
         with self._lock:
@@ -740,6 +762,148 @@ class WatchdogDB:
                 return 0.0
             buckets = max(span_minutes / 5.0, 1.0)
             return float(row["cnt"]) / buckets
+
+    def get_client_query_bucket_counts(
+        self,
+        *,
+        client_mac: str | None,
+        client_ip: str,
+        since_iso: str,
+        before_iso: str,
+        min_bucket: int | None = None,
+        max_bucket: int | None = None,
+    ) -> dict[int, int]:
+        """Return ``{bucket_id: query_count}`` for a client over ``[since_iso, before_iso)``."""
+        with self._lock:
+            if client_mac:
+                rows = self._conn.execute(
+                    """
+                    SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket,
+                           COUNT(*) AS cnt
+                    FROM dns_queries
+                    WHERE action = 'query'
+                      AND (client_mac = ? OR client_ip = ?)
+                      AND timestamp >= ? AND timestamp < ?
+                      AND strftime('%s', timestamp) IS NOT NULL
+                    GROUP BY bucket
+                    """,
+                    (client_mac, client_ip, since_iso, before_iso),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket,
+                           COUNT(*) AS cnt
+                    FROM dns_queries
+                    WHERE action = 'query'
+                      AND client_ip = ?
+                      AND timestamp >= ? AND timestamp < ?
+                      AND strftime('%s', timestamp) IS NOT NULL
+                    GROUP BY bucket
+                    """,
+                    (client_ip, since_iso, before_iso),
+                ).fetchall()
+        counts: dict[int, int] = {}
+        for r in rows:
+            if r["bucket"] is None:
+                continue
+            b = int(r["bucket"])
+            if min_bucket is not None and b < min_bucket:
+                continue
+            if max_bucket is not None and b > max_bucket:
+                continue
+            counts[b] = int(r["cnt"])
+        return counts
+
+    def get_collector_active_buckets(
+        self,
+        *,
+        since_iso: str,
+        before_iso: str,
+        min_bucket: int | None = None,
+        max_bucket: int | None = None,
+    ) -> set[int]:
+        """Return 5-minute epoch buckets where the collector received router activity."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket
+                FROM dns_queries
+                WHERE timestamp >= ? AND timestamp < ?
+                  AND strftime('%s', timestamp) IS NOT NULL
+                UNION
+                SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket
+                FROM router_snapshots
+                WHERE timestamp >= ? AND timestamp < ?
+                  AND strftime('%s', timestamp) IS NOT NULL
+                """,
+                (since_iso, before_iso, since_iso, before_iso),
+            ).fetchall()
+        buckets: set[int] = set()
+        for r in rows:
+            if r["bucket"] is None:
+                continue
+            b = int(r["bucket"])
+            if min_bucket is not None and b < min_bucket:
+                continue
+            if max_bucket is not None and b > max_bucket:
+                continue
+            buckets.add(b)
+        return buckets
+
+    def load_query_spike_baseline(self, client_key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT client_key, slots_json, last_bucket, updated_at
+                FROM query_spike_baselines
+                WHERE client_key = ?
+                """,
+                (client_key,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def save_query_spike_baselines(
+        self, rows: Sequence[tuple[str, str, int]]
+    ) -> int:
+        """Batch-upsert compact time-of-week baseline rows in one transaction."""
+        if not rows:
+            return 0
+        now_iso = utc_now_iso()
+        payload = [
+            (str(client_key), str(slots_json), int(last_bucket), now_iso)
+            for client_key, slots_json, last_bucket in rows
+        ]
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.executemany(
+                    """
+                    INSERT INTO query_spike_baselines (client_key, slots_json, last_bucket, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(client_key) DO UPDATE SET
+                        slots_json = excluded.slots_json,
+                        last_bucket = excluded.last_bucket,
+                        updated_at = excluded.updated_at
+                    """,
+                    payload,
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return len(payload)
+
+    def list_query_spike_baselines(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT client_key, slots_json, last_bucket, updated_at
+                FROM query_spike_baselines
+                ORDER BY client_key ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_last_activity_timestamps(self) -> dict[str, str | None]:
         """Return latest stored timestamps for syslog, DHCP leases, and router telemetry."""
@@ -2925,4 +3089,7 @@ class WatchdogDB:
             ).rowcount
             if deleted > 0 or extra_deleted > 0:
                 self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
-            return deleted
+        # Flush buffered time-of-week baselines during periodic maintenance without
+        # pruning them, preserving long-term seasonal baselines past raw log retention.
+        self.query_baselines.flush()
+        return deleted
