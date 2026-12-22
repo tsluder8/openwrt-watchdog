@@ -32,14 +32,43 @@ EOF
   echo "Installed openwrt-explain:// handler -> $desktop_file"
 }
 
+build_agent_argv() {
+  local -a parts=()
+  read -r -a parts <<< "$AGENT_CMD"
+  if [[ ${#parts[@]} -eq 0 ]]; then
+    parts=(agy)
+  fi
+
+  local bin_name
+  bin_name="$(basename "${parts[0]}")"
+  if [[ "$bin_name" == "agy" ]]; then
+    local has_prompt_flag=0
+    local arg
+    for arg in "${parts[@]:1}"; do
+      case "$arg" in
+        -i|--prompt-interactive|-p|--print|--prompt)
+          has_prompt_flag=1
+          break
+          ;;
+      esac
+    done
+    if [[ $has_prompt_flag -eq 0 ]]; then
+      parts+=(-i)
+    fi
+  fi
+
+  AGENT_ARGV=("${parts[@]}")
+}
+
 handle_uri() {
   local uri="$1"
-  local prompt_file="/tmp/openwrt-explain-prompt.md"
+  local prompt_file
+  prompt_file="$(mktemp /tmp/openwrt-explain-prompt.XXXXXX.md)"
 
-  python3 - "$uri" "$API_BASE" "$prompt_file" <<'PY'
-import json, sys, urllib.parse, urllib.request
+  python3 - "$uri" "$API_BASE" "$prompt_file" "$REPO_ROOT" <<'PY'
+import json, os, sys, urllib.parse, urllib.request
 
-uri, api_base, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
+uri, api_base, out_path, repo_root = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 parsed = urllib.parse.urlparse(uri)
 qs = urllib.parse.parse_qs(parsed.query)
 kind = (qs.get("type") or ["alert"])[0]
@@ -66,19 +95,35 @@ else:
 with urllib.request.urlopen(req, timeout=5) as resp:
     data = json.loads(resp.read().decode("utf-8"))
 
+markdown = data.get("markdown", "")
+if repo_root and not os.path.exists("/app/NETWORK_CONTEXT.md"):
+    markdown = markdown.replace("/app/NETWORK_CONTEXT.md", f"{repo_root}/NETWORK_CONTEXT.md")
+    markdown = markdown.replace("/app/data/watchdog.db", f"{repo_root}/data/watchdog.db")
+
 with open(out_path, "w", encoding="utf-8") as f:
-    f.write(data.get("markdown", ""))
+    f.write(markdown)
 PY
 
-  local launch_cmd="cd '$REPO_ROOT' && $AGENT_CMD \"\$(cat '$prompt_file')\""
+  local -a AGENT_ARGV=()
+  build_agent_argv
+
+  local -a runner_cmd=(
+    bash -lc
+    'cd "$1" && prompt="$(cat "$2")" && rm -f "$2" && shift 2 && "$@" "$prompt"; exec bash'
+    _
+    "$REPO_ROOT"
+    "$prompt_file"
+    "${AGENT_ARGV[@]}"
+  )
+
   if command -v xdg-terminal-exec >/dev/null 2>&1; then
-    xdg-terminal-exec bash -lc "$launch_cmd; exec bash" &
+    xdg-terminal-exec "${runner_cmd[@]}" &
   elif command -v ghostty >/dev/null 2>&1; then
-    ghostty -e bash -lc "$launch_cmd; exec bash" &
+    ghostty -e "${runner_cmd[@]}" &
   elif command -v alacritty >/dev/null 2>&1; then
-    alacritty -e bash -lc "$launch_cmd; exec bash" &
+    alacritty -e "${runner_cmd[@]}" &
   else
-    bash -lc "$launch_cmd"
+    "${runner_cmd[@]}"
   fi
 }
 
