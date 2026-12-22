@@ -34,12 +34,18 @@ from app.ingest import (
 )
 from app.rules import VALID_WEBHOOK_FORMATS, send_test_webhook
 from app.security import (
+    ADMIN_SESSION_COOKIE,
+    AdminSessionStore,
     ExplainNonceStore,
     IPNetwork,
+    LoginRateLimiter,
     enforce_admin_access,
     enforce_csrf_protection,
     enforce_ingest_access,
+    is_admin_authenticated,
+    is_https_request,
     parse_allowed_networks,
+    verify_secret,
 )
 from app.simulator import run_simulation
 
@@ -165,6 +171,10 @@ class ExplainConsumePayload(BaseModel):
     nonce: str = Field(..., min_length=16, max_length=128)
     kind: str = Field(..., pattern="^(alert|device|log|slice)$")
     target: str = Field(..., min_length=1, max_length=128)
+
+
+class AdminLoginPayload(BaseModel):
+    token: str = Field(..., min_length=1, max_length=512)
 
 
 def _parse_probe_targets(raw_targets: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
@@ -300,10 +310,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db = WatchdogDB(cfg.db_path)
     explain_nonces = ExplainNonceStore()
     collector_stats = CollectorStats()
+    admin_sessions = AdminSessionStore()
+    login_limiter = LoginRateLimiter()
 
     def _guard_admin(request: Request) -> None:
         enforce_csrf_protection(request, allowed_origins=cfg.cors_origins)
-        enforce_admin_access(request, admin_token=cfg.admin_token)
+        enforce_admin_access(
+            request, admin_token=cfg.admin_token, session_store=admin_sessions
+        )
 
     def _guard_ingest(request: Request) -> None:
         enforce_ingest_access(
@@ -511,7 +525,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_origins=list(cfg.cors_origins),
             allow_credentials=False,
             allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "X-Requested-With",
+                "X-Watchdog-Token",
+            ],
         )
 
     @app.get("/api/health")
@@ -532,6 +551,80 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "collector_status": snap["collector_status"],
             "syslog_dropped_datagrams": snap["syslog_dropped_datagrams"],
             "db_size_bytes": db.get_db_size_bytes(),
+        }
+
+    @app.get("/api/auth/session")
+    def auth_session(request: Request, response: Response) -> dict[str, bool]:
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "admin_auth_enabled": bool(cfg.admin_token),
+            "authenticated": is_admin_authenticated(
+                request, admin_token=cfg.admin_token, session_store=admin_sessions
+            ),
+        }
+
+    @app.post("/api/auth/login")
+    def auth_login(
+        body: AdminLoginPayload, request: Request, response: Response
+    ) -> dict[str, bool]:
+        response.headers["Cache-Control"] = "no-store"
+        enforce_csrf_protection(request, allowed_origins=cfg.cors_origins)
+        if not cfg.admin_token:
+            return {"admin_auth_enabled": False, "authenticated": True}
+
+        client_key = request.client.host if request.client else "unknown"
+        if login_limiter.is_limited(client_key):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts. Try again shortly.",
+            )
+
+        if not verify_secret(body.token.strip(), cfg.admin_token):
+            login_limiter.record_failure(client_key)
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid admin token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+        login_limiter.reset(client_key)
+        existing_session = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
+        if existing_session:
+            admin_sessions.revoke(existing_session)
+        session_id = admin_sessions.issue()
+        response.set_cookie(
+            key=ADMIN_SESSION_COOKIE,
+            value=session_id,
+            max_age=admin_sessions.ttl_seconds,
+            path="/api",
+            httponly=True,
+            samesite="strict",
+            secure=is_https_request(request),
+        )
+        return {"admin_auth_enabled": True, "authenticated": True}
+
+    @app.post("/api/auth/logout")
+    def auth_logout(request: Request, response: Response) -> dict[str, bool]:
+        response.headers["Cache-Control"] = "no-store"
+        enforce_csrf_protection(request, allowed_origins=cfg.cors_origins)
+        if not request.headers.get("x-requested-with", "").strip():
+            raise HTTPException(
+                status_code=403,
+                detail="Missing X-Requested-With header for logout request",
+            )
+        existing_session = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
+        if existing_session:
+            admin_sessions.revoke(existing_session)
+        response.delete_cookie(
+            key=ADMIN_SESSION_COOKIE,
+            path="/api",
+            httponly=True,
+            samesite="strict",
+            secure=is_https_request(request),
+        )
+        return {
+            "admin_auth_enabled": bool(cfg.admin_token),
+            "authenticated": not bool(cfg.admin_token),
         }
 
     @app.get("/api/overview", dependencies=[Depends(_guard_admin)])

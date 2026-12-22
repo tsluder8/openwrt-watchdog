@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  ApiError,
   api,
-  getAdminToken,
-  setAdminToken,
-  UnauthorizedError,
+  setUnauthorizedHandler,
   type AlertItem,
   type AnalyticsPayload,
   type DeviceDetail,
@@ -18,6 +17,7 @@ import {
   type TimelineBucket,
   type WifiStatusPayload,
 } from "./api";
+import { AdminLoginScreen } from "./components/AdminLoginScreen";
 import { AlertFeed } from "./components/AlertFeed";
 import { AnalyticsPanel } from "./components/AnalyticsPanel";
 import { DeviceDetailDrawer } from "./components/DeviceDetailDrawer";
@@ -30,6 +30,7 @@ import { TimelineChart } from "./components/TimelineChart";
 
 type TabKey = "alerts" | "router" | "analytics" | "devices" | "logs" | "context";
 type RefreshInterval = 0 | 10 | 30;
+type AuthState = "checking" | "authenticated" | "unauthenticated";
 
 const LOG_PAGE_SIZE = 100;
 
@@ -44,6 +45,11 @@ function formatDbSize(bytes: number | undefined): string {
 }
 
 export default function App() {
+  const [authState, setAuthState] = useState<AuthState>("checking");
+  const [adminAuthEnabled, setAdminAuthEnabled] = useState(false);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+
   const [tab, setTab] = useState<TabKey>("alerts");
   const [range, setRange] = useState<"1h" | "24h" | "7d">("24h");
   const [refreshSeconds, setRefreshSeconds] = useState<RefreshInterval>(30);
@@ -79,9 +85,6 @@ export default function App() {
   const [contextDoc, setContextDoc] = useState("");
   const [explainPayload, setExplainPayload] = useState<ExplainPayload | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [tokenInput, setTokenInput] = useState(() => getAdminToken());
-  const [authError, setAuthError] = useState<string | null>(null);
 
   const [toast, setToast] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -93,23 +96,62 @@ export default function App() {
 
   const handleApiError = useCallback(
     (err: unknown, prefix: string) => {
-      if (err instanceof UnauthorizedError) {
-        setAuthModalOpen(true);
-        return;
-      }
-      notify(`${prefix}: ${(err as Error).message}`);
+      if (err instanceof ApiError && err.status === 401) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      notify(`${prefix}: ${msg}`);
     },
     [notify]
   );
 
-  const refreshHealth = useCallback(async () => {
+  const clearLoadedData = useCallback(() => {
+    setOverview(null);
+    setTimeline([]);
+    setAnalytics(null);
+    setRouterStatus(null);
+    setWifiStatus(null);
+    setAlerts([]);
+    setMutes([]);
+    setDevices([]);
+    setDeviceDetail(null);
+    setPagedLogs({
+      items: [],
+      total: 0,
+      limit: LOG_PAGE_SIZE,
+      offset: 0,
+      grouped: true,
+    });
+    setContextDoc("");
+    setExplainPayload(null);
+    setSettingsOpen(false);
+  }, []);
+
+  const checkSession = useCallback(async () => {
+    setAuthState("checking");
+    setSessionError(null);
     try {
-      const h = await api.getHealth();
-      setHealth(h);
-    } catch {
-      // Ignore transient health errors
+      const session = await api.getAuthSession();
+      setAdminAuthEnabled(session.admin_auth_enabled);
+      setAuthState(session.authenticated ? "authenticated" : "unauthenticated");
+    } catch (e) {
+      setSessionError(
+        e instanceof Error ? e.message : "Unable to reach Watchdog API"
+      );
     }
   }, []);
+
+  useEffect(() => {
+    checkSession();
+  }, [checkSession]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearLoadedData();
+      setAdminAuthEnabled(true);
+      setAuthNotice("Your admin session expired. Sign in again to continue.");
+      setAuthState("unauthenticated");
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearLoadedData]);
 
   const refreshCore = useCallback(async () => {
     const statusParam = alertFilter === "acknowledged" ? "acknowledged" : "open";
@@ -168,52 +210,62 @@ export default function App() {
   }, [refreshCore, refreshLogs, refreshAnalytics, refreshRouter, tab, handleApiError]);
 
   useEffect(() => {
-    refreshHealth();
-  }, [refreshHealth]);
-
-  useEffect(() => {
+    if (authState !== "authenticated") return;
     refreshCore().catch((e) => handleApiError(e, "Failed to load data"));
-  }, [refreshCore, handleApiError]);
+  }, [authState, refreshCore, handleApiError]);
 
   useEffect(() => {
+    if (authState !== "authenticated") return;
     refreshLogs().catch((e) => handleApiError(e, "Failed to load logs"));
-  }, [refreshLogs, handleApiError]);
+  }, [authState, refreshLogs, handleApiError]);
 
   useEffect(() => {
+    if (authState !== "authenticated") return;
     if (tab === "analytics") {
       refreshAnalytics().catch((e) => handleApiError(e, "Failed to load analytics"));
     }
-  }, [tab, refreshAnalytics, handleApiError]);
+  }, [authState, tab, refreshAnalytics, handleApiError]);
 
   useEffect(() => {
+    if (authState !== "authenticated") return;
     if (tab === "router") {
       refreshRouter().catch((e) => handleApiError(e, "Failed to load router status"));
     }
-  }, [tab, refreshRouter, handleApiError]);
+  }, [authState, tab, refreshRouter, handleApiError]);
 
   useEffect(() => {
+    if (authState !== "authenticated") return;
     if (tab === "context" && !contextDoc) {
       api
         .getContextDoc()
         .then(setContextDoc)
         .catch((e) => {
-          if (e instanceof UnauthorizedError) {
-            setAuthModalOpen(true);
-            return;
-          }
+          if (e instanceof ApiError && e.status === 401) return;
           setContextDoc("Unable to load NETWORK_CONTEXT.md");
         });
     }
-  }, [tab, contextDoc]);
+  }, [authState, tab, contextDoc]);
 
   // Auto-refresh interval
   useEffect(() => {
-    if (refreshSeconds <= 0 || authModalOpen) return;
+    if (authState !== "authenticated" || refreshSeconds <= 0) return;
     const id = window.setInterval(() => {
       refreshActive();
     }, refreshSeconds * 1000);
     return () => window.clearInterval(id);
-  }, [refreshSeconds, authModalOpen, refreshActive]);
+  }, [authState, refreshSeconds, refreshActive]);
+
+  const handleLogout = async () => {
+    try {
+      await api.logout();
+    } catch (e) {
+      handleApiError(e, "Sign out failed");
+    } finally {
+      clearLoadedData();
+      setAuthNotice("Signed out.");
+      setAuthState("unauthenticated");
+    }
+  };
 
   const handleLogFiltersChange = (next: LogFilters) => {
     setLogsOffset(0);
@@ -308,25 +360,42 @@ export default function App() {
     }
   };
 
-  const handleUnlockSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAuthError(null);
-    setAdminToken(tokenInput);
-    try {
-      await refreshCore();
-      await refreshLogs();
-      if (tab === "analytics") await refreshAnalytics();
-      if (tab === "router") await refreshRouter();
-      setAuthModalOpen(false);
-      notify("Admin session unlocked");
-    } catch (err) {
-      if (err instanceof UnauthorizedError) {
-        setAuthError("Invalid admin token. Please check WATCHDOG_ADMIN_TOKEN.");
-        return;
-      }
-      setAuthError((err as Error).message);
-    }
-  };
+  if (sessionError) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)] flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-[var(--card)] border border-[var(--border)] rounded-xl p-6 space-y-4">
+          <h1 className="text-sm font-semibold">Unable to connect to Watchdog API</h1>
+          <p className="text-xs text-[var(--muted)] mono break-words">{sessionError}</p>
+          <button
+            onClick={checkSession}
+            className="text-xs px-3.5 py-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-medium hover:opacity-90 transition cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState === "checking") {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] text-[var(--muted)] flex items-center justify-center text-xs">
+        Checking session...
+      </div>
+    );
+  }
+
+  if (authState === "unauthenticated") {
+    return (
+      <AdminLoginScreen
+        notice={authNotice}
+        onAuthenticated={() => {
+          setAuthNotice(null);
+          setAuthState("authenticated");
+        }}
+      />
+    );
+  }
 
   const collectorStatus = health?.collector_status ?? overview?.collector_status ?? "idle";
   const collectorDotClass =
@@ -414,16 +483,6 @@ export default function App() {
               ⚙ Settings
             </button>
 
-            {health?.admin_auth_enabled && (
-              <button
-                onClick={() => setAuthModalOpen(true)}
-                title="Manage admin token"
-                className="text-xs px-2.5 py-1.5 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer"
-              >
-                🔒 Token
-              </button>
-            )}
-
             {simulatorEnabled && (
               <button
                 disabled={busy}
@@ -431,6 +490,15 @@ export default function App() {
                 className="text-xs px-3 py-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-medium hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
               >
                 {busy ? "Simulating..." : "+ Simulate Traffic"}
+              </button>
+            )}
+
+            {adminAuthEnabled && (
+              <button
+                onClick={handleLogout}
+                className="text-xs px-3 py-1.5 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--error)] hover:text-[var(--error)] transition cursor-pointer"
+              >
+                Sign Out
               </button>
             )}
           </div>
@@ -772,78 +840,7 @@ export default function App() {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         onNotify={notify}
-        onUnauthorized={() => setAuthModalOpen(true)}
       />
-
-      {/* Admin Token Unlock Modal */}
-      {authModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
-          <form
-            onSubmit={handleUnlockSubmit}
-            className="w-full max-w-md bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden shadow-2xl"
-          >
-            <div className="px-5 py-3.5 border-b border-[var(--border)] flex items-center justify-between">
-              <div>
-                <div className="text-xs text-[var(--primary)] font-medium">
-                  Admin Authentication Required
-                </div>
-                <h3 className="text-sm font-semibold">Unlock OpenWrt Watchdog</h3>
-              </div>
-              {getAdminToken() && (
-                <button
-                  type="button"
-                  onClick={() => setAuthModalOpen(false)}
-                  className="text-xs px-2 py-1 rounded hover:bg-[var(--bg)] text-[var(--muted)] cursor-pointer"
-                >
-                  ✕
-                </button>
-              )}
-            </div>
-            <div className="p-5 space-y-3 text-xs">
-              <p className="text-[var(--muted)] leading-relaxed">
-                This dashboard has <code className="mono">WATCHDOG_ADMIN_TOKEN</code> enabled.
-                Enter your bearer token to unlock API access for this browser session.
-              </p>
-              <label className="block space-y-1">
-                <span className="text-[var(--muted)]">Admin Token</span>
-                <input
-                  type="password"
-                  autoFocus
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  placeholder="Paste WATCHDOG_ADMIN_TOKEN..."
-                  className="w-full px-3 py-2 rounded-md bg-[var(--bg)] border border-[var(--border)] text-[var(--fg)] mono focus:outline-none focus:border-[var(--primary)]"
-                />
-              </label>
-              {authError && (
-                <div className="p-2.5 rounded bg-[var(--error)]/15 border border-[var(--error)]/30 text-[var(--error)]">
-                  {authError}
-                </div>
-              )}
-            </div>
-            <div className="px-5 py-3 border-t border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--bg)]/50">
-              <button
-                type="button"
-                onClick={() => {
-                  setAdminToken(null);
-                  setTokenInput("");
-                  setAuthError(null);
-                  notify("Cleared stored admin token");
-                }}
-                className="text-xs px-2.5 py-1.5 rounded-md text-[var(--muted)] hover:text-[var(--error)] cursor-pointer"
-              >
-                Clear Token
-              </button>
-              <button
-                type="submit"
-                className="text-xs px-4 py-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-medium hover:opacity-90 transition cursor-pointer"
-              >
-                Unlock
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
 
       {toast && (
         <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg bg-[var(--card)] border border-[var(--primary)] text-xs shadow-lg">

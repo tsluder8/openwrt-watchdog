@@ -1,33 +1,3 @@
-const ADMIN_TOKEN_STORAGE_KEY = "watchdog_admin_token";
-
-export class UnauthorizedError extends Error {
-  status = 401;
-  constructor(message = "Admin token required") {
-    super(message);
-    this.name = "UnauthorizedError";
-  }
-}
-
-export function getAdminToken(): string {
-  try {
-    return sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) ?? "";
-  } catch {
-    return "";
-  }
-}
-
-export function setAdminToken(token: string | null): void {
-  try {
-    if (token && token.trim()) {
-      sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token.trim());
-    } else {
-      sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore storage quota / private-mode errors
-  }
-}
-
 export interface HealthStatus {
   status: string;
   syslog_port: number;
@@ -369,31 +339,84 @@ export interface LogFilters {
   bucketLabel?: string;
 }
 
-function buildHeaders(extra?: HeadersInit, includeJson = true): Headers {
-  const headers = new Headers(extra);
-  if (includeJson && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
-  }
-  headers.set("X-Requested-With", "fetch");
-  const token = getAdminToken();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  return headers;
+export interface AuthSession {
+  admin_auth_enabled: boolean;
+  authenticated: boolean;
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+export class ApiError extends Error {
+  status: number;
+  detail: string;
+
+  constructor(status: number, detail: string) {
+    super(`HTTP ${status}: ${detail}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+async function parseErrorDetail(res: Response): Promise<string> {
+  const text = await res.text();
+  if (!text) return res.statusText || "Request failed";
+  try {
+    const parsed = JSON.parse(text) as { detail?: unknown };
+    if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+      return parsed.detail;
+    }
+  } catch {
+    // Fall back to raw response text.
+  }
+  return text;
+}
+
+async function requestApi(
+  url: string,
+  init?: RequestInit,
+  options?: { notifyOnUnauthorized?: boolean; jsonContentType?: boolean }
+): Promise<Response> {
+  const notifyOnUnauthorized = options?.notifyOnUnauthorized ?? true;
+  const jsonContentType = options?.jsonContentType ?? true;
+
+  const headers = new Headers(init?.headers);
+  if (jsonContentType && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (!headers.has("X-Requested-With")) {
+    headers.set("X-Requested-With", "fetch");
+  }
+
   const res = await fetch(url, {
     ...init,
-    headers: buildHeaders(init?.headers, true),
+    credentials: "same-origin",
+    headers,
   });
-  if (res.status === 401) {
-    throw new UnauthorizedError("Admin authentication required");
-  }
+
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`HTTP ${res.status}: ${text}`);
+    const detail = await parseErrorDetail(res);
+    if (res.status === 401 && notifyOnUnauthorized) {
+      unauthorizedHandler?.();
+    }
+    throw new ApiError(res.status, detail);
   }
+  return res;
+}
+
+async function fetchJson<T>(
+  url: string,
+  init?: RequestInit,
+  options?: { notifyOnUnauthorized?: boolean }
+): Promise<T> {
+  const res = await requestApi(url, init, {
+    notifyOnUnauthorized: options?.notifyOnUnauthorized,
+    jsonContentType: true,
+  });
   return res.json() as Promise<T>;
 }
 
@@ -408,8 +431,42 @@ function buildLogSearchParams(filters: LogFilters): URLSearchParams {
   return params;
 }
 
+async function fetchText(
+  url: string,
+  init?: RequestInit,
+  options?: { notifyOnUnauthorized?: boolean }
+): Promise<string> {
+  const res = await requestApi(url, init, {
+    notifyOnUnauthorized: options?.notifyOnUnauthorized,
+    jsonContentType: false,
+  });
+  return res.text();
+}
+
 export const api = {
-  getHealth: () => fetchJson<HealthStatus>("/api/health"),
+  getHealth: () =>
+    fetchJson<HealthStatus>("/api/health", undefined, {
+      notifyOnUnauthorized: false,
+    }),
+  getAuthSession: () =>
+    fetchJson<AuthSession>("/api/auth/session", undefined, {
+      notifyOnUnauthorized: false,
+    }),
+  login: (token: string) =>
+    fetchJson<AuthSession>(
+      "/api/auth/login",
+      {
+        method: "POST",
+        body: JSON.stringify({ token }),
+      },
+      { notifyOnUnauthorized: false }
+    ),
+  logout: () =>
+    fetchJson<AuthSession>(
+      "/api/auth/logout",
+      { method: "POST" },
+      { notifyOnUnauthorized: false }
+    ),
   getOverview: () => fetchJson<Overview>("/api/overview"),
   getTimeline: (range: "1h" | "24h" | "7d") =>
     fetchJson<TimelineBucket[]>(`/api/timeline?range=${range}`),
@@ -479,15 +536,9 @@ export const api = {
     const params = buildLogSearchParams(filters);
     params.set("format", format);
     params.set("limit", "2000");
-    const res = await fetch(`/api/logs/export?${params.toString()}`, {
-      headers: buildHeaders(undefined, false),
+    const res = await requestApi(`/api/logs/export?${params.toString()}`, undefined, {
+      jsonContentType: false,
     });
-    if (res.status === 401) {
-      throw new UnauthorizedError("Admin authentication required");
-    }
-    if (!res.ok) {
-      throw new Error(`Export failed (HTTP ${res.status}): ${await res.text()}`);
-    }
     const blob = await res.blob();
     const filename = format === "json" ? "openwrt-dns-logs.json" : "openwrt-dns-logs.csv";
     const url = URL.createObjectURL(blob);
@@ -526,14 +577,5 @@ export const api = {
       body: JSON.stringify(body ?? {}),
     }),
   simulate: () => fetchJson<unknown>("/api/simulate", { method: "POST" }),
-  getContextDoc: async () => {
-    const res = await fetch("/api/context", {
-      headers: buildHeaders(undefined, false),
-    });
-    if (res.status === 401) {
-      throw new UnauthorizedError("Admin authentication required");
-    }
-    if (!res.ok) throw new Error("Failed to load NETWORK_CONTEXT.md");
-    return res.text();
-  },
+  getContextDoc: () => fetchText("/api/context"),
 };

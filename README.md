@@ -71,7 +71,7 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_ALLOWED_INGEST_IPS` | *(empty — any LAN IP)* | Comma-separated IP/CIDR allowlist (e.g. `192.168.1.1`) enforced on both HTTP ingest (`:8081`) and UDP syslog (`:5514`). Strongly recommended. |
 | `WATCHDOG_INGEST_TOKEN` | Auto-generated in `data/.ingest_token` | Shared bearer secret required by `:8081` (`Authorization: Bearer <token>`). |
 | `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Host interface for the dashboard/API (`:8080`). `run-podman.sh` refuses non-loopback binds unless `WATCHDOG_ADMIN_TOKEN` is also set. |
-| `WATCHDOG_ADMIN_TOKEN` | *(empty)* | Required alongside non-loopback `WATCHDOG_HTTP_BIND`; enforces bearer auth on all management API routes. |
+| `WATCHDOG_ADMIN_TOKEN` | *(empty)* | Required alongside non-loopback `WATCHDOG_HTTP_BIND`; enforces auth on all management API routes (browser UI prompts to sign in for an `HttpOnly` session cookie; CLI/API clients use `Authorization: Bearer <token>` or `X-Watchdog-Token`). |
 | `WATCHDOG_ENABLE_SIMULATOR` | `0` (`1` in local dev) | Disables `POST /api/simulate` in Podman so live data cannot be polluted; set `1` to re-enable. |
 | `WATCHDOG_RETENTION_DAYS` | `14` | Days to retain `dns_queries`, `router_snapshots`, `wifi_events`, `wan_probes`, and acknowledged alerts before periodic pruning (runs at startup and every 6 hours). |
 | `WATCHDOG_WEBHOOK_URL` | *(empty)* | Optional `http://` or `https://` webhook for `worth_a_look` / `suspicious` alerts (redirects blocked; can also be set in the Settings UI). |

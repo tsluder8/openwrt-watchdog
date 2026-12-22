@@ -11,6 +11,115 @@ from typing import Any, Sequence
 from fastapi import HTTPException, Request
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+ADMIN_SESSION_COOKIE = "watchdog_session"
+DEFAULT_ADMIN_SESSION_TTL_SECONDS = 12 * 3600
+
+
+class AdminSessionStore:
+    """In-memory store for HttpOnly admin dashboard session cookies."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: int = DEFAULT_ADMIN_SESSION_TTL_SECONDS,
+        max_entries: int = 256,
+    ) -> None:
+        self.ttl_seconds = ttl_seconds
+        self._max_entries = max_entries
+        self._lock = threading.Lock()
+        self._sessions: dict[str, float] = {}
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [sid for sid, exp in self._sessions.items() if exp <= now]
+        for sid in expired:
+            del self._sessions[sid]
+        while len(self._sessions) >= self._max_entries:
+            oldest = next(iter(self._sessions))
+            del self._sessions[oldest]
+
+    def issue(self) -> str:
+        now = time.monotonic()
+        session_id = secrets.token_urlsafe(32)
+        with self._lock:
+            self._prune_locked(now)
+            self._sessions[session_id] = now + self.ttl_seconds
+        return session_id
+
+    def validate(self, session_id: str) -> bool:
+        if not session_id:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            expires_at = self._sessions.get(session_id)
+            if expires_at is None:
+                return False
+            if expires_at <= now:
+                self._sessions.pop(session_id, None)
+                return False
+            return True
+
+    def revoke(self, session_id: str) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            self._sessions.pop(session_id, None)
+
+
+class LoginRateLimiter:
+    """Bounded per-client sliding-window failure limiter for admin logins."""
+
+    def __init__(
+        self,
+        *,
+        max_failures: int = 10,
+        window_seconds: int = 60,
+        max_clients: int = 1024,
+    ) -> None:
+        self._max_failures = max_failures
+        self._window = window_seconds
+        self._max_clients = max_clients
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+
+    def _prune_client_locked(self, key: str, now: float) -> list[float]:
+        cutoff = now - self._window
+        entries = [ts for ts in self._failures.get(key, ()) if ts > cutoff]
+        if entries:
+            self._failures[key] = entries
+        else:
+            self._failures.pop(key, None)
+        return entries
+
+    def is_limited(self, client_key: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            entries = self._prune_client_locked(client_key, now)
+            return len(entries) >= self._max_failures
+
+    def record_failure(self, client_key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            entries = self._prune_client_locked(client_key, now)
+            if client_key not in self._failures and len(self._failures) >= self._max_clients:
+                oldest = next(iter(self._failures))
+                del self._failures[oldest]
+            entries.append(now)
+            self._failures[client_key] = entries
+
+    def reset(self, client_key: str) -> None:
+        with self._lock:
+            self._failures.pop(client_key, None)
+
+
+def is_https_request(request: Request) -> bool:
+    """Return True when the request arrived via HTTPS or an HTTPS reverse proxy."""
+    if (request.url.scheme or "").lower() == "https":
+        return True
+    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    if forwarded_proto:
+        first_proto = forwarded_proto.split(",")[0].strip().lower()
+        return first_proto == "https"
+    return False
 
 
 class ExplainNonceStore:
@@ -127,16 +236,56 @@ def enforce_ingest_access(
         )
 
 
-def enforce_admin_access(request: Request, *, admin_token: str) -> None:
+def is_admin_authenticated(
+    request: Request,
+    *,
+    admin_token: str,
+    session_store: AdminSessionStore | None = None,
+) -> bool:
+    if not admin_token:
+        return True
+    provided = extract_auth_token(request)
+    if provided:
+        return verify_secret(provided, admin_token)
+    if session_store is not None:
+        session_id = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
+        if session_id and session_store.validate(session_id):
+            return True
+    return False
+
+
+def enforce_admin_access(
+    request: Request,
+    *,
+    admin_token: str,
+    session_store: AdminSessionStore | None = None,
+) -> None:
     if not admin_token:
         return
     provided = extract_auth_token(request)
-    if not verify_secret(provided, admin_token):
+    if provided:
+        if verify_secret(provided, admin_token):
+            return
         raise HTTPException(
             status_code=401,
             detail="Invalid or missing admin token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    if session_store is not None:
+        session_id = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
+        if session_id and session_store.validate(session_id):
+            if request.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+                if not request.headers.get("x-requested-with", "").strip():
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Missing X-Requested-With header for cookie-authenticated request",
+                    )
+            return
+    raise HTTPException(
+        status_code=401,
+        detail="Invalid or missing admin token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def enforce_csrf_protection(

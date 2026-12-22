@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
+  ApiError,
   api,
-  UnauthorizedError,
   type WatchdogSettings,
   type WebhookTestResult,
 } from "../api";
@@ -10,7 +10,6 @@ interface Props {
   open: boolean;
   onClose: () => void;
   onNotify: (msg: string) => void;
-  onUnauthorized: () => void;
 }
 
 const THRESHOLD_FIELDS: {
@@ -48,7 +47,7 @@ const THRESHOLD_FIELDS: {
   { key: "wifi_auth_failure_threshold", label: "Wi-Fi Auth Failure Threshold", min: 1, max: 500 },
 ];
 
-export function SettingsModal({ open, onClose, onNotify, onUnauthorized }: Props) {
+export function SettingsModal({ open, onClose, onNotify }: Props) {
   const [form, setForm] = useState<WatchdogSettings | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -65,15 +64,14 @@ export function SettingsModal({ open, onClose, onNotify, onUnauthorized }: Props
       .getSettings()
       .then((s) => setForm(s))
       .catch((e) => {
-        if (e instanceof UnauthorizedError) {
+        if (e instanceof ApiError && e.status === 401) {
           onClose();
-          onUnauthorized();
           return;
         }
         setError((e as Error).message);
       })
       .finally(() => setLoading(false));
-  }, [open, onClose, onUnauthorized]);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -108,9 +106,8 @@ export function SettingsModal({ open, onClose, onNotify, onUnauthorized }: Props
       onNotify("Saved detection thresholds & webhook settings");
       onClose();
     } catch (e) {
-      if (e instanceof UnauthorizedError) {
+      if (e instanceof ApiError && e.status === 401) {
         onClose();
-        onUnauthorized();
         return;
       }
       setError((e as Error).message);
@@ -131,9 +128,8 @@ export function SettingsModal({ open, onClose, onNotify, onUnauthorized }: Props
       });
       setTestResult(res);
     } catch (e) {
-      if (e instanceof UnauthorizedError) {
+      if (e instanceof ApiError && e.status === 401) {
         onClose();
-        onUnauthorized();
         return;
       }
       setTestResult({ ok: false, error: (e as Error).message });

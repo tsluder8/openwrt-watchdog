@@ -677,3 +677,255 @@ def test_rollup_evidence_preservation_dhcp_reassignment_and_webhook_guard(
         _maybe_notify_webhook("file:///etc/passwd", a1)
     finally:
         db.close()
+
+
+def test_admin_session_cookie_auth_csrf_and_logout(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+
+    # 1. Zero-login mode when WATCHDOG_ADMIN_TOKEN is unset
+    with _make_client(tmp_path) as open_client:
+        sess = open_client.get("/api/auth/session")
+        assert sess.status_code == 200
+        assert sess.json() == {"admin_auth_enabled": False, "authenticated": True}
+        assert open_client.get("/api/overview").status_code == 200
+        assert open_client.get("/api/context").status_code == 200
+
+    # 2. Protected mode with WATCHDOG_ADMIN_TOKEN configured
+    settings = Settings(
+        db_path=tmp_path / "admin-auth.db",
+        syslog_host="127.0.0.1",
+        syslog_port=0,
+        enable_syslog=False,
+        retention_days=14,
+        repo_root=repo_root,
+        frontend_dist=tmp_path / "nonexistent-dist",
+        api_base_url="http://localhost:8080",
+        webhook_url="",
+        ingest_token="secret-ingest-token",
+        admin_token="secret-admin-token",
+        enable_simulator=True,
+    )
+    with TestClient(create_app(settings)) as client:
+        # Unauthenticated session status & protected routes
+        sess = client.get("/api/auth/session")
+        assert sess.status_code == 200
+        assert sess.headers.get("cache-control") == "no-store"
+        assert sess.json() == {"admin_auth_enabled": True, "authenticated": False}
+        assert client.get("/api/overview").status_code == 401
+        assert client.get("/api/context").status_code == 401
+
+        # Cross-origin login is blocked by CSRF protection
+        assert (
+            client.post(
+                "/api/auth/login",
+                json={"token": "secret-admin-token"},
+                headers={
+                    "Origin": "https://evil.example",
+                    "Sec-Fetch-Site": "cross-site",
+                },
+            ).status_code
+            == 403
+        )
+
+        # Wrong token rejected without setting session cookie
+        bad = client.post(
+            "/api/auth/login",
+            json={"token": "wrong-token"},
+            headers={
+                "Origin": "http://testserver",
+                "Sec-Fetch-Site": "same-origin",
+                "X-Requested-With": "fetch",
+            },
+        )
+        assert bad.status_code == 401
+        assert "watchdog_session" not in client.cookies
+
+        # Valid login issues HttpOnly SameSite=Strict cookie scoped to /api
+        login = client.post(
+            "/api/auth/login",
+            json={"token": "  secret-admin-token\n"},
+            headers={
+                "Origin": "http://testserver",
+                "Sec-Fetch-Site": "same-origin",
+                "X-Requested-With": "fetch",
+            },
+        )
+        assert login.status_code == 200
+        assert login.json() == {"admin_auth_enabled": True, "authenticated": True}
+        assert login.headers.get("cache-control") == "no-store"
+        set_cookie = login.headers.get("set-cookie", "")
+        assert "watchdog_session=" in set_cookie
+        assert "HttpOnly" in set_cookie
+        assert "Path=/api" in set_cookie
+        assert "SameSite=strict" in set_cookie.lower() or "samesite=strict" in set_cookie.lower()
+        assert "Secure" not in set_cookie
+        issued_cookie = client.cookies.get("watchdog_session")
+        assert issued_cookie
+
+        # Session status and all dashboard read endpoints work with cookie
+        assert client.get("/api/auth/session").json() == {
+            "admin_auth_enabled": True,
+            "authenticated": True,
+        }
+        for path in (
+            "/api/overview",
+            "/api/timeline?range=24h",
+            "/api/analytics?range=24h",
+            "/api/router/status",
+            "/api/wifi",
+            "/api/settings",
+            "/api/alerts",
+            "/api/mutes",
+            "/api/devices",
+            "/api/logs",
+            "/api/logs/paged",
+            "/api/logs/export?format=csv",
+            "/api/context",
+        ):
+            assert client.get(path).status_code == 200, f"Expected 200 for {path}"
+
+        # Explicit wrong bearer header is rejected even when a session cookie exists
+        assert (
+            client.get(
+                "/api/overview",
+                headers={"Authorization": "Bearer wrong-token"},
+            ).status_code
+            == 401
+        )
+
+        # Cookie-authenticated mutations require X-Requested-With and same-origin headers
+        assert (
+            client.post(
+                "/api/mutes",
+                json={"rule_id": "new_device"},
+                headers={
+                    "Origin": "https://evil.example",
+                    "Sec-Fetch-Site": "cross-site",
+                    "X-Requested-With": "fetch",
+                },
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/mutes",
+                json={"rule_id": "new_device"},
+                headers={
+                    "Origin": "http://testserver",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            ).status_code
+            == 403
+        )
+
+        # Valid cookie-authenticated mutations succeed
+        same_origin_headers = {
+            "Origin": "http://testserver",
+            "Sec-Fetch-Site": "same-origin",
+            "X-Requested-With": "fetch",
+        }
+        sim = client.post("/api/simulate", headers=same_origin_headers)
+        assert sim.status_code == 200
+        created_mute = client.post(
+            "/api/mutes",
+            json={"rule_id": "new_device", "reason": "ui test"},
+            headers=same_origin_headers,
+        )
+        assert created_mute.status_code == 200
+        mute_id = created_mute.json()["id"]
+        assert (
+            client.delete(f"/api/mutes/{mute_id}", headers=same_origin_headers).status_code
+            == 200
+        )
+
+        # Admin session cookie never grants access to router ingest endpoints
+        assert (
+            client.post(
+                "/api/ingest/leases",
+                json={"content": "1799999999 54:e1:ad:42:10:01 192.168.1.20 thinkpad *"},
+                headers=same_origin_headers,
+            ).status_code
+            == 401
+        )
+
+        # Re-login rotates session ID and revokes the previous one
+        relogin = client.post(
+            "/api/auth/login",
+            json={"token": "secret-admin-token"},
+            headers=same_origin_headers,
+        )
+        assert relogin.status_code == 200
+        rotated_cookie = client.cookies.get("watchdog_session")
+        assert rotated_cookie and rotated_cookie != issued_cookie
+        assert (
+            client.get(
+                "/api/overview",
+                headers={"Cookie": f"watchdog_session={issued_cookie}"},
+            ).status_code
+            == 401
+        )
+
+        # Logout enforces CSRF (blocks missing X-Requested-With and cross-origin)
+        assert (
+            client.post(
+                "/api/auth/logout",
+                headers={
+                    "Origin": "http://testserver",
+                    "Sec-Fetch-Site": "same-origin",
+                },
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/auth/logout",
+                headers={
+                    "Origin": "https://evil.example",
+                    "Sec-Fetch-Site": "cross-site",
+                    "X-Requested-With": "fetch",
+                },
+            ).status_code
+            == 403
+        )
+
+        # Valid logout clears cookie and revokes session server-side
+        logout = client.post("/api/auth/logout", headers=same_origin_headers)
+        assert logout.status_code == 200
+        assert logout.json() == {"admin_auth_enabled": True, "authenticated": False}
+        assert client.get("/api/overview").status_code == 401
+
+        # Replaying revoked cookie value still fails with 401
+        assert (
+            client.get(
+                "/api/overview",
+                headers={"Cookie": f"watchdog_session={rotated_cookie}"},
+            ).status_code
+            == 401
+        )
+
+        # HTTPS reverse-proxy login sets Secure cookie attribute
+        https_login = client.post(
+            "/api/auth/login",
+            json={"token": "secret-admin-token"},
+            headers={
+                **same_origin_headers,
+                "X-Forwarded-Proto": "https",
+            },
+        )
+        assert https_login.status_code == 200
+        assert "Secure" in https_login.headers.get("set-cookie", "")
+
+        # Repeated failed logins trigger rate limiting (429)
+        for _ in range(10):
+            resp = client.post(
+                "/api/auth/login",
+                json={"token": "bad-guess"},
+                headers=same_origin_headers,
+            )
+            assert resp.status_code == 401
+        throttled = client.post(
+            "/api/auth/login",
+            json={"token": "secret-admin-token"},
+            headers=same_origin_headers,
+        )
+        assert throttled.status_code == 429
