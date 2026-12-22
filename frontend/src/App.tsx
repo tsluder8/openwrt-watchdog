@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
   api,
@@ -24,9 +24,14 @@ import { DeviceDetailDrawer } from "./components/DeviceDetailDrawer";
 import { DeviceRoster } from "./components/DeviceRoster";
 import { DnsStream } from "./components/DnsStream";
 import { ExplainModal } from "./components/ExplainModal";
+import { NetworkHealthCard } from "./components/NetworkHealthCard";
 import { RouterHealthPanel } from "./components/RouterHealthPanel";
 import { SettingsModal } from "./components/SettingsModal";
 import { TimelineChart } from "./components/TimelineChart";
+import {
+  computeNetworkHealthScore,
+  type HealthReason,
+} from "./lib/healthScore";
 
 type TabKey = "alerts" | "router" | "analytics" | "devices" | "logs" | "context";
 type RefreshInterval = 0 | 10 | 30;
@@ -88,6 +93,7 @@ export default function App() {
 
   const [toast, setToast] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const tabContentRef = useRef<HTMLDivElement | null>(null);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -159,10 +165,11 @@ export default function App() {
       alertFilter === "suspicious" || alertFilter === "worth_a_look"
         ? alertFilter
         : "all";
-    const [h, ov, tl, al, mu, dv] = await Promise.all([
+    const [h, ov, tl, rs, al, mu, dv] = await Promise.all([
       api.getHealth(),
       api.getOverview(),
       api.getTimeline(range),
+      api.getRouterStatus(),
       api.getAlerts(statusParam, sevParam),
       api.getMutes(),
       api.getDevices(devCategory),
@@ -170,6 +177,7 @@ export default function App() {
     setHealth(h);
     setOverview(ov);
     setTimeline(tl);
+    setRouterStatus(rs);
     setAlerts(al);
     setMutes(mu);
     setDevices(dv);
@@ -190,8 +198,7 @@ export default function App() {
   }, [range]);
 
   const refreshRouter = useCallback(async () => {
-    const [rs, wf] = await Promise.all([api.getRouterStatus(), api.getWifi()]);
-    setRouterStatus(rs);
+    const wf = await api.getWifi();
     setWifiStatus(wf);
   }, []);
 
@@ -359,6 +366,47 @@ export default function App() {
       handleApiError(e, "Mute failed");
     }
   };
+
+  const networkHealth = useMemo(
+    () =>
+      computeNetworkHealthScore({
+        overview,
+        routerStatus,
+        alerts,
+        health,
+      }),
+    [overview, routerStatus, alerts, health]
+  );
+
+  const handleSelectHealthReason = useCallback(
+    (reason: HealthReason) => {
+      const { target } = reason;
+      if (target.tab === "alerts") {
+        const nextFilter = target.alertFilter ?? "all";
+        setAlertFilter(nextFilter);
+        setTab("alerts");
+        notify(
+          nextFilter === "suspicious"
+            ? "Filtered Alerts to suspicious"
+            : nextFilter === "worth_a_look"
+            ? "Filtered Alerts to worth a look"
+            : "Opened Alerts"
+        );
+      } else if (target.tab === "router") {
+        setTab("router");
+        notify(`Opened Router & Wi-Fi — ${reason.label}`);
+      } else {
+        setTab(target.tab);
+      }
+      window.requestAnimationFrame(() => {
+        tabContentRef.current?.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      });
+    },
+    [notify]
+  );
 
   if (sessionError) {
     return (
@@ -553,6 +601,12 @@ export default function App() {
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+        {/* Network Health Score */}
+        <NetworkHealthCard
+          result={networkHealth}
+          onSelectReason={handleSelectHealthReason}
+        />
+
         {/* KPI Strip */}
         <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3.5">
@@ -631,6 +685,7 @@ export default function App() {
         />
 
         {/* Active Tab View */}
+        <div ref={tabContentRef}>
         {tab === "alerts" && (
           <AlertFeed
             alerts={alerts}
@@ -810,6 +865,7 @@ export default function App() {
             </pre>
           </section>
         )}
+        </div>
       </main>
 
       <DeviceDetailDrawer
