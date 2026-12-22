@@ -105,7 +105,7 @@ To access the dashboard from your phone while connected to your private Tailscal
 3. Make sure your tailnet access policy (admin console → **Access controls**) allows your phone to reach this machine on the chosen port. Policies often only allow ports like `tcp:22` and `tcp:443`; connections to other ports are silently dropped and `journalctl -u tailscaled` shows `Drop: TCP{<phone-ip>:… > <host-ip>:<port>} … no rules matched`. Check the allowed ports with `tailscale debug netmap | jq '.PacketFilterRules'`.
 4. Open `https://<node>.<tailnet>.ts.net` on your phone with Tailscale active.
 
-> **Notes:** `127.0.0.1:8080` remains loopback-only. If you share your tailnet with other users, consider also setting `WATCHDOG_ADMIN_TOKEN` (the UI provides an Unlock modal backed by `sessionStorage`). In the **Explain** modal on mobile, **Copy Markdown Prompt** and **Download .md** work over HTTPS, while **Launch in Omarchy Agent** (`openwrt-explain://`) is desktop-only.
+> **Notes:** `127.0.0.1:8080` remains loopback-only. If you share your tailnet with other users, consider also setting `WATCHDOG_ADMIN_TOKEN` (the UI shows a sign-in screen that sets an `HttpOnly` session cookie). In the **Explain** modal on mobile, **Copy Markdown Prompt** and **Download .md** work over HTTPS, while **Launch in Omarchy Agent** (`openwrt-explain://`) is desktop-only.
 
 ---
 
