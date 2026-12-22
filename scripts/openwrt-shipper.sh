@@ -178,6 +178,34 @@ collect_temp() {
   done
 }
 
+# Strictly passive sysfs reads for physical Ethernet ports (zero flash writes, no ethtool).
+collect_eth_ports() {
+  for _dir in /sys/class/net/eth* /sys/class/net/lan* /sys/class/net/wan*; do
+    [ -d "${_dir}" ] || continue
+    _iface="${_dir##*/}"
+    case "${_iface}" in
+      *.*) continue ;;
+    esac
+    _oper=""
+    _speed=""
+    _duplex=""
+    _carrier=""
+    if [ -r "${_dir}/operstate" ]; then
+      _oper="$(cat "${_dir}/operstate" 2>/dev/null || true)"
+    fi
+    if [ -r "${_dir}/speed" ]; then
+      _speed="$(cat "${_dir}/speed" 2>/dev/null || true)"
+    fi
+    if [ -r "${_dir}/duplex" ]; then
+      _duplex="$(cat "${_dir}/duplex" 2>/dev/null || true)"
+    fi
+    if [ -r "${_dir}/carrier" ]; then
+      _carrier="$(cat "${_dir}/carrier" 2>/dev/null || true)"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "${_iface}" "${_oper}" "${_speed}" "${_duplex}" "${_carrier}"
+  done
+}
+
 # Strictly passive connected-station reads only (NEVER active Wi-Fi scans).
 collect_wifi() {
   _has_iwinfo=0
@@ -221,6 +249,7 @@ build_telemetry_payload() {
   { if [ -r /proc/meminfo ]; then awk '/^(MemTotal|MemFree|MemAvailable|Buffers|Cached):/' /proc/meminfo 2>/dev/null || true; fi; } | write_json_field ',' 'meminfo_raw'
   collect_temp | write_json_field ',' 'temp_raw'
   { if [ -r /proc/net/dev ]; then cat /proc/net/dev 2>/dev/null || true; fi; } | write_json_field ',' 'net_dev_raw'
+  collect_eth_ports | write_json_field ',' 'eth_ports_raw'
   { if command -v ubus >/dev/null 2>&1; then ubus -t 3 call network.interface.wan status 2>/dev/null || true; fi; } | write_json_field ',' 'wan_status_raw'
   { if command -v ip >/dev/null 2>&1; then ip neigh show 2>/dev/null || true; fi; } | write_json_field ',' 'neighbors_raw'
   { if [ -r /tmp/hosts/odhcpd ]; then cat /tmp/hosts/odhcpd 2>/dev/null || true; fi; } | write_json_field ',' 'odhcpd_raw'

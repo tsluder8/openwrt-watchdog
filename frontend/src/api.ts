@@ -105,6 +105,25 @@ export interface RouterInterfaceStats {
   tx_bps: number | null;
   rx_bytes_sec: number | null;
   tx_bytes_sec: number | null;
+  rx_errors_delta?: number | null;
+  tx_errors_delta?: number | null;
+  rx_drops_delta?: number | null;
+  tx_drops_delta?: number | null;
+  errors_per_min?: number | null;
+  drops_per_min?: number | null;
+}
+
+export interface RouterEthPort {
+  name: string;
+  operstate: string;
+  speed_mbps: number | null;
+  duplex: string;
+  carrier: boolean | null;
+  link_up: boolean;
+  previous_max_speed_mbps: number | null;
+  degraded: boolean;
+  degraded_reasons: string[];
+  degraded_reason: string;
 }
 
 export type WanExposure = "public" | "cgnat" | "private" | "unknown";
@@ -131,6 +150,7 @@ export interface RouterSnapshot {
   wan_device: string;
   wan_uptime_seconds: number | null;
   interfaces: RouterInterfaceStats[];
+  eth_ports?: RouterEthPort[];
 }
 
 export interface RouterHistoryPoint {
@@ -227,6 +247,7 @@ export interface RouterReleaseStatus {
 export interface RouterStatusPayload {
   has_telemetry: boolean;
   latest: RouterSnapshot | null;
+  eth_ports?: RouterEthPort[];
   telemetry_age_seconds?: number | null;
   telemetry_stale?: boolean;
   history_24h: RouterHistoryPoint[];

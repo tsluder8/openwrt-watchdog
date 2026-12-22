@@ -1,4 +1,5 @@
 import type {
+  RouterEthPort,
   RouterReleaseStatus,
   RouterStatusPayload,
   WanExposure,
@@ -30,6 +31,76 @@ function formatRate(bps: number | null | undefined): string {
   if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(2)} Mbps`;
   if (bps >= 1_000) return `${(bps / 1_000).toFixed(1)} Kbps`;
   return `${Math.round(bps)} bps`;
+}
+
+function formatLinkSpeed(mbps: number | null | undefined): string {
+  if (mbps == null || !Number.isFinite(mbps) || mbps <= 0) return "Speed N/A";
+  if (mbps >= 1000) {
+    const gbps = mbps / 1000;
+    return `${Number.isInteger(gbps) ? gbps : gbps.toFixed(1)} Gbps`;
+  }
+  return `${Math.round(mbps)} Mbps`;
+}
+
+function formatPerMin(rate: number | null | undefined): string {
+  if (rate == null || !Number.isFinite(rate)) return "";
+  return `${rate >= 10 ? Math.round(rate) : rate.toFixed(1)}/m`;
+}
+
+function ethPortBadgeMeta(port: RouterEthPort): {
+  label: string;
+  cls: string;
+  cardCls: string;
+  dotCls: string;
+  hintCls: string;
+} {
+  if (!port.link_up) {
+    return {
+      label: port.operstate ? port.operstate.toUpperCase() : "DOWN",
+      cls: "bg-[var(--bg)] text-[var(--muted)] border-[var(--border)]",
+      cardCls: "bg-[var(--bg)]/60 border-[var(--border)]",
+      dotCls: "bg-[var(--muted)]/50",
+      hintCls: "text-[var(--muted)]",
+    };
+  }
+  if (port.degraded) {
+    const isSevere =
+      port.degraded_reasons.includes("half_duplex") ||
+      (port.speed_mbps != null && port.speed_mbps <= 10);
+    const speedPart = port.speed_mbps != null ? formatLinkSpeed(port.speed_mbps) : "";
+    let label = "Degraded";
+    if (port.degraded_reasons.includes("half_duplex")) {
+      label = speedPart ? `${speedPart} · Half-duplex` : "Half-duplex";
+    } else if (speedPart) {
+      label = `Degraded · ${speedPart}`;
+    }
+    return isSevere
+      ? {
+          label,
+          cls: "bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30",
+          cardCls: "bg-[var(--error)]/5 border-[var(--error)]/40",
+          dotCls: "bg-[var(--error)]",
+          hintCls: "text-[var(--error)]",
+        }
+      : {
+          label,
+          cls: "bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30",
+          cardCls: "bg-[var(--warning)]/5 border-[var(--warning)]/40",
+          dotCls: "bg-[var(--warning)]",
+          hintCls: "text-[var(--warning)]",
+        };
+  }
+  const speedLabel =
+    port.speed_mbps != null
+      ? `${formatLinkSpeed(port.speed_mbps)}${port.duplex === "full" ? " · Full" : ""}`
+      : "UP";
+  return {
+    label: speedLabel,
+    cls: "bg-[var(--success)]/15 text-[var(--success)] border-[var(--success)]/30",
+    cardCls: "bg-[var(--bg)]/60 border-[var(--border)]",
+    dotCls: "bg-[var(--success)]",
+    hintCls: "text-[var(--muted)]",
+  };
 }
 
 function formatBytes(bytes: number | null | undefined): string {
@@ -221,6 +292,16 @@ export function RouterHealthPanel({
   const wgPeers = routerStatus?.wireguard_peers ?? [];
   const wifiClients = wifi?.clients ?? [];
   const wifiEvents = wifi?.events ?? [];
+  const ethPorts = routerStatus?.eth_ports ?? latest?.eth_ports ?? [];
+  const ethPortByName = new Map(ethPorts.map((p) => [p.name, p]));
+  const degradedEthPorts = ethPorts.filter((p) => p.degraded);
+  const upEthPortsCount = ethPorts.filter((p) => p.link_up).length;
+  const risingErrorIfaceCount = (latest?.interfaces ?? []).filter(
+    (iface) => (iface.rx_errors_delta ?? 0) + (iface.tx_errors_delta ?? 0) > 0
+  ).length;
+  const risingDropIfaceCount = (latest?.interfaces ?? []).filter(
+    (iface) => (iface.rx_drops_delta ?? 0) + (iface.tx_drops_delta ?? 0) > 0
+  ).length;
 
   const memPct = latest?.mem_used_pct ?? null;
   const memBarColor =
@@ -434,11 +515,90 @@ export function RouterHealthPanel({
             </div>
           </div>
 
+          {/* Passive Ethernet Port Links */}
+          {ethPorts.length > 0 && (
+            <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-xs font-semibold">Ethernet Port Links</h3>
+                  {degradedEthPorts.length > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-medium border bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30">
+                      {degradedEthPorts.length}{" "}
+                      {degradedEthPorts.length === 1 ? "degraded link" : "degraded links"}
+                    </span>
+                  )}
+                </div>
+                <span className="text-xs text-[var(--muted)] mono">
+                  {upEthPortsCount}/{ethPorts.length} up
+                </span>
+              </div>
+              <div className="p-3.5 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-2.5">
+                {ethPorts.map((port) => {
+                  const meta = ethPortBadgeMeta(port);
+                  return (
+                    <div
+                      key={port.name}
+                      title={
+                        port.degraded_reason ||
+                        `${port.name}: ${port.operstate || "unknown"}${
+                          port.speed_mbps != null ? ` · ${formatLinkSpeed(port.speed_mbps)}` : ""
+                        }${port.duplex ? ` · ${port.duplex} duplex` : ""}`
+                      }
+                      className={`rounded-md border p-2.5 space-y-1.5 ${meta.cardCls}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className={`w-2 h-2 rounded-full shrink-0 ${meta.dotCls}`} />
+                          <span className="mono text-xs font-semibold truncate">{port.name}</span>
+                        </div>
+                        <span className="mono text-[10px] uppercase text-[var(--muted)] shrink-0">
+                          {port.link_up ? "UP" : port.operstate || "DOWN"}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`px-1.5 py-0.5 rounded-full text-[11px] font-medium mono border ${meta.cls}`}
+                        >
+                          {meta.label}
+                        </span>
+                      </div>
+                      {port.degraded && port.degraded_reason ? (
+                        <p className={`text-[11px] leading-snug ${meta.hintCls}`}>
+                          {port.degraded_reason}
+                        </p>
+                      ) : port.link_up ? (
+                        <p className="text-[11px] text-[var(--muted)] mono">
+                          {port.speed_mbps != null
+                            ? `${port.duplex && port.duplex !== "unknown" ? `${port.duplex} duplex` : "link active"}`
+                            : "Speed not reported"}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-[var(--muted)]">No link detected</p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Interface Throughput Table */}
           {latest!.interfaces && latest!.interfaces.length > 0 && (
             <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg overflow-hidden">
-              <div className="px-4 py-3 border-b border-[var(--border)] flex items-center justify-between">
-                <h3 className="text-xs font-semibold">Interface Throughput &amp; Counters</h3>
+              <div className="px-4 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xs font-semibold">Interface Throughput &amp; Counters</h3>
+                  {risingErrorIfaceCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-medium border bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30">
+                      Rising errors ({risingErrorIfaceCount})
+                    </span>
+                  )}
+                  {risingDropIfaceCount > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-medium border bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30">
+                      Rising drops ({risingDropIfaceCount})
+                    </span>
+                  )}
+                </div>
                 <span className="text-xs text-[var(--muted)] mono">
                   {latest!.interfaces.length} interfaces
                 </span>
@@ -457,14 +617,47 @@ export function RouterHealthPanel({
                   </thead>
                   <tbody className="divide-y divide-[var(--border)]/60">
                     {latest!.interfaces.map((iface) => {
-                      const errTotal =
-                        (iface.rx_errors || 0) +
-                        (iface.tx_errors || 0) +
-                        (iface.rx_drops || 0) +
-                        (iface.tx_drops || 0);
+                      const cumErrors = (iface.rx_errors || 0) + (iface.tx_errors || 0);
+                      const cumDrops = (iface.rx_drops || 0) + (iface.tx_drops || 0);
+                      const errDelta =
+                        iface.rx_errors_delta != null || iface.tx_errors_delta != null
+                          ? (iface.rx_errors_delta ?? 0) + (iface.tx_errors_delta ?? 0)
+                          : null;
+                      const dropDelta =
+                        iface.rx_drops_delta != null || iface.tx_drops_delta != null
+                          ? (iface.rx_drops_delta ?? 0) + (iface.tx_drops_delta ?? 0)
+                          : null;
+                      const hasRisingErrors = errDelta != null && errDelta > 0;
+                      const hasRisingDrops = dropDelta != null && dropDelta > 0;
+                      const matchedPort = ethPortByName.get(iface.name);
+                      const counterTooltip = [
+                        `RX err: ${iface.rx_errors || 0}${iface.rx_errors_delta != null ? ` (+${iface.rx_errors_delta})` : ""}`,
+                        `TX err: ${iface.tx_errors || 0}${iface.tx_errors_delta != null ? ` (+${iface.tx_errors_delta})` : ""}`,
+                        `RX drop: ${iface.rx_drops || 0}${iface.rx_drops_delta != null ? ` (+${iface.rx_drops_delta})` : ""}`,
+                        `TX drop: ${iface.tx_drops || 0}${iface.tx_drops_delta != null ? ` (+${iface.tx_drops_delta})` : ""}`,
+                      ].join(" · ");
+                      const rowCls = hasRisingErrors
+                        ? "bg-[var(--error)]/5 hover:bg-[var(--error)]/10"
+                        : hasRisingDrops
+                        ? "bg-[var(--warning)]/5 hover:bg-[var(--warning)]/10"
+                        : "hover:bg-[var(--bg)]/50";
                       return (
-                        <tr key={iface.name} className="hover:bg-[var(--bg)]/50">
-                          <td className="py-2.5 px-4 mono font-medium">{iface.name}</td>
+                        <tr key={iface.name} className={rowCls}>
+                          <td className="py-2.5 px-4 mono font-medium">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span>{iface.name}</span>
+                              {matchedPort?.degraded && (
+                                <span
+                                  title={matchedPort.degraded_reason}
+                                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium border ${
+                                    ethPortBadgeMeta(matchedPort).cls
+                                  }`}
+                                >
+                                  {ethPortBadgeMeta(matchedPort).label}
+                                </span>
+                              )}
+                            </div>
+                          </td>
                           <td className="py-2.5 px-4 text-right mono tabular-nums text-[var(--chart-cache)]">
                             {formatRate(iface.rx_bps)}
                           </td>
@@ -478,12 +671,40 @@ export function RouterHealthPanel({
                             {formatBytes(iface.tx_bytes)}
                           </td>
                           <td
-                            className={`py-2.5 px-4 text-right mono tabular-nums ${
-                              errTotal > 0 ? "text-[var(--error)] font-medium" : "text-[var(--muted)]"
-                            }`}
+                            title={counterTooltip}
+                            className="py-2.5 px-4 text-right mono tabular-nums"
                           >
-                            {(iface.rx_errors || 0) + (iface.tx_errors || 0)} err /{" "}
-                            {(iface.rx_drops || 0) + (iface.tx_drops || 0)} drop
+                            {(hasRisingErrors || hasRisingDrops) && (
+                              <div className="flex flex-wrap justify-end gap-1 mb-0.5">
+                                {hasRisingErrors && (
+                                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium border bg-[var(--error)]/15 text-[var(--error)] border-[var(--error)]/30">
+                                    +{errDelta} err
+                                    {iface.errors_per_min != null && iface.errors_per_min > 0
+                                      ? ` (${formatPerMin(iface.errors_per_min)})`
+                                      : ""}
+                                  </span>
+                                )}
+                                {hasRisingDrops && (
+                                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium border bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30">
+                                    +{dropDelta} drop
+                                    {iface.drops_per_min != null && iface.drops_per_min > 0
+                                      ? ` (${formatPerMin(iface.drops_per_min)})`
+                                      : ""}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            <div
+                              className={
+                                hasRisingErrors
+                                  ? "text-[var(--error)] font-medium"
+                                  : hasRisingDrops || cumErrors > 0
+                                  ? "text-[var(--warning)]"
+                                  : "text-[var(--muted)]"
+                              }
+                            >
+                              {cumErrors} err / {cumDrops} drop
+                            </div>
                           </td>
                         </tr>
                       );

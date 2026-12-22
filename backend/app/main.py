@@ -99,6 +99,7 @@ class TelemetryPayload(BaseModel):
     meminfo_raw: str | None = Field(default=None, max_length=32_768)
     temp_raw: str | None = Field(default=None, max_length=4096)
     net_dev_raw: str | None = Field(default=None, max_length=65_536)
+    eth_ports_raw: str | None = Field(default=None, max_length=32_768)
     wan_status_raw: str | None = Field(default=None, max_length=65_536)
     neighbors_raw: str | None = Field(default=None, max_length=262_144)
     odhcpd_raw: str | None = Field(default=None, max_length=131_072)
@@ -115,6 +116,7 @@ class TelemetryPayload(BaseModel):
     temp_c: float | None = None
     wan: dict[str, Any] | None = None
     interfaces: list[dict[str, Any]] | None = None
+    eth_ports: list[dict[str, Any]] | None = None
     neighbors: list[dict[str, Any]] | None = None
     wifi_clients: list[dict[str, Any]] | None = None
     wireguard_peers: list[dict[str, Any]] | None = None

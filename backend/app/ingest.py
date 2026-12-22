@@ -659,19 +659,188 @@ def _parse_net_dev(raw: str) -> list[dict[str, Any]]:
             interfaces.append(
                 {
                     "name": name[:32],
-                    "rx_bytes": int(cols[0]),
-                    "rx_packets": int(cols[1]),
-                    "rx_errors": int(cols[2]),
-                    "rx_drops": int(cols[3]),
-                    "tx_bytes": int(cols[8]),
-                    "tx_packets": int(cols[9]),
-                    "tx_errors": int(cols[10]),
-                    "tx_drops": int(cols[11]),
+                    "rx_bytes": max(0, int(cols[0])),
+                    "rx_packets": max(0, int(cols[1])),
+                    "rx_errors": max(0, int(cols[2])),
+                    "rx_drops": max(0, int(cols[3])),
+                    "tx_bytes": max(0, int(cols[8])),
+                    "tx_packets": max(0, int(cols[9])),
+                    "tx_errors": max(0, int(cols[10])),
+                    "tx_drops": max(0, int(cols[11])),
                 }
             )
         except ValueError:
             continue
     return interfaces
+
+
+def _normalize_interfaces(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name or name == "lo":
+            continue
+        try:
+            normalized.append(
+                {
+                    "name": name[:32],
+                    "rx_bytes": max(0, int(item.get("rx_bytes") or 0)),
+                    "rx_packets": max(0, int(item.get("rx_packets") or 0)),
+                    "rx_errors": max(0, int(item.get("rx_errors") or 0)),
+                    "rx_drops": max(0, int(item.get("rx_drops") or 0)),
+                    "tx_bytes": max(0, int(item.get("tx_bytes") or 0)),
+                    "tx_packets": max(0, int(item.get("tx_packets") or 0)),
+                    "tx_errors": max(0, int(item.get("tx_errors") or 0)),
+                    "tx_drops": max(0, int(item.get("tx_drops") or 0)),
+                }
+            )
+        except (TypeError, ValueError):
+            continue
+    return normalized
+
+
+_ETH_PORT_NAME_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,32}$")
+_VALID_OPERSTATES = {
+    "up",
+    "down",
+    "unknown",
+    "notpresent",
+    "lowerlayerdown",
+    "testing",
+    "dormant",
+}
+
+
+def _parse_eth_speed_mbps(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        speed = int(val)
+    else:
+        s = str(val).strip()
+        if not s or s == "-":
+            return None
+        try:
+            speed = int(float(s))
+        except ValueError:
+            return None
+    if speed <= 0 or speed in (65535, 4294967295) or speed > 400_000:
+        return None
+    return speed
+
+
+def _parse_eth_duplex(val: Any) -> str:
+    s = str(val or "").strip().lower()
+    if s in ("full", "half", "unknown"):
+        return s
+    return ""
+
+
+def _parse_eth_operstate(val: Any) -> str:
+    s = str(val or "").strip().lower()
+    if s in _VALID_OPERSTATES:
+        return s
+    return ""
+
+
+def _parse_eth_carrier(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+        return None
+    s = str(val or "").strip().lower()
+    if s in ("1", "true", "up", "yes"):
+        return True
+    if s in ("0", "false", "down", "no"):
+        return False
+    return None
+
+
+def _parse_eth_ports(
+    raw: str | None, structured: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Parse passive sysfs Ethernet port states (operstate, speed, duplex, carrier)."""
+    ports_by_name: dict[str, dict[str, Any]] = {}
+
+    for raw_line in (raw or "").splitlines():
+        line = raw_line.strip("\r\n")
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+
+        name = ""
+        oper_raw: Any = ""
+        speed_raw: Any = ""
+        duplex_raw: Any = ""
+        carrier_raw: Any = ""
+
+        if "\t" in line:
+            parts = line.split("\t")
+            name = parts[0].strip()
+            oper_raw = parts[1].strip() if len(parts) > 1 else ""
+            speed_raw = parts[2].strip() if len(parts) > 2 else ""
+            duplex_raw = parts[3].strip() if len(parts) > 3 else ""
+            carrier_raw = parts[4].strip() if len(parts) > 4 else ""
+        elif "=" in line:
+            kv: dict[str, str] = {}
+            tokens = line.split()
+            for idx, tok in enumerate(tokens):
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    kv[k.strip().lower()] = v.strip()
+                elif idx == 0:
+                    name = tok.strip()
+            if not name:
+                name = kv.get("name") or kv.get("iface") or ""
+            oper_raw = kv.get("operstate", kv.get("state", ""))
+            speed_raw = kv.get("speed_mbps", kv.get("speed", ""))
+            duplex_raw = kv.get("duplex", "")
+            carrier_raw = kv.get("carrier", "")
+        else:
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            name = parts[0].strip()
+            oper_raw = "" if parts[1] == "-" else parts[1]
+            speed_raw = "" if len(parts) < 3 or parts[2] == "-" else parts[2]
+            duplex_raw = "" if len(parts) < 4 or parts[3] == "-" else parts[3]
+            carrier_raw = "" if len(parts) < 5 or parts[4] == "-" else parts[4]
+
+        if not name or name == "lo" or not _ETH_PORT_NAME_RE.fullmatch(name):
+            continue
+        ports_by_name[name] = {
+            "name": name[:32],
+            "operstate": _parse_eth_operstate(oper_raw),
+            "speed_mbps": _parse_eth_speed_mbps(speed_raw),
+            "duplex": _parse_eth_duplex(duplex_raw),
+            "carrier": _parse_eth_carrier(carrier_raw),
+        }
+
+    if isinstance(structured, list):
+        for item in structured:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("iface") or "").strip()
+            if not name or name == "lo" or not _ETH_PORT_NAME_RE.fullmatch(name):
+                continue
+            ports_by_name[name] = {
+                "name": name[:32],
+                "operstate": _parse_eth_operstate(
+                    item.get("operstate", item.get("state"))
+                ),
+                "speed_mbps": _parse_eth_speed_mbps(
+                    item.get("speed_mbps", item.get("speed"))
+                ),
+                "duplex": _parse_eth_duplex(item.get("duplex")),
+                "carrier": _parse_eth_carrier(item.get("carrier")),
+            }
+
+    return list(ports_by_name.values())
 
 
 def _parse_wan_status(raw: str | dict[str, Any] | None) -> dict[str, Any]:
@@ -1162,9 +1331,13 @@ def ingest_router_telemetry(
     )
 
     interfaces = (
-        payload["interfaces"]
+        _normalize_interfaces(payload["interfaces"])
         if isinstance(payload.get("interfaces"), list)
         else _parse_net_dev(str(payload.get("net_dev_raw") or ""))
+    )
+    eth_ports = _parse_eth_ports(
+        payload.get("eth_ports_raw"),
+        payload.get("eth_ports"),
     )
     wan_info = _parse_wan_status(
         payload.get("wan") if payload.get("wan") is not None else payload.get("wan_status_raw")
@@ -1188,6 +1361,7 @@ def ingest_router_telemetry(
         wan_device=str(wan_info.get("wan_device") or ""),
         wan_uptime_seconds=wan_info.get("wan_uptime_seconds"),
         interfaces=interfaces,
+        eth_ports=eth_ports,
     )
 
     # Neighbor table & odhcpd IPv6 discovery
@@ -1269,6 +1443,7 @@ def ingest_router_telemetry(
     return {
         "snapshot_id": snapshot["id"],
         "interfaces": len(interfaces),
+        "eth_ports": len(eth_ports),
         "neighbors_processed": len(neighbors),
         "new_devices": new_devices,
         "wifi_clients": wifi_count,
