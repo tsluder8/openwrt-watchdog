@@ -227,7 +227,12 @@ def run_simulation(db: WatchdogDB) -> dict[str, Any]:
     syslog_stats = ingest_syslog_lines(db, lines, timestamp=ts)
 
     # 7. Passive OpenWrt router telemetry (2 snapshots 60s apart so throughput deltas render immediately)
+    handshake_epoch_prev = int((now - timedelta(seconds=155)).timestamp())
     handshake_epoch = int((now - timedelta(seconds=95)).timestamp())
+    sample_wg_raw_prev = (
+        "wg0\tREDACTED_PRIV\tPUBKEY_ROUTER\t51820\toff\n"
+        f"wg0\tPeerKeyThinkPadMobile1234567890abcdef=\t(none)\t198.51.100.77:51820\t10.14.0.2/32\t{handshake_epoch_prev}\t420000000\t185000000\t25\n"
+    )
     sample_wg_raw = (
         "wg0\tREDACTED_PRIV\tPUBKEY_ROUTER\t51820\toff\n"
         f"wg0\tPeerKeyThinkPadMobile1234567890abcdef=\t(none)\t198.51.100.77:51820\t10.14.0.2/32\t{handshake_epoch}\t424800000\t187100000\t25\n"
@@ -243,6 +248,7 @@ def run_simulation(db: WatchdogDB) -> dict[str, Any]:
             "temp_raw": "48400",
             "net_dev_raw": SAMPLE_NET_DEV_PREV,
             "wan_status_raw": SAMPLE_WAN_STATUS,
+            "wireguard_raw": sample_wg_raw_prev,
         },
         timestamp=ts_prev,
     )

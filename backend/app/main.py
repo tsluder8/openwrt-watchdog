@@ -981,6 +981,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status["release_status"] = app.state.release_checker.check(openwrt_version)
         return status
 
+    @app.get("/api/wireguard/history", dependencies=[Depends(_guard_admin)])
+    def wireguard_history(
+        range: str = Query(default="7d", pattern="^(24h|7d|30d)$"),
+        iface: str | None = Query(default=None, max_length=32),
+        peer_key: str | None = Query(default=None, max_length=64),
+    ) -> dict[str, Any]:
+        return db.get_wireguard_history(
+            range_key=range,
+            iface=iface,
+            peer_key=peer_key,
+        )
+
     @app.get("/api/wifi", dependencies=[Depends(_guard_admin)])
     def wifi_status() -> dict[str, Any]:
         return db.list_wifi_status()

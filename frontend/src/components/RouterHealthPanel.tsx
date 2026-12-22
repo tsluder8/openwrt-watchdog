@@ -824,46 +824,110 @@ export function RouterHealthPanel({
       {/* WireGuard Peers Table (only when peers exist) */}
       {wgPeers.length > 0 && (
         <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-[var(--border)] flex items-center justify-between">
-            <h3 className="text-xs font-semibold">WireGuard Peers</h3>
-            <span className="text-xs text-[var(--muted)] mono">{wgPeers.length} peers</span>
+          <div className="px-4 py-3 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold">WireGuard Peers</h3>
+              <p className="text-[11px] text-[var(--muted)]">
+                Persisted{" "}
+                <span className="text-[var(--chart-cache)]">RX</span> /{" "}
+                <span className="text-[var(--chart-fwd)]">TX</span> transfer totals accumulate
+                across router reboots and peer reloads
+              </p>
+            </div>
+            <span className="text-xs text-[var(--muted)] mono">
+              {wgPeers.length} {wgPeers.length === 1 ? "peer" : "peers"}
+            </span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-                  <th className="py-2 px-4 font-medium">Interface</th>
-                  <th className="py-2 px-4 font-medium">Peer Public Key</th>
-                  <th className="py-2 px-4 font-medium">Endpoint</th>
-                  <th className="py-2 px-4 font-medium">Allowed IPs</th>
-                  <th className="py-2 px-4 font-medium">Last Handshake</th>
-                  <th className="py-2 px-4 font-medium text-right">RX / TX</th>
+                  <th className="py-2 px-3 font-medium">Interface</th>
+                  <th className="py-2 px-3 font-medium">Peer / Allowed IPs</th>
+                  <th className="py-2 px-3 font-medium">Endpoint</th>
+                  <th className="py-2 px-3 font-medium">Last Handshake</th>
+                  <th
+                    className="py-2 px-3 font-medium text-right whitespace-nowrap"
+                    title="Persisted RX / TX bytes accumulated over the last 24 hours"
+                  >
+                    24h (RX / TX)
+                  </th>
+                  <th
+                    className="py-2 px-3 font-medium text-right whitespace-nowrap"
+                    title="Persisted RX / TX bytes accumulated over the last 7 days"
+                  >
+                    7d (RX / TX)
+                  </th>
+                  <th
+                    className="py-2 px-3 font-medium text-right whitespace-nowrap"
+                    title="Persisted RX / TX bytes accumulated over the last 30 days"
+                  >
+                    30d (RX / TX)
+                  </th>
+                  <th
+                    className="py-2 px-3 font-medium text-right whitespace-nowrap"
+                    title="Current router session counters since last reboot or peer reload"
+                  >
+                    Session
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border)]/60">
                 {wgPeers.map((p) => (
                   <tr key={`${p.iface}-${p.peer_key}`} className="hover:bg-[var(--bg)]/50">
-                    <td className="py-2.5 px-4 mono font-medium">{p.iface}</td>
-                    <td className="py-2.5 px-4 mono text-[var(--muted)]" title={p.peer_key}>
-                      {p.peer_key.length > 18
-                        ? `${p.peer_key.slice(0, 10)}…${p.peer_key.slice(-6)}`
-                        : p.peer_key}
+                    <td className="py-2.5 px-3 mono font-medium whitespace-nowrap">
+                      {p.iface}
                     </td>
-                    <td className="py-2.5 px-4 mono">{p.endpoint || "-"}</td>
-                    <td className="py-2.5 px-4 mono text-[var(--muted)]">
-                      {p.allowed_ips || "-"}
+                    <td className="py-2.5 px-3">
+                      <div className="mono text-[var(--fg)]" title={p.peer_key}>
+                        {p.peer_key.length > 18
+                          ? `${p.peer_key.slice(0, 10)}…${p.peer_key.slice(-6)}`
+                          : p.peer_key}
+                      </div>
+                      {p.allowed_ips && (
+                        <div className="mono text-[11px] text-[var(--muted)]">
+                          {p.allowed_ips}
+                        </div>
+                      )}
                     </td>
-                    <td className="py-2.5 px-4 mono">
+                    <td className="py-2.5 px-3 mono whitespace-nowrap">
+                      {p.endpoint || "-"}
+                    </td>
+                    <td className="py-2.5 px-3 mono whitespace-nowrap">
                       {formatHandshakeAge(p.latest_handshake)}
                     </td>
-                    <td className="py-2.5 px-4 text-right mono tabular-nums whitespace-nowrap">
+                    <td className="py-2.5 px-3 text-right mono tabular-nums whitespace-nowrap">
                       <span className="text-[var(--chart-cache)]">
-                        {formatBytes(p.rx_bytes)}
+                        {formatBytes(p.rx_24h ?? 0)}
                       </span>{" "}
                       /{" "}
                       <span className="text-[var(--chart-fwd)]">
-                        {formatBytes(p.tx_bytes)}
+                        {formatBytes(p.tx_24h ?? 0)}
                       </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-right mono tabular-nums whitespace-nowrap">
+                      <span className="text-[var(--chart-cache)]">
+                        {formatBytes(p.rx_7d ?? 0)}
+                      </span>{" "}
+                      /{" "}
+                      <span className="text-[var(--chart-fwd)]">
+                        {formatBytes(p.tx_7d ?? 0)}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 text-right mono tabular-nums whitespace-nowrap">
+                      <span className="text-[var(--chart-cache)]">
+                        {formatBytes(p.rx_30d ?? 0)}
+                      </span>{" "}
+                      /{" "}
+                      <span className="text-[var(--chart-fwd)]">
+                        {formatBytes(p.tx_30d ?? 0)}
+                      </span>
+                    </td>
+                    <td
+                      className="py-2.5 px-3 text-right mono tabular-nums whitespace-nowrap text-[var(--muted)]"
+                      title="Current router session counter (resets on reboot or peer reload)"
+                    >
+                      {formatBytes(p.rx_bytes)} / {formatBytes(p.tx_bytes)}
                     </td>
                   </tr>
                 ))}

@@ -151,6 +151,29 @@ export interface WireGuardPeer {
   rx_bytes: number;
   tx_bytes: number;
   updated_at: string;
+  rx_24h?: number;
+  tx_24h?: number;
+  rx_7d?: number;
+  tx_7d?: number;
+  rx_30d?: number;
+  tx_30d?: number;
+}
+
+export interface WireGuardHistoryPoint {
+  bucket: string;
+  d_rx: number;
+  d_tx: number;
+  resets: number;
+}
+
+export interface WireGuardPeerHistory extends WireGuardPeer {
+  active: boolean;
+  series: WireGuardHistoryPoint[];
+}
+
+export interface WireGuardHistoryPayload {
+  range: "24h" | "7d" | "30d";
+  peers: WireGuardPeerHistory[];
 }
 
 export interface WanProbeTarget {
@@ -520,6 +543,8 @@ export const api = {
   getAnalytics: (range: "1h" | "24h" | "7d") =>
     fetchJson<AnalyticsPayload>(`/api/analytics?range=${range}`),
   getRouterStatus: () => fetchJson<RouterStatusPayload>("/api/router/status"),
+  getWireGuardHistory: (range: "24h" | "7d" | "30d" = "7d") =>
+    fetchJson<WireGuardHistoryPayload>(`/api/wireguard/history?range=${range}`),
   getWifi: () => fetchJson<WifiStatusPayload>("/api/wifi"),
   getAlerts: (status = "open", severity = "all") =>
     fetchJson<AlertItem[]>(`/api/alerts?status=${status}&severity=${severity}`),

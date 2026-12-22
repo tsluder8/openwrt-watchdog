@@ -135,7 +135,7 @@ Parsed `hostapd` syslog events received over UDP `:5514` (pruned by `WATCHDOG_RE
 | `raw_line` | TEXT | Original `hostapd` syslog line |
 
 ### `wireguard_peers`
-Latest WireGuard peer state keyed by composite primary key `(iface, peer_key)` (populated passively from `wg show all dump` with preshared keys redacted on the router before transmission).
+Latest WireGuard peer state keyed by composite primary key `(iface, peer_key)` (populated passively from `wg show all dump` with private keys and preshared keys never stored). `/api/router/status` enriches each peer entry with persisted windowed transfer totals (`rx_24h`, `tx_24h`, `rx_7d`, `tx_7d`, `rx_30d`, `tx_30d`) computed across `wireguard_series_raw` and `wireguard_series_daily`; `GET /api/wireguard/history?range=24h|7d|30d` also returns per-peer time-bucketed delta series.
 | Column | Type | Description |
 |---|---|---|
 | `iface` | TEXT PK | WireGuard interface name (e.g., `wg0`) |
@@ -143,8 +143,32 @@ Latest WireGuard peer state keyed by composite primary key `(iface, peer_key)` (
 | `endpoint` | TEXT | Last observed remote `ip:port` endpoint (or empty) |
 | `allowed_ips` | TEXT | Comma-separated allowed CIDRs |
 | `latest_handshake` | INTEGER | Unix epoch seconds of latest handshake (`0` if none) |
-| `rx_bytes` / `tx_bytes` | INTEGER | Cumulative peer RX/TX bytes |
+| `rx_bytes` / `tx_bytes` | INTEGER | Current router session cumulative peer RX/TX bytes (resets on reboot/reload) |
 | `updated_at` | TEXT | ISO-8601 UTC timestamp of latest snapshot |
+
+### `wireguard_series_raw`
+Per-sample positive WireGuard transfer deltas (`d_rx`, `d_tx`) keyed by `(iface, peer_key)` and retained for **7 days** (pruned in `prune_old_records()`). On the first observation of a peer with no prior counter in `wireguard_peers` or `wireguard_series_raw`, a baseline row (`d_rx=0, d_tx=0`) is recorded so existing lifetime counters are not attributed as a sudden spike. On subsequent samples, monotonic increases record `d = new - prev`; counter drops (`new < prev`, e.g. router reboot or peer/interface reload) record `d = new` with `reset_detected = 1`. Idle zero-delta samples are omitted after baseline initialization.
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment ID |
+| `timestamp` | TEXT | ISO-8601 UTC sample timestamp |
+| `iface` | TEXT | WireGuard interface name (e.g., `wg0`) |
+| `peer_key` | TEXT | Peer public key |
+| `rx_bytes` / `tx_bytes` | INTEGER | Raw observed peer counters at this sample |
+| `d_rx` / `d_tx` | INTEGER | Non-negative RX/TX byte deltas since previous sample |
+| `reset_detected` | INTEGER | `1` if either counter dropped (`new < prev`), else `0` |
+
+### `wireguard_series_daily`
+UTC-day WireGuard transfer rollups keyed by `(day, iface, peer_key)` and retained for **90 days** (`max(retention_days, 90)`, pruned in `prune_old_records()`). Updated atomically alongside `wireguard_series_raw` so 30-day totals stay accurate after raw samples older than 7 days are pruned.
+| Column | Type | Description |
+|---|---|---|
+| `day` | TEXT PK | UTC date string (`YYYY-MM-DD`) |
+| `iface` | TEXT PK | WireGuard interface name (e.g., `wg0`) |
+| `peer_key` | TEXT PK | Peer public key |
+| `d_rx` / `d_tx` | INTEGER | Accumulated non-negative RX/TX bytes for that UTC day |
+| `sample_count` | INTEGER | Number of non-idle/reset samples folded into this day |
+| `reset_count` | INTEGER | Number of counter resets detected on this UTC day |
+| `updated_at` | TEXT | ISO-8601 UTC timestamp of latest rollup update |
 
 ### `wan_probes`
 Host-side (ThinkPad) TCP connect WAN reachability and latency probes from `backend/app/wan_probe.py` (pruned by `WATCHDOG_RETENTION_DAYS`).
@@ -288,11 +312,19 @@ SELECT timestamp, iface, mac, event_type, detail
 FROM wifi_events
 ORDER BY timestamp DESC LIMIT 30;
 
--- WireGuard peer status and transfer totals
+-- WireGuard peer status and current session transfer counters
 SELECT iface, substr(peer_key, 1, 12) AS peer_prefix, endpoint, allowed_ips,
        datetime(latest_handshake, 'unixepoch') AS handshake_utc, rx_bytes, tx_bytes, updated_at
 FROM wireguard_peers
 ORDER BY latest_handshake DESC;
+
+-- Persisted WireGuard per-peer transfer totals over the last 30 days (daily rollups)
+SELECT iface, substr(peer_key, 1, 12) AS peer_prefix,
+       SUM(d_rx) AS rx_30d, SUM(d_tx) AS tx_30d, SUM(reset_count) AS resets
+FROM wireguard_series_daily
+WHERE day >= date('now', '-30 days')
+GROUP BY iface, peer_key
+ORDER BY (rx_30d + tx_30d) DESC;
 
 -- Global DNS analytics: top queried domains (24h)
 SELECT domain, domain_tag, COUNT(*) AS queries, COUNT(DISTINCT COALESCE(client_mac, client_ip)) AS clients
