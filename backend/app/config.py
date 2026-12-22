@@ -29,6 +29,7 @@ class Settings:
     enable_wan_probe: bool = False
     wan_probe_interval_seconds: int = 60
     wan_probe_targets: tuple[str, ...] = ("1.1.1.1:53", "9.9.9.9:53")
+    syslog_tz: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -97,4 +98,5 @@ class Settings:
             enable_wan_probe=os.environ.get("WATCHDOG_ENABLE_WAN_PROBE", "1") == "1",
             wan_probe_interval_seconds=wan_probe_interval,
             wan_probe_targets=wan_probe_targets,
+            syslog_tz=os.environ.get("WATCHDOG_SYSLOG_TZ", "").strip(),
         )

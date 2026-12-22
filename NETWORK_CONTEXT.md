@@ -173,7 +173,7 @@ Thresholds below show built-in defaults; all numeric thresholds (plus webhook UR
 2. **`suspicious_domain` (`suspicious`)**: High-risk/uncommon TLD (`.ru`, `.su`, `.tk`, `.top`, `.xyz`, `.pw`, `.cc`, `.gq`, `.ml`, `.cf`, `.ga`, `.zip`, `.mov`) or high-entropy DGA-like label (longest non-TLD label ≥ 18 chars & Shannon entropy ≥ 3.8, or total FQDN ≥ 65 chars).
    - **CDN & reverse-DNS high-entropy exemptions (`backend/app/enrichment.py`):** Reverse-DNS (`in-addr.arpa`, `ip6.arpa`), local/mDNS/DNS-SD (`.local`, `home.arpa`, `_dns-sd`, `._tcp`, `._udp`), and known CDN/cloud suffixes (`cloudfront.net`, `akamaiedge.net`, `akamaihd.net`, `akadns.net`, `amazonaws.com`, `googleusercontent.com`, `gstatic.com`, `azureedge.net`, `fastly.net`, `fbcdn.net`, `apple-dns.net`, `icloud-content.com`, `mzstatic.com`, `cdninstagram.com`, `nflxvideo.net`, `googlevideo.com`, `edgekey.net`, `edgesuite.net`, `cloudflare.net`) are exempt from high-entropy flagging to prevent false positives.
 3. **`new_domain_burst` (`worth_a_look` / `suspicious`)**: ≥ 10 newly seen domains in 10 minutes (`worth_a_look`), ≥ 25 = `suspicious` (`new_domain_burst_threshold`, `new_domain_burst_suspicious`).
-4. **`query_spike` (`worth_a_look`)**: Rolling 7-day per-device baseline — `max(60, int(4.0 × rolling_5m_avg))` queries in 5 minutes (`query_spike_floor`, `query_spike_multiplier`).
+4. **`query_spike` (`worth_a_look`)**: Rolling 7-day per-device baseline — `max(60, int(4.0 × rolling_5m_avg))` queries in 5 minutes (`query_spike_floor`, `query_spike_multiplier`), where `rolling_5m_avg` divides only by collector-active 5-minute buckets before the current window (ignoring ThinkPad sleep/offline gaps).
 5. **`nxdomain_burst` (`worth_a_look`)**: ≥ 15 `NXDOMAIN` replies for a client in 10 minutes (`nxdomain_burst_threshold`).
 6. **`servfail_spike` (`suspicious`)**: ≥ 10 global `SERVFAIL` replies in 5 minutes (`servfail_spike_threshold`; indicates upstream resolver or WAN issue).
 7. **`doh_canary` (`worth_a_look`)**: Client queried DoH / Private Relay canary domains (`use-application-dns.net`, `mask.icloud.com`, `mask-h2.icloud.com`, `dns.google`, `dns.quad9.net`, `cloudflare-dns.com`, `mozilla.cloudflare-dns.com`, `doh.opendns.com`).
@@ -182,7 +182,15 @@ Thresholds below show built-in defaults; all numeric thresholds (plus webhook UR
 
 ---
 
-## 4. Read-Only Investigation Queries
+## 4. Offline Host Behavior & Data Gaps
+
+- **Fire-and-forget UDP logging:** OpenWrt `logread` streams `dnsmasq` and `hostapd` logs over UDP `:5514` (`log_proto='udp'`) and resumes automatically when the ThinkPad wakes or rejoins the LAN. Logs and telemetry during host downtime are dropped (not buffered/replayed).
+- **Timeline & telemetry gap markers:** `/api/timeline` includes `collector_online` per bucket (true when any `dns_queries`, `router_snapshots`, or `wan_probes` row exists in that window), and `/api/router/status` exposes `telemetry_age_seconds` / `telemetry_stale` (`> 600s`) while omitting instantaneous `rx_bps`/`tx_bps` when consecutive snapshots are more than 10 minutes apart.
+- **Syslog timestamps:** `ingest_syslog_lines()` parses RFC 5424/ISO-8601 timestamps with explicit timezone offsets into UTC; RFC 3164 timestamps are parsed only when `WATCHDOG_SYSLOG_TZ` is configured (otherwise collector UTC ingest time is used).
+
+---
+
+## 5. Read-Only Investigation Queries
 
 Always open read-only so you never lock the live collector:
 ```bash

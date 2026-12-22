@@ -650,38 +650,101 @@ class WatchdogDB:
             return int(row["cnt"]) if row else 0
 
     def get_device_baseline_5m(
-        self, *, client_mac: str | None, client_ip: str, since_iso: str
+        self,
+        *,
+        client_mac: str | None,
+        client_ip: str,
+        since_iso: str,
+        before_iso: str | None = None,
     ) -> float:
-        """Average 5-minute query rate over the historical window for rolling baseline."""
+        """Average 5-minute query rate over collector-active 5m buckets in the window.
+
+        Dividing by active collection buckets (instead of raw wall-clock span)
+        prevents ThinkPad sleep/offline periods from artificially depressing
+        per-device baselines and triggering false ``query_spike`` alerts. Passing
+        ``before_iso`` excludes the in-progress spike window from its own baseline.
+        """
+        upper_clause = " AND timestamp < ?" if before_iso else ""
+        upper_params: tuple[Any, ...] = (before_iso,) if before_iso else ()
         with self._lock:
             if client_mac:
                 row = self._conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) AS cnt, MIN(timestamp) AS first_ts, MAX(timestamp) AS last_ts
                     FROM dns_queries
-                    WHERE action = 'query' AND (client_mac = ? OR client_ip = ?) AND timestamp >= ?
+                    WHERE action = 'query' AND (client_mac = ? OR client_ip = ?) AND timestamp >= ?{upper_clause}
                     """,
-                    (client_mac, client_ip, since_iso),
+                    (client_mac, client_ip, since_iso, *upper_params),
                 ).fetchone()
             else:
                 row = self._conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) AS cnt, MIN(timestamp) AS first_ts, MAX(timestamp) AS last_ts
                     FROM dns_queries
-                    WHERE action = 'query' AND client_ip = ? AND timestamp >= ?
+                    WHERE action = 'query' AND client_ip = ? AND timestamp >= ?{upper_clause}
                     """,
-                    (client_ip, since_iso),
+                    (client_ip, since_iso, *upper_params),
                 ).fetchone()
             if not row or not row["first_ts"] or not row["last_ts"]:
                 return 0.0
+            first_ts = str(row["first_ts"])
+            last_ts = str(row["last_ts"])
+            active_row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS active_buckets FROM (
+                    SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket
+                    FROM dns_queries
+                    WHERE timestamp >= ? AND timestamp <= ?
+                      AND strftime('%s', timestamp) IS NOT NULL
+                    UNION
+                    SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket
+                    FROM router_snapshots
+                    WHERE timestamp >= ? AND timestamp <= ?
+                      AND strftime('%s', timestamp) IS NOT NULL
+                )
+                """,
+                (first_ts, last_ts, first_ts, last_ts),
+            ).fetchone()
+            active_buckets = int(active_row["active_buckets"] or 0) if active_row else 0
+            if active_buckets > 0:
+                return float(row["cnt"]) / float(active_buckets)
             try:
-                t0 = datetime.fromisoformat(row["first_ts"])
-                t1 = datetime.fromisoformat(row["last_ts"])
+                t0 = datetime.fromisoformat(first_ts)
+                t1 = datetime.fromisoformat(last_ts)
                 span_minutes = max((t1 - t0).total_seconds() / 60.0, 5.0)
             except ValueError:
                 return 0.0
             buckets = max(span_minutes / 5.0, 1.0)
             return float(row["cnt"]) / buckets
+
+    def get_last_activity_timestamps(self) -> dict[str, str | None]:
+        """Return latest stored timestamps for syslog, DHCP leases, and router telemetry."""
+        with self._lock:
+            dns_ts = self._conn.execute(
+                "SELECT MAX(timestamp) AS ts FROM dns_queries"
+            ).fetchone()["ts"]
+            wifi_ts = self._conn.execute(
+                "SELECT MAX(timestamp) AS ts FROM wifi_events"
+            ).fetchone()["ts"]
+            last_syslog = max(
+                (t for t in (dns_ts, wifi_ts) if t),
+                default=None,
+            )
+            lease_ts = self._conn.execute(
+                "SELECT MAX(last_seen) AS ts FROM devices WHERE discovery_source = 'dhcp'"
+            ).fetchone()["ts"]
+            if not lease_ts:
+                lease_ts = self._conn.execute(
+                    "SELECT MAX(last_seen) AS ts FROM devices"
+                ).fetchone()["ts"]
+            tele_ts = self._conn.execute(
+                "SELECT MAX(timestamp) AS ts FROM router_snapshots"
+            ).fetchone()["ts"]
+        return {
+            "last_syslog_at": str(last_syslog) if last_syslog else None,
+            "last_lease_sync_at": str(lease_ts) if lease_ts else None,
+            "last_telemetry_at": str(tele_ts) if tele_ts else None,
+        }
 
     def get_recent_new_domains(self, client_key: str, since_iso: str) -> list[str]:
         with self._lock:
@@ -1477,6 +1540,7 @@ class WatchdogDB:
                     "cached": 0,
                     "blocked": 0,
                     "error": 0,
+                    "collector_online": False,
                 }
             )
 
@@ -1525,13 +1589,37 @@ class WatchdogDB:
                             WHEN LOWER(action) = 'query' THEN 1
                             ELSE 0
                         END
-                    ) AS query_cnt
+                    ) AS query_cnt,
+                    COUNT(*) AS total_cnt
                 FROM dns_queries
                 WHERE timestamp >= ?
                   AND strftime('%s', timestamp) IS NOT NULL
                 GROUP BY bucket_idx
                 """,
                 (start_epoch, bucket_secs, start.isoformat()),
+            ).fetchall()
+            online_rows = self._conn.execute(
+                """
+                SELECT DISTINCT bucket_idx FROM (
+                    SELECT CAST((CAST(strftime('%s', timestamp) AS REAL) - ?) / ? AS INTEGER) AS bucket_idx
+                    FROM router_snapshots
+                    WHERE timestamp >= ?
+                      AND strftime('%s', timestamp) IS NOT NULL
+                    UNION
+                    SELECT CAST((CAST(strftime('%s', timestamp) AS REAL) - ?) / ? AS INTEGER) AS bucket_idx
+                    FROM wan_probes
+                    WHERE timestamp >= ?
+                      AND strftime('%s', timestamp) IS NOT NULL
+                )
+                """,
+                (
+                    start_epoch,
+                    bucket_secs,
+                    start.isoformat(),
+                    start_epoch,
+                    bucket_secs,
+                    start.isoformat(),
+                ),
             ).fetchall()
 
         for r in rows:
@@ -1544,6 +1632,15 @@ class WatchdogDB:
             buckets[idx]["cached"] += int(r["cached_cnt"] or 0)
             buckets[idx]["forwarded"] += int(r["forwarded_cnt"] or 0)
             query_only_counts[idx] += int(r["query_cnt"] or 0)
+            if int(r["total_cnt"] or 0) > 0:
+                buckets[idx]["collector_online"] = True
+
+        for r in online_rows:
+            raw_idx = r["bucket_idx"]
+            if raw_idx is None or int(raw_idx) < 0:
+                continue
+            idx = min(int(raw_idx), bucket_count - 1)
+            buckets[idx]["collector_online"] = True
 
         # Fallback for standard (non-extra) syslog where only `query` lines arrive
         for idx, bucket in enumerate(buckets):
@@ -2023,6 +2120,7 @@ class WatchdogDB:
                         prev_ifaces[name] = item
 
             enriched_ifaces: list[dict[str, Any]] = []
+            max_rate_gap_sec = 600.0
             for item in latest.get("interfaces", []):
                 entry = dict(item)
                 name = str(entry.get("name") or "")
@@ -2030,7 +2128,7 @@ class WatchdogDB:
                 tx_bps: float | None = None
                 rx_bytes_sec: float | None = None
                 tx_bytes_sec: float | None = None
-                if dt_sec > 0.0 and name in prev_ifaces:
+                if 0.0 < dt_sec <= max_rate_gap_sec and name in prev_ifaces:
                     p = prev_ifaces[name]
                     rx_delta = int(entry.get("rx_bytes", 0)) - int(p.get("rx_bytes", 0))
                     tx_delta = int(entry.get("tx_bytes", 0)) - int(p.get("tx_bytes", 0))
@@ -2072,9 +2170,21 @@ class WatchdogDB:
                 }
             )
 
+        telemetry_age_seconds: int | None = None
+        telemetry_stale = False
+        if latest is not None:
+            latest_dt = _parse_iso_dt(latest.get("timestamp"))
+            if latest_dt is not None:
+                telemetry_age_seconds = max(
+                    0, int((utc_now() - latest_dt).total_seconds())
+                )
+                telemetry_stale = telemetry_age_seconds > 600
+
         return {
             "has_telemetry": latest is not None,
             "latest": latest,
+            "telemetry_age_seconds": telemetry_age_seconds,
+            "telemetry_stale": telemetry_stale,
             "history_24h": history,
             "wireguard_peers": [dict(r) for r in wg_rows],
             "wan_probes": self.get_wan_probe_summary(hours=24),

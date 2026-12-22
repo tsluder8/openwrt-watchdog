@@ -17,6 +17,11 @@ export function TimelineChart({
     ...buckets.map((b) => b.forwarded + b.cached + b.blocked + b.error),
     1
   );
+  const hasOfflineBuckets = buckets.some(
+    (b) =>
+      b.collector_online === false &&
+      b.forwarded + b.cached + b.blocked + b.error === 0
+  );
 
   return (
     <section className="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 space-y-3">
@@ -42,6 +47,12 @@ export function TimelineChart({
               <span className="w-2 h-2 rounded-sm bg-[var(--chart-err)]" />
               NXDOMAIN / Err
             </span>
+            {hasOfflineBuckets && (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-sm border border-dashed border-[var(--muted)]/70" />
+                Offline / No data
+              </span>
+            )}
           </div>
         </div>
         <div className="flex items-center gap-1">
@@ -64,7 +75,12 @@ export function TimelineChart({
       <div className="grid grid-cols-12 gap-1.5 items-end h-24 pt-2">
         {buckets.map((b, i) => {
           const total = b.forwarded + b.cached + b.blocked + b.error;
-          const hPct = total === 0 ? 4 : Math.max(Math.round((total / maxTotal) * 100), 10);
+          const isOffline = b.collector_online === false && total === 0;
+          const hPct = isOffline
+            ? 24
+            : total === 0
+            ? 4
+            : Math.max(Math.round((total / maxTotal) * 100), 10);
           const denom = Math.max(total, 1);
           const errP = Math.round((b.error / denom) * 100);
           const blkP = Math.round((b.blocked / denom) * 100);
@@ -74,11 +90,19 @@ export function TimelineChart({
             <button
               key={`${b.label}-${i}`}
               onClick={() => onSelectBucket(b)}
-              title={`${b.label}: ${total} events (${b.error} err, ${b.blocked} blocked, ${b.cached} cached)`}
+              title={
+                isOffline
+                  ? `${b.label}: No telemetry collected (host offline or collector stopped)`
+                  : `${b.label}: ${total} events (${b.error} err, ${b.blocked} blocked, ${b.cached} cached)`
+              }
               className="group h-full flex flex-col justify-end items-center cursor-pointer focus:outline-none"
             >
               <div
-                className="w-full rounded-t overflow-hidden flex flex-col justify-end group-hover:ring-1 group-hover:ring-[var(--primary)] transition bg-[var(--border)]/40"
+                className={`w-full rounded-t overflow-hidden flex flex-col justify-end group-hover:ring-1 group-hover:ring-[var(--primary)] transition ${
+                  isOffline
+                    ? "border border-dashed border-[var(--muted)]/45 bg-[var(--bg)]/60"
+                    : "bg-[var(--border)]/40"
+                }`}
                 style={{ height: `${hPct}%` }}
               >
                 {total > 0 && (

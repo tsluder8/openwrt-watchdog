@@ -9,6 +9,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.db import WatchdogDB, utc_now, utc_now_iso
 from app.enrichment import analyze_domain, infer_default_category, lookup_oui_vendor
@@ -55,6 +56,117 @@ HOSTAPD_WPA_FAIL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# RFC 5424 / ISO-8601 syslog prefix with explicit timezone (e.g. `<30>1 2026-12-22T06:49:30Z ...`
+# or `<30>2026-12-22T23:49:30-07:00 ...`)
+SYSLOG_ISO_TS_RE = re.compile(
+    r"^(?:<\d{1,3}>)?(?:\d+\s+)?(?P<ts>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b"
+)
+
+# RFC 3164 syslog prefix without year/timezone (e.g. `<30>Dec 21 23:49:30 main ...`)
+SYSLOG_RFC3164_TS_RE = re.compile(
+    r"^(?:<\d{1,3}>)?(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(?P<day>\d{1,2})\s+(?P<hms>\d{2}:\d{2}:\d{2})\b"
+)
+
+_MONTH_MAP = {
+    "Jan": 1,
+    "Feb": 2,
+    "Mar": 3,
+    "Apr": 4,
+    "May": 5,
+    "Jun": 6,
+    "Jul": 7,
+    "Aug": 8,
+    "Sep": 9,
+    "Oct": 10,
+    "Nov": 11,
+    "Dec": 12,
+}
+
+
+def parse_syslog_timestamp(
+    line: str,
+    *,
+    syslog_tz: str = "",
+    now: datetime | None = None,
+) -> str | None:
+    """Extract a UTC ISO-8601 timestamp from a syslog line when unambiguous.
+
+    - RFC 5424 / ISO-8601 timestamps with an explicit timezone offset are always parsed.
+    - RFC 3164 timestamps (``Mon DD HH:MM:SS``) carry no timezone or year, so they are
+      only parsed when ``syslog_tz`` (e.g. ``America/Denver`` or ``UTC``) is explicitly
+      configured; otherwise ``None`` is returned so callers fall back to ``utc_now_iso()``
+      without risking local-router vs. UTC-container clock skew.
+    """
+    raw = line.strip()
+    if not raw:
+        return None
+
+    m_iso = SYSLOG_ISO_TS_RE.match(raw)
+    if m_iso:
+        ts_raw = m_iso.group("ts").replace(" ", "T")
+        if ts_raw.endswith("Z"):
+            ts_raw = ts_raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(ts_raw)
+            return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        except ValueError:
+            return None
+
+    tz_name = (syslog_tz or "").strip()
+    if not tz_name:
+        return None
+
+    m_rfc = SYSLOG_RFC3164_TS_RE.match(raw)
+    if not m_rfc:
+        return None
+
+    try:
+        tz = ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        return None
+
+    ref_utc = now if now is not None else utc_now()
+    if ref_utc.tzinfo is None:
+        ref_utc = ref_utc.replace(tzinfo=timezone.utc)
+    ref_local = ref_utc.astimezone(tz)
+    month = _MONTH_MAP[m_rfc.group("mon")]
+    day = int(m_rfc.group("day"))
+    hh, mm, ss = (int(p) for p in m_rfc.group("hms").split(":"))
+
+    best_utc: datetime | None = None
+    best_delta: float | None = None
+    for candidate_year in (ref_local.year - 1, ref_local.year, ref_local.year + 1):
+        try:
+            cand_local = datetime(candidate_year, month, day, hh, mm, ss, tzinfo=tz)
+        except ValueError:
+            continue
+        cand_utc = cand_local.astimezone(timezone.utc)
+        delta = abs((cand_utc - ref_utc).total_seconds())
+        if best_delta is None or delta < best_delta:
+            best_delta = delta
+            best_utc = cand_utc
+
+    if best_utc is None:
+        return None
+    return best_utc.replace(microsecond=0).isoformat()
+
+
+def _max_iso_ts(current: str | None, candidate: str | None) -> str | None:
+    if not candidate:
+        return current
+    if not current:
+        return candidate
+    try:
+        c_dt = datetime.fromisoformat(current)
+        n_dt = datetime.fromisoformat(candidate)
+        if c_dt.tzinfo is None:
+            c_dt = c_dt.replace(tzinfo=timezone.utc)
+        if n_dt.tzinfo is None:
+            n_dt = n_dt.replace(tzinfo=timezone.utc)
+        return candidate if n_dt >= c_dt else current
+    except ValueError:
+        return max(current, candidate)
+
 
 class CollectorStats:
     """Thread-safe runtime telemetry for syslog, lease sync, and router telemetry health."""
@@ -69,13 +181,30 @@ class CollectorStats:
         self.syslog_parse_errors: int = 0
         self.syslog_ingested_total: int = 0
 
+    def seed_from_db(self, db: WatchdogDB) -> None:
+        """Hydrate last-seen timestamps from SQLite on startup without clobbering live state."""
+        try:
+            latest = db.get_last_activity_timestamps()
+        except Exception:
+            return
+        with self._lock:
+            self.last_syslog_at = _max_iso_ts(
+                self.last_syslog_at, latest.get("last_syslog_at")
+            )
+            self.last_lease_sync_at = _max_iso_ts(
+                self.last_lease_sync_at, latest.get("last_lease_sync_at")
+            )
+            self.last_telemetry_at = _max_iso_ts(
+                self.last_telemetry_at, latest.get("last_telemetry_at")
+            )
+
     def record_syslog(
         self, ingested: int, parse_errors: int = 0, at: str | None = None
     ) -> None:
         ts = at or utc_now_iso()
         with self._lock:
             if ingested > 0:
-                self.last_syslog_at = ts
+                self.last_syslog_at = _max_iso_ts(self.last_syslog_at, ts)
                 self.syslog_ingested_total += ingested
             if parse_errors > 0:
                 self.syslog_parse_errors += parse_errors
@@ -87,12 +216,12 @@ class CollectorStats:
     def record_leases(self, at: str | None = None) -> None:
         ts = at or utc_now_iso()
         with self._lock:
-            self.last_lease_sync_at = ts
+            self.last_lease_sync_at = _max_iso_ts(self.last_lease_sync_at, ts)
 
     def record_telemetry(self, at: str | None = None) -> None:
         ts = at or utc_now_iso()
         with self._lock:
-            self.last_telemetry_at = ts
+            self.last_telemetry_at = _max_iso_ts(self.last_telemetry_at, ts)
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -370,12 +499,14 @@ def ingest_syslog_lines(
     webhook_url: str = "",
     webhook_format: str = "generic",
     stats: CollectorStats | None = None,
+    syslog_tz: str = "",
 ) -> dict[str, int]:
     ingested = 0
     wifi_ingested = 0
     alerts_created = 0
+    latest_ts: str | None = timestamp
     for line in lines:
-        ts = timestamp or utc_now_iso()
+        ts = timestamp or parse_syslog_timestamp(line, syslog_tz=syslog_tz) or utc_now_iso()
         parsed = parse_dnsmasq_line(line)
         if parsed is not None:
             client_mac = (
@@ -396,6 +527,7 @@ def ingest_syslog_lines(
                 raw_line=parsed.raw_line,
             )
             ingested += 1
+            latest_ts = _max_iso_ts(latest_ts, ts)
             alerts = evaluate_dns_query(
                 db,
                 query_row,
@@ -427,6 +559,7 @@ def ingest_syslog_lines(
                 )
             wifi_ingested += 1
             ingested += 1
+            latest_ts = _max_iso_ts(latest_ts, ts)
             alert = evaluate_wifi_event(
                 db,
                 ev_row,
@@ -437,7 +570,7 @@ def ingest_syslog_lines(
                 alerts_created += 1
 
     if stats is not None and ingested > 0:
-        stats.record_syslog(ingested, at=timestamp)
+        stats.record_syslog(ingested, at=latest_ts)
     return {
         "ingested": ingested,
         "wifi_events": wifi_ingested,
@@ -1133,6 +1266,7 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
         queue: asyncio.Queue[list[str]] | None = None,
         webhook_format: str = "generic",
         stats: CollectorStats | None = None,
+        syslog_tz: str = "",
     ) -> None:
         self.db = db
         self.webhook_url = webhook_url
@@ -1140,6 +1274,7 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
         self.allowed_networks = tuple(allowed_networks)
         self.queue = queue
         self.stats = stats
+        self.syslog_tz = syslog_tz
         self._dropped_count = 0
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
@@ -1172,6 +1307,7 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
                     webhook_url=self.webhook_url,
                     webhook_format=self.webhook_format,
                     stats=self.stats,
+                    syslog_tz=self.syslog_tz,
                 )
         except Exception:
             logger.exception("Failed to process syslog UDP datagram from %s", addr)

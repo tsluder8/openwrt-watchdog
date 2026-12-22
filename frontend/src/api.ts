@@ -43,6 +43,7 @@ export interface TimelineBucket {
   cached: number;
   blocked: number;
   error: number;
+  collector_online?: boolean;
 }
 
 export interface AnalyticsDomainHit {
@@ -175,6 +176,8 @@ export interface WanProbeSummary {
 export interface RouterStatusPayload {
   has_telemetry: boolean;
   latest: RouterSnapshot | null;
+  telemetry_age_seconds?: number | null;
+  telemetry_stale?: boolean;
   history_24h: RouterHistoryPoint[];
   wireguard_peers: WireGuardPeer[];
   wan_probes: WanProbeSummary;

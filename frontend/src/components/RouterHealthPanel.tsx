@@ -46,6 +46,16 @@ function formatHandshakeAge(epochSec: number): string {
   return `${Math.floor(diff / 86400)}d ago`;
 }
 
+function formatAgeSeconds(seconds: number | null | undefined): string {
+  if (seconds == null || seconds < 0) return "";
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (h < 24) return m > 0 ? `${h}h ${m}m ago` : `${h}h ago`;
+  return `${Math.floor(h / 24)}d ago`;
+}
+
 function signalMeta(dbm: number | null): { label: string; cls: string } {
   if (dbm == null) {
     return {
@@ -153,9 +163,18 @@ export function RouterHealthPanel({
             <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3.5 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs text-[var(--muted)]">Router</span>
-                <span className="mono text-[11px] text-[var(--muted)]">
-                  {latest!.timestamp.replace("T", " ").slice(11, 19)}
-                </span>
+                {routerStatus?.telemetry_stale ? (
+                  <span
+                    title="Router telemetry snapshot is older than 10 minutes (ThinkPad may have been offline or cron shipper paused)"
+                    className="mono text-[11px] px-1.5 py-0.5 rounded border bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30"
+                  >
+                    Stale · {formatAgeSeconds(routerStatus.telemetry_age_seconds)}
+                  </span>
+                ) : (
+                  <span className="mono text-[11px] text-[var(--muted)]">
+                    {latest!.timestamp.replace("T", " ").slice(11, 19)}
+                  </span>
+                )}
               </div>
               <div className="text-sm font-semibold truncate">
                 {latest!.router_name || "OpenWrt Router"}

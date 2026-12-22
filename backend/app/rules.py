@@ -563,7 +563,10 @@ def evaluate_dns_query(
             client_mac=client_mac, client_ip=client_ip, since_iso=five_min_ago
         )
         baseline_5m = db.get_device_baseline_5m(
-            client_mac=client_mac, client_ip=client_ip, since_iso=seven_days_ago
+            client_mac=client_mac,
+            client_ip=client_ip,
+            since_iso=seven_days_ago,
+            before_iso=five_min_ago,
         )
         dynamic_threshold = max(spike_floor, int(baseline_5m * spike_mult))
         if recent_count >= dynamic_threshold:

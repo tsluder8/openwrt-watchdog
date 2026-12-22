@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import logging
+import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from typing import Any
@@ -287,6 +288,7 @@ def create_ingest_app(
             webhook_url=cfg.webhook_url,
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
+            syslog_tz=cfg.syslog_tz,
         )
 
     @ingest_app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])
@@ -310,6 +312,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db = WatchdogDB(cfg.db_path)
     explain_nonces = ExplainNonceStore()
     collector_stats = CollectorStats()
+    collector_stats.seed_from_db(db)
     admin_sessions = AdminSessionStore()
     login_limiter = LoginRateLimiter()
 
@@ -396,6 +399,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             webhook_url=cfg.webhook_url,
                             webhook_format=cfg.webhook_format,
                             stats=collector_stats,
+                            syslog_tz=cfg.syslog_tz,
                         )
                     except Exception:
                         logger.exception("Failed to ingest queued syslog batch")
@@ -410,6 +414,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         allowed_networks=allowed_networks,
                         queue=syslog_queue,
                         stats=collector_stats,
+                        syslog_tz=cfg.syslog_tz,
                     ),
                     local_addr=(cfg.syslog_host, cfg.syslog_port),
                 )
@@ -448,7 +453,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         raise
                     except Exception:
                         logger.debug("WAN probe iteration failed", exc_info=True)
+                    wall_before = time.time()
+                    mono_before = time.monotonic()
                     await asyncio.sleep(probe_interval)
+                    # Detect ThinkPad suspend/resume wall-clock jumps and let Wi-Fi/DHCP settle
+                    wall_jump = (time.time() - wall_before) - (
+                        time.monotonic() - mono_before
+                    )
+                    if wall_jump > 30.0:
+                        logger.info(
+                            "Detected host sleep/resume (%.0fs jump); delaying WAN probe 15s for network settle",
+                            wall_jump,
+                        )
+                        await asyncio.sleep(15)
 
             wan_probe_task = asyncio.create_task(_wan_probe_loop())
             logger.info(
@@ -958,6 +975,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             webhook_url=cfg.webhook_url,
             webhook_format=cfg.webhook_format,
             stats=collector_stats,
+            syslog_tz=cfg.syslog_tz,
         )
 
     @app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])

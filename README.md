@@ -83,6 +83,7 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_ENABLE_WAN_PROBE` | `1` | Enables the ThinkPad-side TCP connect WAN latency and reachability probe (`0` to disable). |
 | `WATCHDOG_WAN_PROBE_INTERVAL_SECONDS` | `60` | Interval in seconds between host-side WAN probe sweeps (minimum `10`). |
 | `WATCHDOG_WAN_PROBE_TARGETS` | `1.1.1.1:53,9.9.9.9:53` | Comma-separated `host:port` TCP targets probed from the Watchdog host. |
+| `WATCHDOG_SYSLOG_TZ` | *(empty)* | Optional IANA timezone (e.g. `America/Denver`) used to parse RFC 3164 syslog timestamps from OpenWrt; when unset, RFC 5424 ISO timestamps are parsed and RFC 3164 lines use collector UTC ingest time. |
 | `WATCHDOG_HTTP_PORT` / `WATCHDOG_INGEST_PORT` / `WATCHDOG_SYSLOG_PORT` | `8080` / `8081` / `5514` | Override host port mappings in `scripts/run-podman.sh`. |
 
 ---
@@ -134,12 +135,17 @@ To access the dashboard from your phone while connected to your private Tailscal
    ```sh
    sh /root/openwrt-shipper.sh --setup
    ```
-   This enables `dnsmasq` `log-queries=extra`, points remote UDP syslog (`log_proto=udp`) to `<WATCHDOG_HOST>:5514`, restarts `log` before `dnsmasq` (preserving OpenWrt `ujail` `/dev/log` bind mounts), and pushes initial `/tmp/dhcp.leases` (`/api/ingest/leases`) and passive router telemetry (`/api/ingest/telemetry`) snapshots via `wget --post-file` with `Authorization: Bearer <token>`.
+   This enables `dnsmasq` `log-queries=extra`, points remote UDP syslog (`log_proto=udp`) to `<WATCHDOG_HOST>:5514`, scales the in-memory `logd` ring buffer (`log_size` to `2048` KB on ≥256 MB RAM routers or `512` KB on ≥128 MB RAM routers; override with `WATCHDOG_LOG_SIZE_KB`) so DNS query logging does not evict kernel/firewall logs every minute, restarts `log` before `dnsmasq` (preserving OpenWrt `ujail` `/dev/log` bind mounts), and pushes initial `/tmp/dhcp.leases` (`/api/ingest/leases`) and passive router telemetry (`/api/ingest/telemetry`) snapshots via `wget --post-file` with `Authorization: Bearer <token>`.
 4. Add a cron entry (`crontab -e` on the router) to sync both DHCP leases and passive telemetry every 2 minutes (recommended) or every 5 minutes:
    ```cron
    */2 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1
    ```
    *(Or every 5 minutes: `*/5 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1`. You can also invoke `--push-leases` or `--push-telemetry` individually.)*
+
+### Host Offline / Sleep Behavior (Fire-and-Forget UDP)
+- **Router-safe when ThinkPad is offline:** `log_proto=udp` never blocks `dnsmasq`, zero flash writes occur, and `openwrt-shipper.sh` guards cron pushes with a `/tmp/watchdog-shipper.lock` lockfile and short-circuits `--push-all` after the first 5-second timeout so cron jobs never pile up.
+- **Automatic recovery:** OpenWrt `logread` resumes UDP forwarding automatically once the ThinkPad wakes or rejoins the LAN (no `/etc/init.d/log restart` required). DNS logs and telemetry generated while offline are not buffered or replayed.
+- **Gap-aware rules & UI:** Rolling `query_spike` baselines divide only by collector-active 5-minute buckets (excluding the active spike window), the timeline highlights offline/no-data buckets, Router Health flags stale telemetry (>10 min) without smearing overnight gaps into interface bps, and host-side WAN probes wait briefly to settle after suspend/resume.
 
 ---
 

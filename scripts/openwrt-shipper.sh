@@ -24,10 +24,13 @@ WATCHDOG_INGEST_SCHEME="${WATCHDOG_INGEST_SCHEME:-http}"
 WATCHDOG_INGEST_PORT="${WATCHDOG_INGEST_PORT:-8081}"
 WATCHDOG_SYSLOG_PORT="${WATCHDOG_SYSLOG_PORT:-5514}"
 WATCHDOG_INGEST_TOKEN="${WATCHDOG_INGEST_TOKEN:-}"
+WATCHDOG_LOG_SIZE_KB="${WATCHDOG_LOG_SIZE_KB:-}"
 
 INGEST_BASE_URL="${WATCHDOG_INGEST_SCHEME}://${WATCHDOG_HOST}:${WATCHDOG_INGEST_PORT}"
 
 TMP_PAYLOAD=""
+LOCK_DIR="/tmp/watchdog-shipper.lock"
+LOCK_HELD=0
 
 cleanup_tmp() {
   if [ -n "${TMP_PAYLOAD}" ]; then
@@ -36,7 +39,46 @@ cleanup_tmp() {
   fi
 }
 
-trap cleanup_tmp EXIT INT TERM
+release_lock() {
+  if [ "${LOCK_HELD}" = "1" ]; then
+    rm -rf "${LOCK_DIR}"
+    LOCK_HELD=0
+  fi
+}
+
+cleanup_all() {
+  cleanup_tmp
+  release_lock
+}
+
+trap cleanup_all EXIT INT TERM
+
+acquire_lock() {
+  if [ "${LOCK_HELD}" = "1" ]; then
+    return 0
+  fi
+  if mkdir "${LOCK_DIR}" 2>/dev/null; then
+    printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+    LOCK_HELD=1
+    return 0
+  fi
+  _old_pid=""
+  if [ -r "${LOCK_DIR}/pid" ]; then
+    _old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+  fi
+  if [ -n "${_old_pid}" ] && kill -0 "${_old_pid}" 2>/dev/null; then
+    # Another cron invocation is already running; skip cleanly instead of piling up.
+    exit 0
+  fi
+  # Stale lock left behind by a crashed/killed run; clear and retry once.
+  rm -rf "${LOCK_DIR}"
+  if mkdir "${LOCK_DIR}" 2>/dev/null; then
+    printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+    LOCK_HELD=1
+    return 0
+  fi
+  exit 0
+}
 
 make_tmp_payload() {
   _prefix="$1"
@@ -194,6 +236,7 @@ push_leases() {
     exit 1
   fi
   require_token
+  acquire_lock
   # JSON-escape into a 0600 tmpfs file (zero flash writes, avoids ARG_MAX / ps exposure)
   make_tmp_payload "watchdog-leases"
   {
@@ -201,29 +244,64 @@ push_leases() {
     json_escape_stdin < /tmp/dhcp.leases
     printf '"}\n'
   } > "${TMP_PAYLOAD}"
-  http_post_file "${INGEST_BASE_URL}/api/ingest/leases" "${TMP_PAYLOAD}"
+  http_post_file "${INGEST_BASE_URL}/api/ingest/leases" "${TMP_PAYLOAD}" || {
+    _rc=$?
+    cleanup_tmp
+    return "${_rc}"
+  }
   cleanup_tmp
   echo ""
 }
 
 push_telemetry() {
   require_token
+  acquire_lock
   # Build passive RAM/procfs/ubus snapshot in a 0600 tmpfs file (zero flash writes)
   make_tmp_payload "watchdog-telemetry"
   build_telemetry_payload > "${TMP_PAYLOAD}"
-  http_post_file "${INGEST_BASE_URL}/api/ingest/telemetry" "${TMP_PAYLOAD}"
+  http_post_file "${INGEST_BASE_URL}/api/ingest/telemetry" "${TMP_PAYLOAD}" || {
+    _rc=$?
+    cleanup_tmp
+    return "${_rc}"
+  }
   cleanup_tmp
   echo ""
 }
 
 push_all() {
   require_token
-  _rc=0
+  acquire_lock
   if [ -f /tmp/dhcp.leases ]; then
-    push_leases || _rc=$?
+    # Fail fast if the Watchdog host is offline so we don't pay a second timeout.
+    push_leases || return $?
   fi
-  push_telemetry || _rc=$?
-  return "${_rc}"
+  push_telemetry
+}
+
+recommend_log_size_kb() {
+  if [ -n "${WATCHDOG_LOG_SIZE_KB}" ]; then
+    case "${WATCHDOG_LOG_SIZE_KB}" in
+      ''|*[!0-9]*) ;;
+      *)
+        if [ "${WATCHDOG_LOG_SIZE_KB}" -gt 0 ]; then
+          printf '%s' "${WATCHDOG_LOG_SIZE_KB}"
+          return 0
+        fi
+        ;;
+    esac
+  fi
+  _mem_kb=0
+  if [ -r /proc/meminfo ]; then
+    _mem_kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0)"
+  fi
+  case "${_mem_kb}" in
+    ''|*[!0-9]*) _mem_kb=0 ;;
+  esac
+  if [ "${_mem_kb}" -ge 262144 ]; then
+    printf '2048'
+  elif [ "${_mem_kb}" -ge 131072 ]; then
+    printf '512'
+  fi
 }
 
 setup_openwrt() {
@@ -263,6 +341,22 @@ setup_openwrt() {
   if [ "$(uci -q get system.@system[0].log_proto 2>/dev/null || true)" != "udp" ]; then
     uci set system.@system[0].log_proto='udp'
     _sys_changed=1
+  fi
+  # Size the in-memory logd ring buffer for log-queries=extra so DNS traffic does not
+  # evict kernel/firewall/Wi-Fi logs every minute while the Watchdog host is offline.
+  _target_log_size="$(recommend_log_size_kb)"
+  if [ -n "${_target_log_size}" ]; then
+    _cur_log_size="$(uci -q get system.@system[0].log_size 2>/dev/null || true)"
+    case "${_cur_log_size}" in
+      ''|*[!0-9]*) _cur_log_size=0 ;;
+    esac
+    if [ -n "${WATCHDOG_LOG_SIZE_KB}" ] && [ "${_cur_log_size}" != "${_target_log_size}" ]; then
+      uci set system.@system[0].log_size="${_target_log_size}"
+      _sys_changed=1
+    elif [ "${_cur_log_size}" -lt "${_target_log_size}" ]; then
+      uci set system.@system[0].log_size="${_target_log_size}"
+      _sys_changed=1
+    fi
   fi
   if [ "${_sys_changed}" = "1" ]; then
     uci commit system
