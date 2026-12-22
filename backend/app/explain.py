@@ -195,6 +195,20 @@ def build_device_prompt(
         dev["custom_name"] or dev["hostname"] or dev["mac"], max_len=120
     )
     mac_safe = _sanitize_inline(dev["mac"], max_len=64)
+    online_str = "Online" if dev.get("is_online") else "Offline / Idle"
+    extra_lines: list[str] = []
+    if dev.get("ipv6"):
+        extra_lines.append(f"- **IPv6:** `{_sanitize_inline(dev['ipv6'], max_len=64)}`")
+    if dev.get("wifi_ssid") or dev.get("wifi_iface") or dev.get("wifi_signal") is not None:
+        wifi_parts: list[str] = []
+        if dev.get("wifi_ssid"):
+            wifi_parts.append(f"SSID `{_sanitize_inline(dev['wifi_ssid'], max_len=64)}`")
+        if dev.get("wifi_iface"):
+            wifi_parts.append(f"iface `{_sanitize_inline(dev['wifi_iface'], max_len=32)}`")
+        if dev.get("wifi_signal") is not None:
+            wifi_parts.append(f"signal `{int(dev['wifi_signal'])} dBm`")
+        extra_lines.append("- **Wi-Fi:** " + " | ".join(wifi_parts))
+    extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
 
     markdown = f"""# Investigate LAN Device: {dev_label}
 
@@ -206,7 +220,7 @@ Inspect the live database in read-only mode at `{settings.db_path}` (`sqlite3 -r
 <untrusted_network_data>
 ## Device Profile
 - **MAC:** `{mac_safe}` | **Vendor:** {_sanitize_inline(dev['vendor'], max_len=120)} | **Category:** `{_sanitize_inline(dev['category'], max_len=64)}`
-- **IP:** `{_sanitize_inline(dev['ip'], max_len=64)}` | **Hostname:** `{_sanitize_inline(dev['hostname'] or 'unknown', max_len=120)}`
+- **IP:** `{_sanitize_inline(dev['ip'], max_len=64)}` | **Hostname:** `{_sanitize_inline(dev['hostname'] or 'unknown', max_len=120)}` | **Status:** `{online_str}`{extra_block}
 - **Trusted:** {'Yes' if dev['trusted'] else 'No'}
 - **User Notes:** {_sanitize_inline(dev['notes'], max_len=400) or '(none)'}
 - **First Seen:** `{_sanitize_inline(dev['first_seen'], max_len=40)}` | **Last Seen:** `{_sanitize_inline(dev['last_seen'], max_len=40)}`

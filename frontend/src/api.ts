@@ -1,5 +1,53 @@
+const ADMIN_TOKEN_STORAGE_KEY = "watchdog_admin_token";
+
+export class UnauthorizedError extends Error {
+  status = 401;
+  constructor(message = "Admin token required") {
+    super(message);
+    this.name = "UnauthorizedError";
+  }
+}
+
+export function getAdminToken(): string {
+  try {
+    return sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setAdminToken(token: string | null): void {
+  try {
+    if (token && token.trim()) {
+      sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token.trim());
+    } else {
+      sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota / private-mode errors
+  }
+}
+
+export interface HealthStatus {
+  status: string;
+  syslog_port: number;
+  ingest_port: number;
+  retention_days: number;
+  ingest_auth_enabled: boolean;
+  admin_auth_enabled: boolean;
+  simulator_enabled: boolean;
+  wan_probe_enabled: boolean;
+  last_syslog_at: string | null;
+  last_lease_sync_at: string | null;
+  last_telemetry_at: string | null;
+  collector_status: "live" | "stale" | "idle";
+  syslog_dropped_datagrams: number;
+  db_size_bytes: number;
+}
+
 export interface Overview {
   device_count: number;
+  online_device_count: number;
   random_mac_count: number;
   queries_24h: number;
   unique_domains_24h: number;
@@ -10,6 +58,11 @@ export interface Overview {
   open_alerts: number;
   suspicious_open: number;
   worth_a_look_open: number;
+  collector_status?: "live" | "stale" | "idle";
+  last_syslog_at?: string | null;
+  last_lease_sync_at?: string | null;
+  last_telemetry_at?: string | null;
+  db_size_bytes?: number;
 }
 
 export interface TimelineBucket {
@@ -20,6 +73,173 @@ export interface TimelineBucket {
   cached: number;
   blocked: number;
   error: number;
+}
+
+export interface AnalyticsDomainHit {
+  domain: string;
+  hits: number;
+  tag: string;
+}
+
+export interface AnalyticsTalker {
+  client_mac: string | null;
+  client_ip: string;
+  label: string;
+  category: string;
+  vendor: string;
+  hits: number;
+}
+
+export interface AnalyticsQueryType {
+  query_type: string;
+  count: number;
+}
+
+export interface AnalyticsDomainTag {
+  tag: string;
+  count: number;
+}
+
+export interface AnalyticsUpstream {
+  upstream: string;
+  count: number;
+  avg_latency_ms: number | null;
+  p95_latency_ms: number | null;
+}
+
+export interface AnalyticsPayload {
+  range: "1h" | "24h" | "7d";
+  since: string;
+  top_domains: AnalyticsDomainHit[];
+  top_blocked: AnalyticsDomainHit[];
+  top_nxdomain: AnalyticsDomainHit[];
+  top_talkers: AnalyticsTalker[];
+  query_types: AnalyticsQueryType[];
+  domain_tags: AnalyticsDomainTag[];
+  upstreams: AnalyticsUpstream[];
+}
+
+export interface RouterInterfaceStats {
+  name: string;
+  rx_bytes: number;
+  tx_bytes: number;
+  rx_packets: number;
+  tx_packets: number;
+  rx_errors: number;
+  tx_errors: number;
+  rx_drops: number;
+  tx_drops: number;
+  rx_bps: number | null;
+  tx_bps: number | null;
+  rx_bytes_sec: number | null;
+  tx_bytes_sec: number | null;
+}
+
+export interface RouterSnapshot {
+  timestamp: string;
+  router_name: string;
+  openwrt_version: string;
+  uptime_seconds: number | null;
+  load_1m: number | null;
+  load_5m: number | null;
+  load_15m: number | null;
+  mem_total_kb: number | null;
+  mem_available_kb: number | null;
+  mem_used_pct: number | null;
+  temp_c: number | null;
+  wan_up: boolean | null;
+  wan_ip: string;
+  wan_gateway: string;
+  wan_proto: string;
+  wan_device: string;
+  wan_uptime_seconds: number | null;
+  interfaces: RouterInterfaceStats[];
+}
+
+export interface RouterHistoryPoint {
+  timestamp: string;
+  load_1m: number | null;
+  load_5m: number | null;
+  mem_used_pct: number | null;
+  temp_c: number | null;
+  wan_up: boolean | null;
+}
+
+export interface WireGuardPeer {
+  iface: string;
+  peer_key: string;
+  endpoint: string;
+  allowed_ips: string;
+  latest_handshake: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  updated_at: string;
+}
+
+export interface WanProbeTarget {
+  target: string;
+  uptime_pct: number;
+  avg_latency_ms: number | null;
+  latest_success: boolean;
+  latest_latency_ms: number | null;
+  latest_timestamp: string;
+  sample_count: number;
+}
+
+export interface WanProbeSample {
+  id?: number;
+  timestamp: string;
+  target: string;
+  success: boolean;
+  latency_ms: number | null;
+  error: string;
+}
+
+export interface WanProbeSummary {
+  overall_uptime_pct: number | null;
+  avg_latency_ms: number | null;
+  targets: WanProbeTarget[];
+  recent: WanProbeSample[];
+}
+
+export interface RouterStatusPayload {
+  has_telemetry: boolean;
+  latest: RouterSnapshot | null;
+  history_24h: RouterHistoryPoint[];
+  wireguard_peers: WireGuardPeer[];
+  wan_probes: WanProbeSummary;
+}
+
+export interface WifiClient {
+  mac: string;
+  iface: string;
+  ssid: string;
+  band: string;
+  signal_dbm: number | null;
+  rx_rate_mbps: number | null;
+  tx_rate_mbps: number | null;
+  updated_at: string;
+  device_name: string;
+  ip: string;
+  vendor: string;
+  category: string;
+  trusted: boolean;
+}
+
+export interface WifiEvent {
+  id: number;
+  timestamp: string;
+  iface: string;
+  mac: string;
+  event_type: string;
+  detail: string;
+  raw_line: string;
+  device_name: string;
+}
+
+export interface WifiStatusPayload {
+  clients: WifiClient[];
+  events: WifiEvent[];
 }
 
 export interface AlertItem {
@@ -50,6 +270,7 @@ export interface MuteRule {
 export interface DeviceSummary {
   mac: string;
   ip: string;
+  ipv6: string;
   hostname: string;
   custom_name: string;
   vendor: string;
@@ -59,6 +280,13 @@ export interface DeviceSummary {
   first_seen: string;
   last_seen: string;
   trusted: number;
+  is_online: boolean;
+  lease_expires_at: string;
+  wifi_iface: string;
+  wifi_ssid: string;
+  wifi_signal: number | null;
+  last_neighbor_at: string;
+  discovery_source: string;
   queries_24h: number;
   nxdomain_24h: number;
   new_domains_24h: number;
@@ -87,6 +315,39 @@ export interface DnsLogItem {
   domain_tag: string;
   upstream_or_reply: string;
   raw_line: string;
+  upstream?: string;
+  reply?: string;
+  outcome?: string;
+  event_count?: number;
+}
+
+export interface PagedDnsLogs {
+  items: DnsLogItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  grouped: boolean;
+}
+
+export interface WatchdogSettings {
+  new_domain_burst_threshold: number;
+  new_domain_burst_suspicious: number;
+  query_spike_floor: number;
+  query_spike_multiplier: number;
+  nxdomain_burst_threshold: number;
+  servfail_spike_threshold: number;
+  dns_tunneling_subdomains: number;
+  dns_tunneling_txt_burst: number;
+  wifi_auth_failure_threshold: number;
+  webhook_url: string;
+  webhook_format: "" | "generic" | "ntfy" | "discord" | "slack";
+  env_webhook_configured?: boolean;
+}
+
+export interface WebhookTestResult {
+  ok: boolean;
+  status_code?: number;
+  error?: string;
 }
 
 export interface ExplainPayload {
@@ -108,27 +369,62 @@ export interface LogFilters {
   bucketLabel?: string;
 }
 
+function buildHeaders(extra?: HeadersInit, includeJson = true): Headers {
+  const headers = new Headers(extra);
+  if (includeJson && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  headers.set("X-Requested-With", "fetch");
+  const token = getAdminToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  return headers;
+}
+
 async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: {
-      "Content-Type": "application/json",
-      "X-Requested-With": "fetch",
-    },
     ...init,
+    headers: buildHeaders(init?.headers, true),
   });
+  if (res.status === 401) {
+    throw new UnauthorizedError("Admin authentication required");
+  }
   if (!res.ok) {
-    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+    const text = await res.text();
+    throw new Error(`HTTP ${res.status}: ${text}`);
   }
   return res.json() as Promise<T>;
 }
 
+function buildLogSearchParams(filters: LogFilters): URLSearchParams {
+  const params = new URLSearchParams();
+  if (filters.search) params.set("search", filters.search);
+  if (filters.client_ip) params.set("client_ip", filters.client_ip);
+  if (filters.outcome) params.set("outcome", filters.outcome);
+  if (filters.tag) params.set("tag", filters.tag);
+  if (filters.since) params.set("since", filters.since);
+  if (filters.until) params.set("until", filters.until);
+  return params;
+}
+
 export const api = {
+  getHealth: () => fetchJson<HealthStatus>("/api/health"),
   getOverview: () => fetchJson<Overview>("/api/overview"),
   getTimeline: (range: "1h" | "24h" | "7d") =>
     fetchJson<TimelineBucket[]>(`/api/timeline?range=${range}`),
+  getAnalytics: (range: "1h" | "24h" | "7d") =>
+    fetchJson<AnalyticsPayload>(`/api/analytics?range=${range}`),
+  getRouterStatus: () => fetchJson<RouterStatusPayload>("/api/router/status"),
+  getWifi: () => fetchJson<WifiStatusPayload>("/api/wifi"),
   getAlerts: (status = "open", severity = "all") =>
     fetchJson<AlertItem[]>(`/api/alerts?status=${status}&severity=${severity}`),
   ackAlert: (id: number) => fetchJson<AlertItem>(`/api/alerts/${id}/ack`, { method: "POST" }),
+  ackAllAlerts: (severity?: "all" | "normal" | "worth_a_look" | "suspicious") =>
+    fetchJson<{ acknowledged: number }>("/api/alerts/ack-all", {
+      method: "POST",
+      body: JSON.stringify(severity ? { severity } : {}),
+    }),
   reopenAlert: (id: number) => fetchJson<AlertItem>(`/api/alerts/${id}/reopen`, { method: "POST" }),
   explainAlert: (id: number) => fetchJson<ExplainPayload>(`/api/alerts/${id}/explain`),
   getMutes: () => fetchJson<MuteRule[]>("/api/mutes"),
@@ -146,24 +442,63 @@ export const api = {
     fetchJson<DeviceDetail>(`/api/devices/${encodeURIComponent(mac)}`),
   patchDevice: (
     mac: string,
-    body: { custom_name?: string; category?: string; notes?: string; trusted?: boolean }
+    body: {
+      custom_name?: string;
+      category?: string;
+      notes?: string;
+      trusted?: boolean;
+      can_sleep?: boolean;
+    }
   ) =>
     fetchJson<DeviceSummary>(`/api/devices/${encodeURIComponent(mac)}`, {
       method: "PATCH",
       body: JSON.stringify(body),
     }),
+  deleteDevice: (mac: string) =>
+    fetchJson<{ deleted: boolean; mac: string }>(`/api/devices/${encodeURIComponent(mac)}`, {
+      method: "DELETE",
+    }),
   explainDevice: (mac: string) =>
     fetchJson<ExplainPayload>(`/api/devices/${encodeURIComponent(mac)}/explain`),
   getLogs: (filters: LogFilters) => {
-    const params = new URLSearchParams();
-    if (filters.search) params.set("search", filters.search);
-    if (filters.client_ip) params.set("client_ip", filters.client_ip);
-    if (filters.outcome) params.set("outcome", filters.outcome);
-    if (filters.tag) params.set("tag", filters.tag);
-    if (filters.since) params.set("since", filters.since);
-    if (filters.until) params.set("until", filters.until);
+    const params = buildLogSearchParams(filters);
     params.set("limit", "150");
     return fetchJson<DnsLogItem[]>(`/api/logs?${params.toString()}`);
+  },
+  getLogsPaged: (
+    filters: LogFilters,
+    opts: { grouped: boolean; limit: number; offset: number }
+  ) => {
+    const params = buildLogSearchParams(filters);
+    params.set("grouped", String(opts.grouped));
+    params.set("limit", String(opts.limit));
+    params.set("offset", String(opts.offset));
+    return fetchJson<PagedDnsLogs>(`/api/logs/paged?${params.toString()}`);
+  },
+  exportLogs: async (format: "csv" | "json", filters: LogFilters): Promise<string> => {
+    const params = buildLogSearchParams(filters);
+    params.set("format", format);
+    params.set("limit", "2000");
+    const res = await fetch(`/api/logs/export?${params.toString()}`, {
+      headers: buildHeaders(undefined, false),
+    });
+    if (res.status === 401) {
+      throw new UnauthorizedError("Admin authentication required");
+    }
+    if (!res.ok) {
+      throw new Error(`Export failed (HTTP ${res.status}): ${await res.text()}`);
+    }
+    const blob = await res.blob();
+    const filename = format === "json" ? "openwrt-dns-logs.json" : "openwrt-dns-logs.csv";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    return filename;
   },
   explainLog: (id: number) => fetchJson<ExplainPayload>(`/api/logs/${id}/explain`),
   explainSlice: (filters: LogFilters) =>
@@ -179,9 +514,25 @@ export const api = {
         limit: 50,
       }),
     }),
+  getSettings: () => fetchJson<WatchdogSettings>("/api/settings"),
+  patchSettings: (body: Partial<WatchdogSettings>) =>
+    fetchJson<WatchdogSettings>("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  testWebhook: (body?: { webhook_url?: string; webhook_format?: string }) =>
+    fetchJson<WebhookTestResult>("/api/webhook/test", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
   simulate: () => fetchJson<unknown>("/api/simulate", { method: "POST" }),
   getContextDoc: async () => {
-    const res = await fetch("/api/context");
+    const res = await fetch("/api/context", {
+      headers: buildHeaders(undefined, false),
+    });
+    if (res.status === 401) {
+      throw new UnauthorizedError("Admin authentication required");
+    }
     if (!res.ok) throw new Error("Failed to load NETWORK_CONTEXT.md");
     return res.text();
   },

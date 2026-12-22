@@ -1,30 +1,61 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   api,
+  getAdminToken,
+  setAdminToken,
+  UnauthorizedError,
   type AlertItem,
+  type AnalyticsPayload,
   type DeviceDetail,
   type DeviceSummary,
-  type DnsLogItem,
   type ExplainPayload,
+  type HealthStatus,
   type LogFilters,
   type MuteRule,
   type Overview,
+  type PagedDnsLogs,
+  type RouterStatusPayload,
   type TimelineBucket,
+  type WifiStatusPayload,
 } from "./api";
 import { AlertFeed } from "./components/AlertFeed";
+import { AnalyticsPanel } from "./components/AnalyticsPanel";
 import { DeviceDetailDrawer } from "./components/DeviceDetailDrawer";
 import { DeviceRoster } from "./components/DeviceRoster";
 import { DnsStream } from "./components/DnsStream";
 import { ExplainModal } from "./components/ExplainModal";
+import { RouterHealthPanel } from "./components/RouterHealthPanel";
+import { SettingsModal } from "./components/SettingsModal";
 import { TimelineChart } from "./components/TimelineChart";
 
-type TabKey = "alerts" | "devices" | "logs" | "context";
+type TabKey = "alerts" | "router" | "analytics" | "devices" | "logs" | "context";
+type RefreshInterval = 0 | 10 | 30;
+
+const LOG_PAGE_SIZE = 100;
+
+function formatTs(ts: string | null | undefined): string {
+  if (!ts) return "never";
+  return ts.replace("T", " ").slice(0, 19);
+}
+
+function formatDbSize(bytes: number | undefined): string {
+  if (bytes == null) return "-";
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>("alerts");
   const [range, setRange] = useState<"1h" | "24h" | "7d">("24h");
+  const [refreshSeconds, setRefreshSeconds] = useState<RefreshInterval>(30);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const [health, setHealth] = useState<HealthStatus | null>(null);
   const [overview, setOverview] = useState<Overview | null>(null);
   const [timeline, setTimeline] = useState<TimelineBucket[]>([]);
+  const [analytics, setAnalytics] = useState<AnalyticsPayload | null>(null);
+  const [routerStatus, setRouterStatus] = useState<RouterStatusPayload | null>(null);
+  const [wifiStatus, setWifiStatus] = useState<WifiStatusPayload | null>(null);
+
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [alertFilter, setAlertFilter] = useState<
     "all" | "suspicious" | "worth_a_look" | "acknowledged"
@@ -33,10 +64,25 @@ export default function App() {
   const [devices, setDevices] = useState<DeviceSummary[]>([]);
   const [devCategory, setDevCategory] = useState("all");
   const [deviceDetail, setDeviceDetail] = useState<DeviceDetail | null>(null);
-  const [logs, setLogs] = useState<DnsLogItem[]>([]);
+
   const [logFilters, setLogFilters] = useState<LogFilters>({});
+  const [logsGrouped, setLogsGrouped] = useState(true);
+  const [logsOffset, setLogsOffset] = useState(0);
+  const [pagedLogs, setPagedLogs] = useState<PagedDnsLogs>({
+    items: [],
+    total: 0,
+    limit: LOG_PAGE_SIZE,
+    offset: 0,
+    grouped: true,
+  });
+
   const [contextDoc, setContextDoc] = useState("");
   const [explainPayload, setExplainPayload] = useState<ExplainPayload | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [tokenInput, setTokenInput] = useState(() => getAdminToken());
+  const [authError, setAuthError] = useState<string | null>(null);
+
   const [toast, setToast] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -45,19 +91,41 @@ export default function App() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
   }, []);
 
+  const handleApiError = useCallback(
+    (err: unknown, prefix: string) => {
+      if (err instanceof UnauthorizedError) {
+        setAuthModalOpen(true);
+        return;
+      }
+      notify(`${prefix}: ${(err as Error).message}`);
+    },
+    [notify]
+  );
+
+  const refreshHealth = useCallback(async () => {
+    try {
+      const h = await api.getHealth();
+      setHealth(h);
+    } catch {
+      // Ignore transient health errors
+    }
+  }, []);
+
   const refreshCore = useCallback(async () => {
     const statusParam = alertFilter === "acknowledged" ? "acknowledged" : "open";
     const sevParam =
       alertFilter === "suspicious" || alertFilter === "worth_a_look"
         ? alertFilter
         : "all";
-    const [ov, tl, al, mu, dv] = await Promise.all([
+    const [h, ov, tl, al, mu, dv] = await Promise.all([
+      api.getHealth(),
       api.getOverview(),
       api.getTimeline(range),
       api.getAlerts(statusParam, sevParam),
       api.getMutes(),
       api.getDevices(devCategory),
     ]);
+    setHealth(h);
     setOverview(ov);
     setTimeline(tl);
     setAlerts(al);
@@ -66,35 +134,108 @@ export default function App() {
   }, [alertFilter, devCategory, range]);
 
   const refreshLogs = useCallback(async () => {
-    const rows = await api.getLogs(logFilters);
-    setLogs(rows);
-  }, [logFilters]);
+    const res = await api.getLogsPaged(logFilters, {
+      grouped: logsGrouped,
+      limit: LOG_PAGE_SIZE,
+      offset: logsOffset,
+    });
+    setPagedLogs(res);
+  }, [logFilters, logsGrouped, logsOffset]);
+
+  const refreshAnalytics = useCallback(async () => {
+    const data = await api.getAnalytics(range);
+    setAnalytics(data);
+  }, [range]);
+
+  const refreshRouter = useCallback(async () => {
+    const [rs, wf] = await Promise.all([api.getRouterStatus(), api.getWifi()]);
+    setRouterStatus(rs);
+    setWifiStatus(wf);
+  }, []);
+
+  const refreshActive = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const jobs: Promise<unknown>[] = [refreshCore(), refreshLogs()];
+      if (tab === "analytics") jobs.push(refreshAnalytics());
+      if (tab === "router") jobs.push(refreshRouter());
+      await Promise.all(jobs);
+    } catch (e) {
+      handleApiError(e, "Refresh failed");
+    } finally {
+      setRefreshing(false);
+    }
+  }, [refreshCore, refreshLogs, refreshAnalytics, refreshRouter, tab, handleApiError]);
 
   useEffect(() => {
-    refreshCore().catch((e) => notify(`Failed to load data: ${e.message}`));
-  }, [refreshCore, notify]);
+    refreshHealth();
+  }, [refreshHealth]);
 
   useEffect(() => {
-    refreshLogs().catch((e) => notify(`Failed to load logs: ${e.message}`));
-  }, [refreshLogs, notify]);
+    refreshCore().catch((e) => handleApiError(e, "Failed to load data"));
+  }, [refreshCore, handleApiError]);
+
+  useEffect(() => {
+    refreshLogs().catch((e) => handleApiError(e, "Failed to load logs"));
+  }, [refreshLogs, handleApiError]);
+
+  useEffect(() => {
+    if (tab === "analytics") {
+      refreshAnalytics().catch((e) => handleApiError(e, "Failed to load analytics"));
+    }
+  }, [tab, refreshAnalytics, handleApiError]);
+
+  useEffect(() => {
+    if (tab === "router") {
+      refreshRouter().catch((e) => handleApiError(e, "Failed to load router status"));
+    }
+  }, [tab, refreshRouter, handleApiError]);
 
   useEffect(() => {
     if (tab === "context" && !contextDoc) {
       api
         .getContextDoc()
         .then(setContextDoc)
-        .catch(() => setContextDoc("Unable to load NETWORK_CONTEXT.md"));
+        .catch((e) => {
+          if (e instanceof UnauthorizedError) {
+            setAuthModalOpen(true);
+            return;
+          }
+          setContextDoc("Unable to load NETWORK_CONTEXT.md");
+        });
     }
   }, [tab, contextDoc]);
+
+  // Auto-refresh interval
+  useEffect(() => {
+    if (refreshSeconds <= 0 || authModalOpen) return;
+    const id = window.setInterval(() => {
+      refreshActive();
+    }, refreshSeconds * 1000);
+    return () => window.clearInterval(id);
+  }, [refreshSeconds, authModalOpen, refreshActive]);
+
+  const handleLogFiltersChange = (next: LogFilters) => {
+    setLogsOffset(0);
+    setLogFilters(next);
+  };
+
+  const handleLogsGroupedChange = (grouped: boolean) => {
+    setLogsOffset(0);
+    setLogsGrouped(grouped);
+  };
 
   const handleSimulate = async () => {
     setBusy(true);
     try {
       await api.simulate();
-      await Promise.all([refreshCore(), refreshLogs()]);
-      notify("Simulated OpenWrt DHCP & dnsmasq traffic");
+      const jobs: Promise<unknown>[] = [refreshCore(), refreshLogs()];
+      if (tab === "analytics") jobs.push(refreshAnalytics());
+      if (tab === "router") jobs.push(refreshRouter());
+      await Promise.all(jobs);
+      notify("Simulated OpenWrt DHCP, telemetry & dnsmasq traffic");
     } catch (e) {
-      notify(`Simulation failed: ${(e as Error).message}`);
+      handleApiError(e, "Simulation failed");
     } finally {
       setBusy(false);
     }
@@ -105,42 +246,106 @@ export default function App() {
       const detail = await api.getDeviceDetail(mac);
       setDeviceDetail(detail);
     } catch (e) {
-      notify(`Could not load device: ${(e as Error).message}`);
+      handleApiError(e, "Could not load device");
     }
   };
 
   const handleSaveDevice = async (
     mac: string,
-    patch: { custom_name?: string; category?: string; notes?: string; trusted?: boolean }
+    patch: {
+      custom_name?: string;
+      category?: string;
+      notes?: string;
+      trusted?: boolean;
+      can_sleep?: boolean;
+    }
   ) => {
-    await api.patchDevice(mac, patch);
-    const detail = await api.getDeviceDetail(mac);
-    setDeviceDetail(detail);
-    await refreshCore();
-    notify("Updated device profile");
+    try {
+      await api.patchDevice(mac, patch);
+      const detail = await api.getDeviceDetail(mac);
+      setDeviceDetail(detail);
+      await refreshCore();
+      notify("Updated device profile");
+    } catch (e) {
+      handleApiError(e, "Could not update device");
+    }
+  };
+
+  const handleDeleteDevice = async (mac: string) => {
+    try {
+      await api.deleteDevice(mac);
+      if (deviceDetail?.device.mac === mac) {
+        setDeviceDetail(null);
+      }
+      await refreshCore();
+      notify(`Deleted device ${mac}`);
+    } catch (e) {
+      handleApiError(e, "Could not delete device");
+    }
   };
 
   const handleMuteAlert = async (
     alert: AlertItem,
     mode: "24h" | "device" | "domain"
   ) => {
-    const domain =
-      mode === "domain" && typeof alert.evidence?.domain === "string"
-        ? alert.evidence.domain
-        : "*";
-    await api.createMute({
-      rule_id: alert.rule_id,
-      client_mac: mode === "domain" ? "*" : alert.client_mac || "*",
-      domain_suffix: domain,
-      expires_hours: mode === "24h" ? 24 : null,
-      reason: `Muted from alert #${alert.id}`,
-    });
-    await api.ackAlert(alert.id);
-    await refreshCore();
-    notify(`Created mute rule for ${alert.rule_id}`);
+    try {
+      const domain =
+        mode === "domain" && typeof alert.evidence?.domain === "string"
+          ? alert.evidence.domain
+          : "*";
+      await api.createMute({
+        rule_id: alert.rule_id,
+        client_mac: mode === "domain" ? "*" : alert.client_mac || "*",
+        domain_suffix: domain,
+        expires_hours: mode === "24h" ? 24 : null,
+        reason: `Muted from alert #${alert.id}`,
+      });
+      await api.ackAlert(alert.id);
+      await refreshCore();
+      notify(`Created mute rule for ${alert.rule_id}`);
+    } catch (e) {
+      handleApiError(e, "Mute failed");
+    }
   };
 
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAdminToken(tokenInput);
+    try {
+      await refreshCore();
+      await refreshLogs();
+      if (tab === "analytics") await refreshAnalytics();
+      if (tab === "router") await refreshRouter();
+      setAuthModalOpen(false);
+      notify("Admin session unlocked");
+    } catch (err) {
+      if (err instanceof UnauthorizedError) {
+        setAuthError("Invalid admin token. Please check WATCHDOG_ADMIN_TOKEN.");
+        return;
+      }
+      setAuthError((err as Error).message);
+    }
+  };
+
+  const collectorStatus = health?.collector_status ?? overview?.collector_status ?? "idle";
+  const collectorDotClass =
+    collectorStatus === "live"
+      ? "bg-[var(--success)]"
+      : collectorStatus === "stale"
+      ? "bg-[var(--warning)]"
+      : "bg-[var(--muted)]";
+  const collectorTooltip = [
+    `Collector: ${collectorStatus}`,
+    `Last syslog: ${formatTs(health?.last_syslog_at ?? overview?.last_syslog_at)}`,
+    `Last lease sync: ${formatTs(health?.last_lease_sync_at ?? overview?.last_lease_sync_at)}`,
+    `Last telemetry: ${formatTs(health?.last_telemetry_at ?? overview?.last_telemetry_at)}`,
+    `Dropped UDP datagrams: ${health?.syslog_dropped_datagrams ?? 0}`,
+    `SQLite DB size: ${formatDbSize(health?.db_size_bytes ?? overview?.db_size_bytes)}`,
+  ].join("\n");
+
   const activeFilterCount = Object.values(logFilters).filter(Boolean).length;
+  const simulatorEnabled = health?.simulator_enabled !== false;
 
   return (
     <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)]">
@@ -156,31 +361,78 @@ export default function App() {
                 <h1 className="text-sm font-semibold tracking-tight">
                   OpenWrt Watchdog
                 </h1>
-                <span className="inline-flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--muted)]">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)]" />
-                  dnsmasq:extra • UDP :5514
+                <span
+                  title={collectorTooltip}
+                  className="inline-flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-full bg-[var(--card)] border border-[var(--border)] text-[var(--muted)] cursor-help"
+                >
+                  <span className={`w-1.5 h-1.5 rounded-full ${collectorDotClass}`} />
+                  <span className="capitalize text-[var(--fg)]">{collectorStatus}</span>
+                  <span>• UDP :{health?.syslog_port ?? 5514}</span>
                 </span>
               </div>
               <p className="text-xs text-[var(--muted)] truncate">
-                Podman • SQLite WAL • Zero-LLM Local Collector
+                Podman • SQLite WAL ({formatDbSize(health?.db_size_bytes ?? overview?.db_size_bytes)}) • Zero-LLM Local Collector
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Auto-refresh selector */}
+            <div className="inline-flex items-center rounded-md bg-[var(--card)] border border-[var(--border)] text-xs overflow-hidden">
+              <span className="px-2 py-1 text-[var(--muted)] border-r border-[var(--border)]">
+                Auto
+              </span>
+              {([0, 10, 30] as const).map((sec) => (
+                <button
+                  key={sec}
+                  onClick={() => setRefreshSeconds(sec)}
+                  className={`px-2 py-1 transition cursor-pointer ${
+                    refreshSeconds === sec
+                      ? "bg-[var(--primary)]/15 text-[var(--fg)] font-medium"
+                      : "text-[var(--muted)] hover:text-[var(--fg)]"
+                  }`}
+                >
+                  {sec === 0 ? "Off" : `${sec}s`}
+                </button>
+              ))}
+            </div>
+
             <button
-              onClick={() => setTab("context")}
-              className="text-xs px-3 py-1.5 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer"
+              disabled={refreshing}
+              onClick={() => refreshActive()}
+              title="Refresh now"
+              className="text-xs px-2.5 py-1.5 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] disabled:opacity-50 transition cursor-pointer"
             >
-              NETWORK_CONTEXT.md
+              {refreshing ? "Refreshing..." : "↻ Refresh"}
             </button>
+
             <button
-              disabled={busy}
-              onClick={handleSimulate}
-              className="text-xs px-3 py-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-medium hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
+              onClick={() => setSettingsOpen(true)}
+              title="Configure rule thresholds & webhook"
+              className="text-xs px-2.5 py-1.5 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer"
             >
-              {busy ? "Simulating..." : "+ Simulate Traffic"}
+              ⚙ Settings
             </button>
+
+            {health?.admin_auth_enabled && (
+              <button
+                onClick={() => setAuthModalOpen(true)}
+                title="Manage admin token"
+                className="text-xs px-2.5 py-1.5 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] transition cursor-pointer"
+              >
+                🔒 Token
+              </button>
+            )}
+
+            {simulatorEnabled && (
+              <button
+                disabled={busy}
+                onClick={handleSimulate}
+                className="text-xs px-3 py-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-medium hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
+              >
+                {busy ? "Simulating..." : "+ Simulate Traffic"}
+              </button>
+            )}
           </div>
         </div>
 
@@ -189,6 +441,8 @@ export default function App() {
           {(
             [
               ["alerts", "Alerts"],
+              ["router", "Router & Wi-Fi"],
+              ["analytics", "Analytics"],
               ["devices", "Devices"],
               ["logs", "DNS Stream"],
               ["context", "Agent Context"],
@@ -217,7 +471,7 @@ export default function App() {
               )}
               {key === "devices" && overview && (
                 <span className="ml-1.5 px-1.5 py-0.5 rounded-full text-xs mono tabular-nums bg-[var(--card)] text-[var(--muted)]">
-                  {overview.device_count}
+                  {overview.online_device_count ?? 0}/{overview.device_count}
                 </span>
               )}
               {key === "logs" && activeFilterCount > 0 && (
@@ -246,12 +500,21 @@ export default function App() {
           </div>
           <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3.5">
             <div className="text-xs text-[var(--muted)]">LAN Devices</div>
-            <div className="mt-1 flex items-baseline gap-2">
+            <div className="mt-1 flex items-baseline gap-2 flex-wrap">
               <span className="text-xl font-semibold mono tabular-nums">
-                {overview?.device_count ?? 0}
+                <span className="text-[var(--success)]">
+                  {overview?.online_device_count ?? 0}
+                </span>
+                <span className="text-[var(--muted)] text-sm">
+                  {" "}
+                  / {overview?.device_count ?? 0}
+                </span>
               </span>
-              <span className="text-xs text-[var(--warning)]">
-                {overview?.random_mac_count ?? 0} random MAC
+              <span className="text-xs text-[var(--muted)]">
+                online •{" "}
+                <span className="text-[var(--warning)]">
+                  {overview?.random_mac_count ?? 0} random MAC
+                </span>
               </span>
             </div>
           </div>
@@ -288,12 +551,12 @@ export default function App() {
           range={range}
           onRangeChange={setRange}
           onSelectBucket={(b) => {
-            setLogFilters((prev) => ({
-              ...prev,
+            handleLogFiltersChange({
+              ...logFilters,
               since: b.since,
               until: b.until,
               bucketLabel: b.label,
-            }));
+            });
             setTab("logs");
             notify(`Filtered DNS Stream to ${b.label}`);
           }}
@@ -307,25 +570,98 @@ export default function App() {
             filter={alertFilter}
             onFilterChange={setAlertFilter}
             onAck={async (id) => {
-              await api.ackAlert(id);
-              await refreshCore();
-              notify(`Alert #${id} acknowledged`);
+              try {
+                await api.ackAlert(id);
+                await refreshCore();
+                notify(`Alert #${id} acknowledged`);
+              } catch (e) {
+                handleApiError(e, "Failed to acknowledge alert");
+              }
+            }}
+            onAckAll={async (severity) => {
+              try {
+                const res = await api.ackAllAlerts(severity);
+                await refreshCore();
+                notify(`Acknowledged ${res.acknowledged} alert(s)`);
+              } catch (e) {
+                handleApiError(e, "Failed to acknowledge alerts");
+              }
             }}
             onReopen={async (id) => {
-              await api.reopenAlert(id);
-              await refreshCore();
-              notify(`Alert #${id} reopened`);
+              try {
+                await api.reopenAlert(id);
+                await refreshCore();
+                notify(`Alert #${id} reopened`);
+              } catch (e) {
+                handleApiError(e, "Failed to reopen alert");
+              }
             }}
-            onExplain={async (id) => setExplainPayload(await api.explainAlert(id))}
+            onExplain={async (id) => {
+              try {
+                setExplainPayload(await api.explainAlert(id));
+              } catch (e) {
+                handleApiError(e, "Explain failed");
+              }
+            }}
             onMute={handleMuteAlert}
+            onCreateMute={async (body) => {
+              try {
+                await api.createMute(body);
+                await refreshCore();
+                notify(`Created mute rule for ${body.rule_id}`);
+              } catch (e) {
+                handleApiError(e, "Failed to create mute rule");
+              }
+            }}
             onDeleteMute={async (id) => {
-              await api.deleteMute(id);
-              await refreshCore();
-              notify("Mute rule removed");
+              try {
+                await api.deleteMute(id);
+                await refreshCore();
+                notify("Mute rule removed");
+              } catch (e) {
+                handleApiError(e, "Failed to delete mute rule");
+              }
             }}
             onSelectDevice={handleSelectDevice}
             onJumpToLogs={(ip) => {
-              setLogFilters({ client_ip: ip });
+              handleLogFiltersChange({ client_ip: ip });
+              setTab("logs");
+            }}
+          />
+        )}
+
+        {tab === "router" && (
+          <RouterHealthPanel
+            routerStatus={routerStatus}
+            wifi={wifiStatus}
+            simulatorEnabled={simulatorEnabled}
+            busy={busy}
+            onSimulate={handleSimulate}
+            onSelectDevice={handleSelectDevice}
+          />
+        )}
+
+        {tab === "analytics" && (
+          <AnalyticsPanel
+            analytics={analytics}
+            range={range}
+            onRangeChange={setRange}
+            onFilterDomain={(domain, outcome) => {
+              handleLogFiltersChange({
+                search: domain,
+                outcome: outcome || undefined,
+              });
+              setTab("logs");
+              notify(`Filtered DNS Stream to ${domain}`);
+            }}
+            onFilterTag={(tag) => {
+              handleLogFiltersChange({ tag });
+              setTab("logs");
+              notify(`Filtered DNS Stream to tag:${tag}`);
+            }}
+            onSelectDevice={handleSelectDevice}
+            onJumpToLogs={(ip) => {
+              handleLogFiltersChange({ client_ip: ip });
               setTab("logs");
             }}
           />
@@ -337,21 +673,47 @@ export default function App() {
             category={devCategory}
             onCategoryChange={setDevCategory}
             onSelectDevice={handleSelectDevice}
-            onExplainDevice={async (mac) =>
-              setExplainPayload(await api.explainDevice(mac))
-            }
+            onExplainDevice={async (mac) => {
+              try {
+                setExplainPayload(await api.explainDevice(mac));
+              } catch (e) {
+                handleApiError(e, "Explain failed");
+              }
+            }}
+            onDeleteDevice={handleDeleteDevice}
           />
         )}
 
         {tab === "logs" && (
           <DnsStream
-            logs={logs}
+            paged={pagedLogs}
             filters={logFilters}
-            onFiltersChange={setLogFilters}
-            onExplainLog={async (id) => setExplainPayload(await api.explainLog(id))}
-            onExplainSlice={async () =>
-              setExplainPayload(await api.explainSlice(logFilters))
-            }
+            grouped={logsGrouped}
+            onGroupedChange={handleLogsGroupedChange}
+            onPageChange={setLogsOffset}
+            onFiltersChange={handleLogFiltersChange}
+            onExport={async (fmt) => {
+              try {
+                const filename = await api.exportLogs(fmt, logFilters);
+                notify(`Exported ${filename}`);
+              } catch (e) {
+                handleApiError(e, "Export failed");
+              }
+            }}
+            onExplainLog={async (id) => {
+              try {
+                setExplainPayload(await api.explainLog(id));
+              } catch (e) {
+                handleApiError(e, "Explain failed");
+              }
+            }}
+            onExplainSlice={async () => {
+              try {
+                setExplainPayload(await api.explainSlice(logFilters));
+              } catch (e) {
+                handleApiError(e, "Explain failed");
+              }
+            }}
           />
         )}
 
@@ -386,9 +748,16 @@ export default function App() {
         detail={deviceDetail}
         onClose={() => setDeviceDetail(null)}
         onSave={handleSaveDevice}
-        onExplain={async (mac) => setExplainPayload(await api.explainDevice(mac))}
+        onDelete={handleDeleteDevice}
+        onExplain={async (mac) => {
+          try {
+            setExplainPayload(await api.explainDevice(mac));
+          } catch (e) {
+            handleApiError(e, "Explain failed");
+          }
+        }}
         onJumpToLogs={(ip) => {
-          setLogFilters({ client_ip: ip });
+          handleLogFiltersChange({ client_ip: ip });
           setTab("logs");
         }}
       />
@@ -398,6 +767,83 @@ export default function App() {
         onClose={() => setExplainPayload(null)}
         onNotify={notify}
       />
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onNotify={notify}
+        onUnauthorized={() => setAuthModalOpen(true)}
+      />
+
+      {/* Admin Token Unlock Modal */}
+      {authModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <form
+            onSubmit={handleUnlockSubmit}
+            className="w-full max-w-md bg-[var(--card)] border border-[var(--border)] rounded-xl overflow-hidden shadow-2xl"
+          >
+            <div className="px-5 py-3.5 border-b border-[var(--border)] flex items-center justify-between">
+              <div>
+                <div className="text-xs text-[var(--primary)] font-medium">
+                  Admin Authentication Required
+                </div>
+                <h3 className="text-sm font-semibold">Unlock OpenWrt Watchdog</h3>
+              </div>
+              {getAdminToken() && (
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(false)}
+                  className="text-xs px-2 py-1 rounded hover:bg-[var(--bg)] text-[var(--muted)] cursor-pointer"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <p className="text-[var(--muted)] leading-relaxed">
+                This dashboard has <code className="mono">WATCHDOG_ADMIN_TOKEN</code> enabled.
+                Enter your bearer token to unlock API access for this browser session.
+              </p>
+              <label className="block space-y-1">
+                <span className="text-[var(--muted)]">Admin Token</span>
+                <input
+                  type="password"
+                  autoFocus
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="Paste WATCHDOG_ADMIN_TOKEN..."
+                  className="w-full px-3 py-2 rounded-md bg-[var(--bg)] border border-[var(--border)] text-[var(--fg)] mono focus:outline-none focus:border-[var(--primary)]"
+                />
+              </label>
+              {authError && (
+                <div className="p-2.5 rounded bg-[var(--error)]/15 border border-[var(--error)]/30 text-[var(--error)]">
+                  {authError}
+                </div>
+              )}
+            </div>
+            <div className="px-5 py-3 border-t border-[var(--border)] flex items-center justify-between gap-2 bg-[var(--bg)]/50">
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminToken(null);
+                  setTokenInput("");
+                  setAuthError(null);
+                  notify("Cleared stored admin token");
+                }}
+                className="text-xs px-2.5 py-1.5 rounded-md text-[var(--muted)] hover:text-[var(--error)] cursor-pointer"
+              >
+                Clear Token
+              </button>
+              <button
+                type="submit"
+                className="text-xs px-4 py-1.5 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-medium hover:opacity-90 transition cursor-pointer"
+              >
+                Unlock
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {toast && (
         <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg bg-[var(--card)] border border-[var(--primary)] text-xs shadow-lg">

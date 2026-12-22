@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
+import json
 import logging
+import urllib.parse
 from contextlib import asynccontextmanager
 from typing import Any
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings
 from app.db import WatchdogDB
@@ -21,7 +25,14 @@ from app.explain import (
     build_log_prompt,
     build_slice_prompt,
 )
-from app.ingest import SyslogUDPProtocol, ingest_dhcp_leases, ingest_syslog_lines
+from app.ingest import (
+    CollectorStats,
+    SyslogUDPProtocol,
+    ingest_dhcp_leases,
+    ingest_router_telemetry,
+    ingest_syslog_lines,
+)
+from app.rules import VALID_WEBHOOK_FORMATS, send_test_webhook
 from app.security import (
     ExplainNonceStore,
     IPNetwork,
@@ -33,6 +44,8 @@ from app.security import (
 from app.simulator import run_simulation
 
 logger = logging.getLogger(__name__)
+
+MAX_TELEMETRY_PAYLOAD_BYTES = 1_048_576
 
 _SECURITY_HEADERS: dict[str, str] = {
     "X-Frame-Options": "DENY",
@@ -61,6 +74,36 @@ class SyslogPayload(BaseModel):
     lines: list[str] = Field(..., max_length=2000)
 
 
+class TelemetryPayload(BaseModel):
+    timestamp: str | None = Field(default=None, max_length=64)
+    router_name: str | None = Field(default=None, max_length=120)
+    openwrt_release_raw: str | None = Field(default=None, max_length=16_384)
+    loadavg_raw: str | None = Field(default=None, max_length=512)
+    uptime_raw: str | None = Field(default=None, max_length=512)
+    meminfo_raw: str | None = Field(default=None, max_length=32_768)
+    temp_raw: str | None = Field(default=None, max_length=4096)
+    net_dev_raw: str | None = Field(default=None, max_length=65_536)
+    wan_status_raw: str | None = Field(default=None, max_length=65_536)
+    neighbors_raw: str | None = Field(default=None, max_length=262_144)
+    odhcpd_raw: str | None = Field(default=None, max_length=131_072)
+    wifi_raw: str | None = Field(default=None, max_length=262_144)
+    wireguard_raw: str | None = Field(default=None, max_length=65_536)
+    # Optional structured equivalents
+    openwrt_version: str | None = Field(default=None, max_length=120)
+    uptime_seconds: int | None = Field(default=None, ge=0)
+    load_1m: float | None = None
+    load_5m: float | None = None
+    load_15m: float | None = None
+    mem_total_kb: int | None = Field(default=None, ge=0)
+    mem_available_kb: int | None = Field(default=None, ge=0)
+    temp_c: float | None = None
+    wan: dict[str, Any] | None = None
+    interfaces: list[dict[str, Any]] | None = None
+    neighbors: list[dict[str, Any]] | None = None
+    wifi_clients: list[dict[str, Any]] | None = None
+    wireguard_peers: list[dict[str, Any]] | None = None
+
+
 class DevicePatchPayload(BaseModel):
     custom_name: str | None = Field(default=None, max_length=120)
     category: str | None = Field(
@@ -79,6 +122,35 @@ class MuteRuleCreatePayload(BaseModel):
     reason: str = Field(default="", max_length=300)
 
 
+class AckAllPayload(BaseModel):
+    severity: str | None = Field(
+        default=None, pattern="^(all|normal|worth_a_look|suspicious)$"
+    )
+
+
+class SettingsPatchPayload(BaseModel):
+    new_domain_burst_threshold: int | None = Field(default=None, ge=1, le=1000)
+    new_domain_burst_suspicious: int | None = Field(default=None, ge=1, le=2000)
+    query_spike_floor: int | None = Field(default=None, ge=5, le=100_000)
+    query_spike_multiplier: float | None = Field(default=None, ge=1.1, le=100.0)
+    nxdomain_burst_threshold: int | None = Field(default=None, ge=1, le=5000)
+    servfail_spike_threshold: int | None = Field(default=None, ge=1, le=5000)
+    dns_tunneling_subdomains: int | None = Field(default=None, ge=3, le=500)
+    dns_tunneling_txt_burst: int | None = Field(default=None, ge=3, le=2000)
+    wifi_auth_failure_threshold: int | None = Field(default=None, ge=1, le=500)
+    webhook_url: str | None = Field(default=None, max_length=512)
+    webhook_format: str | None = Field(
+        default=None, pattern="^(|generic|ntfy|discord|slack)$"
+    )
+
+
+class WebhookTestPayload(BaseModel):
+    webhook_url: str | None = Field(default=None, max_length=512)
+    webhook_format: str | None = Field(
+        default=None, pattern="^(|generic|ntfy|discord|slack)$"
+    )
+
+
 class SliceExplainPayload(BaseModel):
     search: str | None = Field(default=None, max_length=255)
     client_ip: str | None = Field(default=None, max_length=64)
@@ -95,15 +167,73 @@ class ExplainConsumePayload(BaseModel):
     target: str = Field(..., min_length=1, max_length=128)
 
 
+def _parse_probe_targets(raw_targets: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
+    parsed: list[tuple[str, int]] = []
+    for item in raw_targets:
+        s = item.strip()
+        if not s:
+            continue
+        if ":" in s:
+            host, port_str = s.rsplit(":", 1)
+            try:
+                port = int(port_str)
+            except ValueError:
+                port = 53
+        else:
+            host, port = s, 53
+        host = host.strip("[] ")
+        if host and 1 <= port <= 65535:
+            parsed.append((host, port))
+    return tuple(parsed) or (("1.1.1.1", 53), ("9.9.9.9", 53))
+
+
+def _sanitize_csv_cell(value: Any) -> str:
+    text = "" if value is None else str(value)
+    if text and (
+        text[0] in ("=", "+", "-", "@", "\t", "\r")
+        or text.lstrip().startswith(("=", "+", "-", "@"))
+    ):
+        return "'" + text
+    return text
+
+
+async def _parse_bounded_telemetry(request: Request) -> TelemetryPayload:
+    cl = request.headers.get("content-length")
+    if cl:
+        try:
+            if int(cl) > MAX_TELEMETRY_PAYLOAD_BYTES:
+                raise HTTPException(
+                    status_code=413, detail="Telemetry payload exceeds 1 MB limit"
+                )
+        except ValueError:
+            pass
+    raw = await request.body()
+    if len(raw) > MAX_TELEMETRY_PAYLOAD_BYTES:
+        raise HTTPException(
+            status_code=413, detail="Telemetry payload exceeds 1 MB limit"
+        )
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=422, detail="Telemetry payload must be a JSON object")
+    try:
+        return TelemetryPayload.model_validate(data)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+
 def create_ingest_app(
     db: WatchdogDB,
     cfg: Settings,
     allowed_networks: tuple[IPNetwork, ...] = (),
+    collector_stats: CollectorStats | None = None,
 ) -> FastAPI:
     """Dedicated minimal FastAPI app for LAN-facing router ingestion only."""
     ingest_app = FastAPI(
         title="OpenWrt Network Watchdog Ingest",
-        version="0.2.0",
+        version="0.3.0",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -131,11 +261,35 @@ def create_ingest_app(
 
     @ingest_app.post("/api/ingest/leases", dependencies=[Depends(_guard_ingest)])
     def ingest_leases_only(body: LeasesPayload) -> dict[str, Any]:
-        return ingest_dhcp_leases(db, body.content, webhook_url=cfg.webhook_url)
+        return ingest_dhcp_leases(
+            db,
+            body.content,
+            webhook_url=cfg.webhook_url,
+            webhook_format=cfg.webhook_format,
+            stats=collector_stats,
+        )
 
     @ingest_app.post("/api/ingest/syslog", dependencies=[Depends(_guard_ingest)])
     def ingest_syslog_only(body: SyslogPayload) -> dict[str, Any]:
-        return ingest_syslog_lines(db, body.lines, webhook_url=cfg.webhook_url)
+        return ingest_syslog_lines(
+            db,
+            body.lines,
+            webhook_url=cfg.webhook_url,
+            webhook_format=cfg.webhook_format,
+            stats=collector_stats,
+        )
+
+    @ingest_app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])
+    async def ingest_telemetry_only(request: Request) -> dict[str, Any]:
+        payload = await _parse_bounded_telemetry(request)
+        return await asyncio.to_thread(
+            ingest_router_telemetry,
+            db,
+            payload.model_dump(exclude_none=True),
+            webhook_url=cfg.webhook_url,
+            webhook_format=cfg.webhook_format,
+            stats=collector_stats,
+        )
 
     return ingest_app
 
@@ -145,6 +299,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     allowed_networks = parse_allowed_networks(cfg.allowed_ingest_ips)
     db = WatchdogDB(cfg.db_path)
     explain_nonces = ExplainNonceStore()
+    collector_stats = CollectorStats()
 
     def _guard_admin(request: Request) -> None:
         enforce_csrf_protection(request, allowed_origins=cfg.cors_origins)
@@ -165,11 +320,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         nonce = explain_nonces.issue(kind, target, payload)
         return attach_uri_nonce(payload, nonce)
 
+    def _effective_settings() -> dict[str, Any]:
+        current = db.get_settings()
+        if not current.get("webhook_url") and cfg.webhook_url:
+            current["webhook_url"] = cfg.webhook_url
+        if not current.get("webhook_format"):
+            current["webhook_format"] = cfg.webhook_format
+        current["env_webhook_configured"] = bool(cfg.webhook_url)
+        return current
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         transport: asyncio.BaseTransport | None = None
         prune_task: asyncio.Task[None] | None = None
         syslog_worker_task: asyncio.Task[None] | None = None
+        wan_probe_task: asyncio.Task[None] | None = None
         ingest_server: uvicorn.Server | None = None
         ingest_task: asyncio.Task[None] | None = None
 
@@ -185,7 +350,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         cfg.retention_days,
                     )
             except Exception:
-                logger.exception("Failed to prune old dns_queries")
+                logger.exception("Failed to prune old records")
 
         async def _prune_loop() -> None:
             while True:
@@ -215,6 +380,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             db,
                             batch,
                             webhook_url=cfg.webhook_url,
+                            webhook_format=cfg.webhook_format,
+                            stats=collector_stats,
                         )
                     except Exception:
                         logger.exception("Failed to ingest queued syslog batch")
@@ -225,8 +392,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     lambda: SyslogUDPProtocol(
                         db,
                         webhook_url=cfg.webhook_url,
+                        webhook_format=cfg.webhook_format,
                         allowed_networks=allowed_networks,
                         queue=syslog_queue,
+                        stats=collector_stats,
                     ),
                     local_addr=(cfg.syslog_host, cfg.syslog_port),
                 )
@@ -242,8 +411,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     cfg.syslog_port,
                 )
 
+        if cfg.enable_wan_probe:
+            probe_targets = _parse_probe_targets(cfg.wan_probe_targets)
+            probe_interval = max(10, int(cfg.wan_probe_interval_seconds))
+
+            async def _wan_probe_loop() -> None:
+                try:
+                    from app.wan_probe import probe_wan_once
+                except ImportError:
+                    logger.warning(
+                        "WAN probe enabled but app.wan_probe module is unavailable"
+                    )
+                    return
+                while True:
+                    try:
+                        results = await asyncio.to_thread(
+                            probe_wan_once, probe_targets
+                        )
+                        if results:
+                            await asyncio.to_thread(db.insert_wan_probes, results)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.debug("WAN probe iteration failed", exc_info=True)
+                    await asyncio.sleep(probe_interval)
+
+            wan_probe_task = asyncio.create_task(_wan_probe_loop())
+            logger.info(
+                "Started WAN availability probe every %ds against %s",
+                probe_interval,
+                ", ".join(f"{h}:{p}" for h, p in probe_targets),
+            )
+
         if cfg.ingest_port > 0:
-            ingest_subapp = create_ingest_app(db, cfg, allowed_networks)
+            ingest_subapp = create_ingest_app(
+                db, cfg, allowed_networks, collector_stats=collector_stats
+            )
             ingest_config = uvicorn.Config(
                 ingest_subapp,
                 host=cfg.ingest_host,
@@ -261,6 +464,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
 
         yield
+        if wan_probe_task is not None:
+            wan_probe_task.cancel()
+            try:
+                await wan_probe_task
+            except asyncio.CancelledError:
+                pass
         if ingest_server is not None:
             ingest_server.should_exit = True
         if ingest_task is not None:
@@ -284,9 +493,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
         db.close()
 
-    app = FastAPI(title="OpenWrt Network Watchdog", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="OpenWrt Network Watchdog", version="0.3.0", lifespan=lifespan)
     app.state.db = db
     app.state.settings = cfg
+    app.state.collector_stats = collector_stats
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
@@ -306,6 +516,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
+        snap = collector_stats.snapshot()
         return {
             "status": "ok",
             "syslog_port": cfg.syslog_port,
@@ -314,15 +525,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "ingest_auth_enabled": bool(cfg.ingest_token),
             "admin_auth_enabled": bool(cfg.admin_token),
             "simulator_enabled": cfg.enable_simulator,
+            "wan_probe_enabled": cfg.enable_wan_probe,
+            "last_syslog_at": snap["last_syslog_at"],
+            "last_lease_sync_at": snap["last_lease_sync_at"],
+            "last_telemetry_at": snap["last_telemetry_at"],
+            "collector_status": snap["collector_status"],
+            "syslog_dropped_datagrams": snap["syslog_dropped_datagrams"],
+            "db_size_bytes": db.get_db_size_bytes(),
         }
 
     @app.get("/api/overview", dependencies=[Depends(_guard_admin)])
     def overview() -> dict[str, Any]:
-        return db.get_overview()
+        data = db.get_overview()
+        snap = collector_stats.snapshot()
+        data.update(
+            {
+                "collector_status": snap["collector_status"],
+                "last_syslog_at": snap["last_syslog_at"],
+                "last_lease_sync_at": snap["last_lease_sync_at"],
+                "last_telemetry_at": snap["last_telemetry_at"],
+                "db_size_bytes": db.get_db_size_bytes(),
+            }
+        )
+        return data
 
     @app.get("/api/timeline", dependencies=[Depends(_guard_admin)])
     def timeline(range: str = Query(default="24h", pattern="^(1h|24h|7d)$")) -> list[dict[str, Any]]:
         return db.get_timeline(range)
+
+    @app.get("/api/analytics", dependencies=[Depends(_guard_admin)])
+    def analytics(range: str = Query(default="24h", pattern="^(1h|24h|7d)$")) -> dict[str, Any]:
+        return db.get_analytics(range)
 
     @app.get("/api/alerts", dependencies=[Depends(_guard_admin)])
     def list_alerts(
@@ -331,6 +564,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         limit: int = Query(default=100, ge=1, le=500),
     ) -> list[dict[str, Any]]:
         return db.list_alerts(status=status, severity=severity, limit=limit)
+
+    @app.post("/api/alerts/ack-all", dependencies=[Depends(_guard_admin)])
+    def acknowledge_all_alerts(
+        severity: str | None = Query(
+            default=None, pattern="^(all|normal|worth_a_look|suspicious)$"
+        ),
+        body: AckAllPayload | None = Body(default=None),
+    ) -> dict[str, int]:
+        eff_severity = severity or (body.severity if body else None)
+        count = db.ack_all_alerts(severity=eff_severity)
+        return {"acknowledged": count}
 
     @app.post("/api/alerts/{alert_id}/ack", dependencies=[Depends(_guard_admin)])
     def acknowledge_alert(alert_id: int) -> dict[str, Any]:
@@ -399,6 +643,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Device not found")
         return updated
 
+    @app.delete("/api/devices/{mac}", dependencies=[Depends(_guard_admin)])
+    def delete_device(mac: str) -> dict[str, Any]:
+        ok = db.delete_device(mac)
+        if not ok:
+            raise HTTPException(status_code=404, detail="Device not found")
+        return {"deleted": True, "mac": mac.strip().lower()}
+
     @app.get("/api/devices/{mac}/explain", dependencies=[Depends(_guard_admin)])
     def explain_device(mac: str) -> dict[str, Any]:
         payload = build_device_prompt(db, cfg, mac)
@@ -426,6 +677,89 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             since=since,
             until=until,
             limit=limit,
+        )
+
+    @app.get("/api/logs/paged", dependencies=[Depends(_guard_admin)])
+    def list_logs_paged(
+        search: str | None = Query(default=None),
+        client_ip: str | None = Query(default=None),
+        client_mac: str | None = Query(default=None),
+        outcome: str | None = Query(default=None),
+        tag: str | None = Query(default=None),
+        since: str | None = Query(default=None),
+        until: str | None = Query(default=None),
+        grouped: bool = Query(default=False),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0, le=100_000),
+    ) -> dict[str, Any]:
+        return db.list_dns_logs_paged(
+            search=search,
+            client_ip=client_ip,
+            client_mac=client_mac,
+            outcome=outcome,
+            tag=tag,
+            since=since,
+            until=until,
+            grouped=grouped,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/logs/export", dependencies=[Depends(_guard_admin)])
+    def export_logs(
+        format: str = Query(default="csv", pattern="^(csv|json)$"),
+        search: str | None = Query(default=None),
+        client_ip: str | None = Query(default=None),
+        client_mac: str | None = Query(default=None),
+        outcome: str | None = Query(default=None),
+        tag: str | None = Query(default=None),
+        since: str | None = Query(default=None),
+        until: str | None = Query(default=None),
+        limit: int = Query(default=1000, ge=1, le=2000),
+    ) -> Response:
+        rows = db.list_dns_logs(
+            search=search,
+            client_ip=client_ip,
+            client_mac=client_mac,
+            outcome=outcome,
+            tag=tag,
+            since=since,
+            until=until,
+            limit=limit,
+        )
+        if format == "json":
+            return Response(
+                content=json.dumps(rows, indent=2),
+                media_type="application/json; charset=utf-8",
+                headers={
+                    "Content-Disposition": 'attachment; filename="openwrt-dns-logs.json"'
+                },
+            )
+
+        columns = [
+            "id",
+            "timestamp",
+            "query_id",
+            "client_ip",
+            "client_mac",
+            "query_type",
+            "domain",
+            "action",
+            "rcode",
+            "domain_tag",
+            "upstream_or_reply",
+        ]
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(columns)
+        for row in rows:
+            writer.writerow([_sanitize_csv_cell(row.get(col, "")) for col in columns])
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="openwrt-dns-logs.csv"'
+            },
         )
 
     @app.post("/api/logs/explain", dependencies=[Depends(_guard_admin)])
@@ -460,19 +794,100 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return payload
 
+    @app.get("/api/router/status", dependencies=[Depends(_guard_admin)])
+    def router_status() -> dict[str, Any]:
+        return db.get_router_status()
+
+    @app.get("/api/wifi", dependencies=[Depends(_guard_admin)])
+    def wifi_status() -> dict[str, Any]:
+        return db.list_wifi_status()
+
+    @app.get("/api/settings", dependencies=[Depends(_guard_admin)])
+    def get_settings() -> dict[str, Any]:
+        return _effective_settings()
+
+    @app.patch("/api/settings", dependencies=[Depends(_guard_admin)])
+    def patch_settings(body: SettingsPatchPayload) -> dict[str, Any]:
+        patch = body.model_dump(exclude_none=True)
+        if "webhook_url" in patch:
+            url = str(patch["webhook_url"]).strip()
+            if url:
+                parsed = urllib.parse.urlparse(url)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="webhook_url must be an http:// or https:// URL",
+                    )
+            patch["webhook_url"] = url
+        if "webhook_format" in patch:
+            fmt = str(patch["webhook_format"]).strip().lower()
+            if fmt and fmt not in VALID_WEBHOOK_FORMATS:
+                raise HTTPException(
+                    status_code=422,
+                    detail="webhook_format must be generic, ntfy, discord, or slack",
+                )
+            patch["webhook_format"] = fmt
+        db.update_settings(patch)
+        return _effective_settings()
+
+    @app.post("/api/webhook/test", dependencies=[Depends(_guard_admin)])
+    async def test_webhook(
+        body: WebhookTestPayload | None = Body(default=None),
+    ) -> dict[str, Any]:
+        eff = _effective_settings()
+        url = (
+            body.webhook_url.strip()
+            if body and body.webhook_url is not None and body.webhook_url.strip()
+            else str(eff.get("webhook_url") or "")
+        )
+        fmt = (
+            body.webhook_format.strip().lower()
+            if body and body.webhook_format is not None and body.webhook_format.strip()
+            else str(eff.get("webhook_format") or "generic")
+        )
+        return await asyncio.to_thread(send_test_webhook, url, fmt)
+
     @app.post("/api/ingest/leases", dependencies=[Depends(_guard_ingest)])
     def ingest_leases_endpoint(body: LeasesPayload) -> dict[str, Any]:
-        return ingest_dhcp_leases(db, body.content, webhook_url=cfg.webhook_url)
+        return ingest_dhcp_leases(
+            db,
+            body.content,
+            webhook_url=cfg.webhook_url,
+            webhook_format=cfg.webhook_format,
+            stats=collector_stats,
+        )
 
     @app.post("/api/ingest/syslog", dependencies=[Depends(_guard_ingest)])
     def ingest_syslog_endpoint(body: SyslogPayload) -> dict[str, Any]:
-        return ingest_syslog_lines(db, body.lines, webhook_url=cfg.webhook_url)
+        return ingest_syslog_lines(
+            db,
+            body.lines,
+            webhook_url=cfg.webhook_url,
+            webhook_format=cfg.webhook_format,
+            stats=collector_stats,
+        )
+
+    @app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])
+    async def ingest_telemetry_endpoint(request: Request) -> dict[str, Any]:
+        payload = await _parse_bounded_telemetry(request)
+        return await asyncio.to_thread(
+            ingest_router_telemetry,
+            db,
+            payload.model_dump(exclude_none=True),
+            webhook_url=cfg.webhook_url,
+            webhook_format=cfg.webhook_format,
+            stats=collector_stats,
+        )
 
     @app.post("/api/simulate", dependencies=[Depends(_guard_admin)])
     def simulate() -> dict[str, Any]:
         if not cfg.enable_simulator:
             raise HTTPException(status_code=403, detail="Simulator is disabled")
-        return run_simulation(db)
+        res = run_simulation(db)
+        collector_stats.record_leases()
+        collector_stats.record_syslog(int(res.get("syslog", {}).get("ingested", 0)))
+        collector_stats.record_telemetry()
+        return res
 
     @app.get(
         "/api/context",

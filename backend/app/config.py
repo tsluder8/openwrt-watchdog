@@ -25,6 +25,10 @@ class Settings:
     cors_origins: tuple[str, ...] = ()
     enable_simulator: bool = True
     allow_unauthenticated_ingest: bool = False
+    webhook_format: str = "generic"
+    enable_wan_probe: bool = False
+    wan_probe_interval_seconds: int = 60
+    wan_probe_targets: tuple[str, ...] = ("1.1.1.1:53", "9.9.9.9:53")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -44,6 +48,23 @@ class Settings:
         cors_origins = tuple(
             item.strip().rstrip("/") for item in raw_cors.split(",") if item.strip()
         )
+        raw_webhook_fmt = (
+            os.environ.get("WATCHDOG_WEBHOOK_FORMAT", "generic").strip().lower()
+        )
+        webhook_format = (
+            raw_webhook_fmt
+            if raw_webhook_fmt in ("generic", "ntfy", "discord", "slack")
+            else "generic"
+        )
+        raw_probe_targets = os.environ.get(
+            "WATCHDOG_WAN_PROBE_TARGETS", "1.1.1.1:53,9.9.9.9:53"
+        )
+        wan_probe_targets = tuple(
+            item.strip() for item in raw_probe_targets.split(",") if item.strip()
+        ) or ("1.1.1.1:53", "9.9.9.9:53")
+        wan_probe_interval = max(
+            10, int(os.environ.get("WATCHDOG_WAN_PROBE_INTERVAL_SECONDS", "60"))
+        )
         return cls(
             db_path=Path(os.environ.get("WATCHDOG_DB_PATH", str(default_db))),
             syslog_host=os.environ.get("WATCHDOG_SYSLOG_HOST", "0.0.0.0"),
@@ -61,6 +82,7 @@ class Settings:
                 "WATCHDOG_API_BASE_URL", "http://localhost:8080"
             ),
             webhook_url=os.environ.get("WATCHDOG_WEBHOOK_URL", "").strip(),
+            webhook_format=webhook_format,
             ingest_host=os.environ.get("WATCHDOG_INGEST_HOST", "0.0.0.0"),
             ingest_port=int(os.environ.get("WATCHDOG_INGEST_PORT", "0")),
             ingest_token=os.environ.get("WATCHDOG_INGEST_TOKEN", "").strip(),
@@ -72,4 +94,7 @@ class Settings:
                 "WATCHDOG_ALLOW_UNAUTHENTICATED_INGEST", "0"
             )
             == "1",
+            enable_wan_probe=os.environ.get("WATCHDOG_ENABLE_WAN_PROBE", "1") == "1",
+            wan_probe_interval_seconds=wan_probe_interval,
+            wan_probe_targets=wan_probe_targets,
         )

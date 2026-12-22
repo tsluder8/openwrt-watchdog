@@ -63,6 +63,10 @@ podman run -d \
   -v "$REPO_ROOT/data:/app/data:Z" \
   -e "WATCHDOG_RETENTION_DAYS=${WATCHDOG_RETENTION_DAYS:-14}" \
   -e "WATCHDOG_WEBHOOK_URL=${WATCHDOG_WEBHOOK_URL:-}" \
+  -e "WATCHDOG_WEBHOOK_FORMAT=${WATCHDOG_WEBHOOK_FORMAT:-generic}" \
+  -e "WATCHDOG_ENABLE_WAN_PROBE=${WATCHDOG_ENABLE_WAN_PROBE:-1}" \
+  -e "WATCHDOG_WAN_PROBE_INTERVAL_SECONDS=${WATCHDOG_WAN_PROBE_INTERVAL_SECONDS:-60}" \
+  -e "WATCHDOG_WAN_PROBE_TARGETS=${WATCHDOG_WAN_PROBE_TARGETS:-1.1.1.1:53,9.9.9.9:53}" \
   -e "WATCHDOG_INGEST_PORT=8081" \
   -e "WATCHDOG_INGEST_TOKEN=${INGEST_TOKEN}" \
   -e "WATCHDOG_ADMIN_TOKEN=${WATCHDOG_ADMIN_TOKEN:-}" \
@@ -71,6 +75,6 @@ podman run -d \
   "$IMAGE_NAME"
 
 echo "==> Running! Dashboard (localhost-only): http://${HTTP_BIND}:${HTTP_PORT}"
-echo "==> Authenticated OpenWrt Ingest API:    http://<HOST_LAN_IP>:${INGEST_PORT}/api/ingest/leases"
+echo "==> Authenticated OpenWrt Ingest API:    http://<HOST_LAN_IP>:${INGEST_PORT}/api/ingest/{leases,telemetry}"
 echo "==> Ingest token stored at (0600):       $TOKEN_FILE"
 echo "==> Host SQLite DB (read-only for agents): $REPO_ROOT/data/watchdog.db"

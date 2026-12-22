@@ -1,6 +1,6 @@
 # OpenWrt Network Watchdog Dashboard
 
-Local-first OpenWrt DNS & DHCP watchdog dashboard running in hardened rootless **Podman** on Linux, built with **Python 3.12 (FastAPI + SQLite WAL)** and **React (Vite + TypeScript)**. Instead of running a local LLM, it combines fast deterministic anomaly rules with an on-demand **Explain** workflow backed by [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) for read-only investigation with your Omarchy agent or any frontier model.
+Local-first OpenWrt DNS, DHCP, Wi-Fi, and router health watchdog dashboard running in hardened rootless **Podman** on Linux, built with **Python 3.12 (FastAPI + SQLite WAL)** and **React (Vite + TypeScript)**. Instead of running a local LLM, it combines fast deterministic anomaly rules with an on-demand **Explain** workflow backed by [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) for read-only investigation with your Omarchy agent or any frontier model.
 
 ## How It Works
 
@@ -10,14 +10,20 @@ Local-first OpenWrt DNS & DHCP watchdog dashboard running in hardened rootless *
 
 | Listener / Path | Scope | Protection | Purpose |
 |---|---|---|---|
-| `127.0.0.1:8080/tcp` | Localhost only | CSP & security headers, Origin/Fetch Metadata CSRF checks, optional `WATCHDOG_ADMIN_TOKEN` | React web UI, management REST API, one-time Explain nonce handoff |
-| `0.0.0.0:8081/tcp` | LAN | Constant-time Bearer token (`data/.ingest_token`) + optional IP/CIDR allowlist | Dedicated router ingest API (`/api/ingest/leases`, `/api/ingest/syslog`, `/api/health`) |
-| `0.0.0.0:5514/udp` | LAN | Optional IP/CIDR allowlist (`WATCHDOG_ALLOWED_INGEST_IPS`) | OpenWrt `dnsmasq` remote syslog stream (`log-queries=extra`) |
+| `127.0.0.1:8080/tcp` | Localhost only | CSP & security headers, Origin/Fetch Metadata CSRF checks, optional `WATCHDOG_ADMIN_TOKEN` | React web UI, management/analytics/settings REST API, one-time Explain nonce handoff |
+| `0.0.0.0:8081/tcp` | LAN | Constant-time Bearer token (`data/.ingest_token`) + optional IP/CIDR allowlist | Dedicated router ingest API (`/api/ingest/leases`, `/api/ingest/telemetry`, `/api/ingest/syslog`, `/api/health`) |
+| `0.0.0.0:5514/udp` | LAN | Optional IP/CIDR allowlist (`WATCHDOG_ALLOWED_INGEST_IPS`) | OpenWrt `dnsmasq` (`log-queries=extra`) & `hostapd` Wi-Fi remote syslog stream |
 | `./data/` (`0700`) | Host bind mount | `watchdog.db` & `.ingest_token` locked to `0600` | Persistent SQLite WAL storage (14-day retention) and safe `sqlite3 -readonly` agent access |
 
 ### Highlights
-- **DNS & DHCP Telemetry:** Correlates `dnsmasq` `log-queries=extra` transactions (`query_id` → client IP/MAC) with `/tmp/dhcp.leases` snapshots, offline OUI vendor lookups, randomized-MAC detection, local domain tags, and Shannon entropy.
-- **7 Deterministic Rules:** `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, and `doh_canary`, with automatic 30-minute roll-up, mute/allowlist rules, and optional async webhook delivery.
+- **DNS, DHCP & Passive Router Telemetry:** Correlates `dnsmasq` `log-queries=extra` transactions (`query_id` → client IP/MAC) and `hostapd` Wi-Fi syslog events with `/tmp/dhcp.leases` snapshots and passive `/api/ingest/telemetry` payloads (router CPU load, uptime, RAM, SoC temperature, WAN status, `/proc/net/dev` interface counters, Wi-Fi associated stations, WireGuard peer counters with PSKs redacted on-router, and ARP/IPv6 neighbor tables). Enriches devices with an expanded offline IEEE OUI vendor table, randomized-MAC detection, local domain tags, and CDN/reverse-DNS-exempt Shannon entropy.
+- **Global DNS Analytics & ThinkPad-Side WAN Probe:** Tracks top queried domains, top clients, query types, cache/block/rcode breakdowns, and domain tags alongside a lightweight host-side TCP connect WAN latency & reachability probe (`1.1.1.1:53`, `9.9.9.9:53` by default — uses standard TCP sockets with no raw ICMP, works under `--cap-drop=ALL`, and adds zero router load).
+- **9 Deterministic Rules & Configurable Alerts:** `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, `doh_canary`, `dns_tunneling`, and `wifi_auth_failure_burst`, with UI-tunable thresholds (`app_settings`), automatic 30-minute roll-up, mute/allowlist rules, and multi-format async webhook delivery (`generic`, `ntfy`, `discord`, `slack`) with one-click test notifications.
+- **Zero-Network-Impact Design:** Built to keep your OpenWrt router's forwarding path completely untouched:
+  - **No `conntrack` / `nftables` / flow-offloading disruption:** Never scrapes connection tracking tables or modifies firewall/offloading rules.
+  - **No active Wi-Fi scans:** Reads only associated stations passively via `ubus call hostapd.* get_clients` / `iwinfo` (never runs `iw scan` or disconnects clients).
+  - **Zero router flash writes on push:** Periodic shipper runs serialize payloads in `0600` tmpfs files under `/tmp` and clean them up immediately.
+  - **Fire-and-forget UDP syslog & fail-fast HTTP:** OpenWrt `logd` uses UDP (`log_proto=udp`) so `dnsmasq` and `hostapd` never block if the Watchdog host is asleep or offline, and HTTP pushes fail fast (`--timeout=5`, single attempt).
 - **Hardened Explain Workflow:** Sanitizes and delimits untrusted network telemetry inside `<untrusted_network_data>` tags and uses one-time launch nonces (`openwrt-explain://`) for safe local agent handoff.
 
 ---
@@ -41,7 +47,7 @@ npm install
 npm run dev
 ```
 
-Open `http://localhost:5173` (Vite proxies `/api` to `http://localhost:8080`). Click **Simulate Traffic** in the header to populate sample OpenWrt devices, `log-queries=extra` DNS logs, and anomalies immediately.
+Open `http://localhost:5173` (Vite proxies `/api` to `http://localhost:8080`). Click **Simulate Traffic** in the header to populate sample OpenWrt devices, `log-queries=extra` DNS logs, router/Wi-Fi telemetry, and anomalies immediately.
 
 ---
 
@@ -67,15 +73,19 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Host interface for the dashboard/API (`:8080`). `run-podman.sh` refuses non-loopback binds unless `WATCHDOG_ADMIN_TOKEN` is also set. |
 | `WATCHDOG_ADMIN_TOKEN` | *(empty)* | Required alongside non-loopback `WATCHDOG_HTTP_BIND`; enforces bearer auth on all management API routes. |
 | `WATCHDOG_ENABLE_SIMULATOR` | `0` (`1` in local dev) | Disables `POST /api/simulate` in Podman so live data cannot be polluted; set `1` to re-enable. |
-| `WATCHDOG_RETENTION_DAYS` | `14` | Days to retain `dns_queries` before periodic pruning (runs at startup and every 6 hours). |
-| `WATCHDOG_WEBHOOK_URL` | *(empty)* | Optional `http://` or `https://` webhook for `worth_a_look` / `suspicious` alerts (redirects blocked). |
+| `WATCHDOG_RETENTION_DAYS` | `14` | Days to retain `dns_queries`, `router_snapshots`, `wifi_events`, `wan_probes`, and acknowledged alerts before periodic pruning (runs at startup and every 6 hours). |
+| `WATCHDOG_WEBHOOK_URL` | *(empty)* | Optional `http://` or `https://` webhook for `worth_a_look` / `suspicious` alerts (redirects blocked; can also be set in the Settings UI). |
+| `WATCHDOG_WEBHOOK_FORMAT` | `generic` | Webhook payload format: `generic` (JSON), `ntfy`, `discord`, or `slack` (can also be set in the Settings UI). |
+| `WATCHDOG_ENABLE_WAN_PROBE` | `1` | Enables the ThinkPad-side TCP connect WAN latency and reachability probe (`0` to disable). |
+| `WATCHDOG_WAN_PROBE_INTERVAL_SECONDS` | `60` | Interval in seconds between host-side WAN probe sweeps (minimum `10`). |
+| `WATCHDOG_WAN_PROBE_TARGETS` | `1.1.1.1:53,9.9.9.9:53` | Comma-separated `host:port` TCP targets probed from the Watchdog host. |
 | `WATCHDOG_HTTP_PORT` / `WATCHDOG_INGEST_PORT` / `WATCHDOG_SYSLOG_PORT` | `8080` / `8081` / `5514` | Override host port mappings in `scripts/run-podman.sh`. |
 
 ---
 
 ## Connect Your OpenWrt Router
 
-[`scripts/openwrt-shipper.sh`](./scripts/openwrt-shipper.sh) uses only standard OpenWrt utilities (`uci`, `awk`, `wget`) — no extra router packages required.
+[`scripts/openwrt-shipper.sh`](./scripts/openwrt-shipper.sh) uses only standard OpenWrt utilities (`uci`, `awk`, `wget`, plus passive reads from `/proc`, `/sys`, `ubus`, `iwinfo`, `ip`, and `wg` when installed) — no extra router packages required and zero flash writes during periodic pushes.
 
 1. Copy the shipper script to your OpenWrt router:
    ```bash
@@ -86,21 +96,24 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
    umask 077
    cat <<'EOF' > /root/.watchdog-env
    WATCHDOG_HOST=192.168.1.20
+   WATCHDOG_INGEST_SCHEME=http
    WATCHDOG_INGEST_PORT=8081
    WATCHDOG_SYSLOG_PORT=5514
    WATCHDOG_INGEST_TOKEN=<token from data/.ingest_token>
    EOF
    chmod 600 /root/.watchdog-env
    ```
+   *(Set `WATCHDOG_INGEST_SCHEME=https` if you terminate TLS in front of the ingest endpoint.)*
 3. Run one-time setup on the router:
    ```sh
    sh /root/openwrt-shipper.sh --setup
    ```
-   This enables `dnsmasq` `log-queries=extra`, points remote UDP syslog to `<WATCHDOG_HOST>:5514`, restarts `log` before `dnsmasq` (preserving OpenWrt `ujail` `/dev/log` bind mounts), and sends an initial `/tmp/dhcp.leases` snapshot via `wget --post-file` with `Authorization: Bearer <token>` to `http://<WATCHDOG_HOST>:8081/api/ingest/leases`.
-4. Add a cron entry (`crontab -e` on the router) to sync DHCP leases every 5 minutes:
+   This enables `dnsmasq` `log-queries=extra`, points remote UDP syslog (`log_proto=udp`) to `<WATCHDOG_HOST>:5514`, restarts `log` before `dnsmasq` (preserving OpenWrt `ujail` `/dev/log` bind mounts), and pushes initial `/tmp/dhcp.leases` (`/api/ingest/leases`) and passive router telemetry (`/api/ingest/telemetry`) snapshots via `wget --post-file` with `Authorization: Bearer <token>`.
+4. Add a cron entry (`crontab -e` on the router) to sync both DHCP leases and passive telemetry every 2 minutes (recommended) or every 5 minutes:
    ```cron
-   */5 * * * * /root/openwrt-shipper.sh --push-leases >/dev/null 2>&1
+   */2 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1
    ```
+   *(Or every 5 minutes: `*/5 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1`. You can also invoke `--push-leases` or `--push-telemetry` individually.)*
 
 ---
 

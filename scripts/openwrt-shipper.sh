@@ -1,10 +1,13 @@
 #!/bin/sh
-# OpenWrt helper script: enables dnsmasq log-queries=extra, forwards syslog to your
-# ThinkPad Watchdog container, and ships /tmp/dhcp.leases with bearer-token auth.
+# OpenWrt helper script: enables dnsmasq log-queries=extra, forwards UDP syslog to
+# your Watchdog container, ships /tmp/dhcp.leases, and pushes strictly passive
+# router telemetry (procfs/sysfs/ubus/iwinfo/wg) with zero flash writes.
 #
 # Usage on OpenWrt:
 #   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --setup
 #   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --push-leases
+#   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --push-telemetry
+#   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --push-all
 #
 # Tip: store secrets in /root/.watchdog-env (chmod 600) so cron does not expose
 # WATCHDOG_INGEST_TOKEN in crontab or process lists.
@@ -17,73 +20,289 @@ if [ -f /root/.watchdog-env ]; then
 fi
 
 WATCHDOG_HOST="${WATCHDOG_HOST:-192.168.1.20}"
+WATCHDOG_INGEST_SCHEME="${WATCHDOG_INGEST_SCHEME:-http}"
 WATCHDOG_INGEST_PORT="${WATCHDOG_INGEST_PORT:-8081}"
 WATCHDOG_SYSLOG_PORT="${WATCHDOG_SYSLOG_PORT:-5514}"
 WATCHDOG_INGEST_TOKEN="${WATCHDOG_INGEST_TOKEN:-}"
+
+INGEST_BASE_URL="${WATCHDOG_INGEST_SCHEME}://${WATCHDOG_HOST}:${WATCHDOG_INGEST_PORT}"
+
+TMP_PAYLOAD=""
+
+cleanup_tmp() {
+  if [ -n "${TMP_PAYLOAD}" ]; then
+    rm -f "${TMP_PAYLOAD}"
+    TMP_PAYLOAD=""
+  fi
+}
+
+trap cleanup_tmp EXIT INT TERM
+
+make_tmp_payload() {
+  _prefix="$1"
+  cleanup_tmp
+  _old_umask="$(umask)"
+  umask 077
+  TMP_PAYLOAD="$(mktemp "/tmp/${_prefix}.XXXXXX")"
+  umask "${_old_umask}"
+}
+
+require_token() {
+  if [ -z "${WATCHDOG_INGEST_TOKEN}" ]; then
+    echo "ERROR: WATCHDOG_INGEST_TOKEN is required (copy from data/.ingest_token on the host)" >&2
+    exit 1
+  fi
+}
+
+# Escape stdin into a JSON string body (without surrounding quotes).
+# Uses index/substr for backslashes so escaping is identical on GNU awk,
+# POSIX awk, and BusyBox awk. Preserves tabs (\t) for tab-delimited outputs
+# such as `wg show all dump`.
+json_escape_stdin() {
+  awk '
+  BEGIN { first = 1 }
+  {
+    s = $0
+    out = ""
+    while ((i = index(s, "\\")) > 0) {
+      out = out substr(s, 1, i - 1) "\\\\"
+      s = substr(s, i + 1)
+    }
+    s = out s
+    gsub(/"/, "\\\"", s)
+    gsub(/\t/, "\\t", s)
+    gsub(/\r/, "\\r", s)
+    gsub(/[\001-\010\013\014\016-\037\177]/, " ", s)
+    if (!first) printf "\\n"
+    first = 0
+    printf "%s", s
+  }
+  '
+}
+
+write_json_field() {
+  _prefix="$1"
+  _key="$2"
+  printf '%s"%s":"' "${_prefix}" "${_key}"
+  json_escape_stdin
+  printf '"'
+}
+
+http_post_file() {
+  _url="$1"
+  _file="$2"
+  if ! command -v wget >/dev/null 2>&1; then
+    echo "ERROR: wget is required to push payloads" >&2
+    exit 1
+  fi
+  # GNU wget defaults to 20 retries; pass --tries=1 when supported so an offline
+  # host fails fast after --timeout=5. BusyBox wget and uclient-fetch already
+  # make a single attempt and reject --tries.
+  if wget --help 2>&1 | grep -q -- '--tries'; then
+    wget -q -O - --timeout=5 --tries=1 \
+      --header="Content-Type: application/json" \
+      --header="Authorization: Bearer ${WATCHDOG_INGEST_TOKEN}" \
+      --post-file="${_file}" \
+      "${_url}"
+  else
+    wget -q -O - --timeout=5 \
+      --header="Content-Type: application/json" \
+      --header="Authorization: Bearer ${WATCHDOG_INGEST_TOKEN}" \
+      --post-file="${_file}" \
+      "${_url}"
+  fi
+}
+
+collect_router_name() {
+  _name=""
+  if command -v uci >/dev/null 2>&1; then
+    _name="$(uci -q get system.@system[0].hostname 2>/dev/null || true)"
+  fi
+  if [ -z "${_name}" ]; then
+    _name="$(uname -n 2>/dev/null || true)"
+  fi
+  printf '%s' "${_name}"
+}
+
+collect_temp() {
+  for _tz in /sys/class/thermal/thermal_zone*/temp; do
+    if [ -r "${_tz}" ]; then
+      _val="$(cat "${_tz}" 2>/dev/null || true)"
+      if [ -n "${_val}" ]; then
+        printf '%s' "${_val}"
+        break
+      fi
+    fi
+  done
+}
+
+# Strictly passive connected-station reads only (NEVER active Wi-Fi scans).
+collect_wifi() {
+  _has_iwinfo=0
+  if command -v iwinfo >/dev/null 2>&1; then
+    _has_iwinfo=1
+  fi
+  _found=0
+  if command -v ubus >/dev/null 2>&1; then
+    _objs="$(ubus -t 3 list 'hostapd.*' 2>/dev/null || true)"
+    for _obj in ${_objs}; do
+      case "${_obj}" in
+        hostapd.*)
+          _iface="${_obj#hostapd.}"
+          [ -n "${_iface}" ] || continue
+          _found=1
+          printf '===IFACE:%s===\n' "${_iface}"
+          ubus -t 3 call "${_obj}" get_clients 2>/dev/null || true
+          if [ "${_has_iwinfo}" = "1" ]; then
+            iwinfo "${_iface}" info 2>/dev/null || true
+          fi
+          ;;
+      esac
+    done
+  fi
+  if [ "${_found}" = "0" ] && [ "${_has_iwinfo}" = "1" ]; then
+    _ifaces="$(iwinfo 2>/dev/null | awk '/^[^ \t].*ESSID:/ { print $1 }' || true)"
+    for _iface in ${_ifaces}; do
+      printf '===IFACE:%s===\n' "${_iface}"
+      iwinfo "${_iface}" info 2>/dev/null || true
+      iwinfo "${_iface}" assoclist 2>/dev/null || true
+    done
+  fi
+}
+
+build_telemetry_payload() {
+  printf '{'
+  collect_router_name | write_json_field '' 'router_name'
+  { if [ -r /etc/openwrt_release ]; then cat /etc/openwrt_release 2>/dev/null || true; fi; } | write_json_field ',' 'openwrt_release_raw'
+  { if [ -r /proc/loadavg ]; then cat /proc/loadavg 2>/dev/null || true; fi; } | write_json_field ',' 'loadavg_raw'
+  { if [ -r /proc/uptime ]; then cat /proc/uptime 2>/dev/null || true; fi; } | write_json_field ',' 'uptime_raw'
+  { if [ -r /proc/meminfo ]; then awk '/^(MemTotal|MemFree|MemAvailable|Buffers|Cached):/' /proc/meminfo 2>/dev/null || true; fi; } | write_json_field ',' 'meminfo_raw'
+  collect_temp | write_json_field ',' 'temp_raw'
+  { if [ -r /proc/net/dev ]; then cat /proc/net/dev 2>/dev/null || true; fi; } | write_json_field ',' 'net_dev_raw'
+  { if command -v ubus >/dev/null 2>&1; then ubus -t 3 call network.interface.wan status 2>/dev/null || true; fi; } | write_json_field ',' 'wan_status_raw'
+  { if command -v ip >/dev/null 2>&1; then ip neigh show 2>/dev/null || true; fi; } | write_json_field ',' 'neighbors_raw'
+  { if [ -r /tmp/hosts/odhcpd ]; then cat /tmp/hosts/odhcpd 2>/dev/null || true; fi; } | write_json_field ',' 'odhcpd_raw'
+  collect_wifi | write_json_field ',' 'wifi_raw'
+  # Only emit WireGuard peer rows with preshared key redacted (never transmit interface private keys or PSKs)
+  { if command -v wg >/dev/null 2>&1; then wg show all dump 2>/dev/null | awk -F '\t' 'NF >= 8 { $3 = "(redacted)"; OFS = "\t"; print }' || true; fi; } | write_json_field ',' 'wireguard_raw'
+  printf '}\n'
+}
 
 push_leases() {
   if [ ! -f /tmp/dhcp.leases ]; then
     echo "No /tmp/dhcp.leases found" >&2
     exit 1
   fi
-  if [ -z "${WATCHDOG_INGEST_TOKEN}" ]; then
-    echo "ERROR: WATCHDOG_INGEST_TOKEN is required (copy from data/.ingest_token on the host)" >&2
-    exit 1
-  fi
-  # JSON-escape backslashes, quotes, and control chars into a 0600 temp file (avoids ARG_MAX / ps exposure)
-  umask 077
-  TMP_PAYLOAD="$(mktemp /tmp/watchdog-leases.XXXXXX)"
-  trap 'rm -f "$TMP_PAYLOAD"' EXIT INT TERM
+  require_token
+  # JSON-escape into a 0600 tmpfs file (zero flash writes, avoids ARG_MAX / ps exposure)
+  make_tmp_payload "watchdog-leases"
   {
     printf '{"content":"'
-    awk '{gsub(/[\001-\037]/," "); gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "%s\\n", $0}' /tmp/dhcp.leases
-    printf '"}'
-  } > "$TMP_PAYLOAD"
-  wget -q -O - --timeout=5 \
-    --header="Content-Type: application/json" \
-    --header="Authorization: Bearer ${WATCHDOG_INGEST_TOKEN}" \
-    --post-file="${TMP_PAYLOAD}" \
-    "http://${WATCHDOG_HOST}:${WATCHDOG_INGEST_PORT}/api/ingest/leases"
-  rm -f "$TMP_PAYLOAD"
-  trap - EXIT INT TERM
+    json_escape_stdin < /tmp/dhcp.leases
+    printf '"}\n'
+  } > "${TMP_PAYLOAD}"
+  http_post_file "${INGEST_BASE_URL}/api/ingest/leases" "${TMP_PAYLOAD}"
+  cleanup_tmp
   echo ""
 }
 
+push_telemetry() {
+  require_token
+  # Build passive RAM/procfs/ubus snapshot in a 0600 tmpfs file (zero flash writes)
+  make_tmp_payload "watchdog-telemetry"
+  build_telemetry_payload > "${TMP_PAYLOAD}"
+  http_post_file "${INGEST_BASE_URL}/api/ingest/telemetry" "${TMP_PAYLOAD}"
+  cleanup_tmp
+  echo ""
+}
+
+push_all() {
+  require_token
+  _rc=0
+  if [ -f /tmp/dhcp.leases ]; then
+    push_leases || _rc=$?
+  fi
+  push_telemetry || _rc=$?
+  return "${_rc}"
+}
+
 setup_openwrt() {
-  echo "==> Configuring OpenWrt dnsmasq query logging (extra) + remote syslog -> ${WATCHDOG_HOST}:${WATCHDOG_SYSLOG_PORT}"
-  uci set dhcp.@dnsmasq[0].logqueries='1'
-  uci commit dhcp
+  require_token
+  if ! command -v uci >/dev/null 2>&1; then
+    echo "ERROR: uci not found; --setup must be run on an OpenWrt router" >&2
+    exit 1
+  fi
+
+  echo "==> Configuring OpenWrt dnsmasq query logging (extra) + remote UDP syslog -> ${WATCHDOG_HOST}:${WATCHDOG_SYSLOG_PORT}"
+
+  _dhcp_changed=0
+  if [ "$(uci -q get dhcp.@dnsmasq[0].logqueries 2>/dev/null || true)" != "1" ]; then
+    uci set dhcp.@dnsmasq[0].logqueries='1'
+    _dhcp_changed=1
+  fi
+  if [ "${_dhcp_changed}" = "1" ]; then
+    uci commit dhcp
+  fi
 
   if ! grep -q -- '--log-queries=extra' /etc/init.d/dnsmasq 2>/dev/null; then
-    if ! grep -q '^log-queries=extra' /etc/dnsmasq.conf 2>/dev/null; then
+    if ! grep -Eq '^[[:space:]]*log-queries=extra([[:space:]]|$)' /etc/dnsmasq.conf 2>/dev/null; then
       echo 'log-queries=extra' >> /etc/dnsmasq.conf
     fi
   fi
 
-  uci set system.@system[0].log_ip="${WATCHDOG_HOST}"
-  uci set system.@system[0].log_port="${WATCHDOG_SYSLOG_PORT}"
-  uci set system.@system[0].log_proto='udp'
-  uci commit system
+  _sys_changed=0
+  if [ "$(uci -q get system.@system[0].log_ip 2>/dev/null || true)" != "${WATCHDOG_HOST}" ]; then
+    uci set system.@system[0].log_ip="${WATCHDOG_HOST}"
+    _sys_changed=1
+  fi
+  if [ "$(uci -q get system.@system[0].log_port 2>/dev/null || true)" != "${WATCHDOG_SYSLOG_PORT}" ]; then
+    uci set system.@system[0].log_port="${WATCHDOG_SYSLOG_PORT}"
+    _sys_changed=1
+  fi
+  # Keep UDP (fire-and-forget) so logd/dnsmasq never block if the Watchdog host is asleep.
+  if [ "$(uci -q get system.@system[0].log_proto 2>/dev/null || true)" != "udp" ]; then
+    uci set system.@system[0].log_proto='udp'
+    _sys_changed=1
+  fi
+  if [ "${_sys_changed}" = "1" ]; then
+    uci commit system
+  fi
 
   # Restart logd before dnsmasq so dnsmasq's ujail bind-mounts the fresh /dev/log socket.
-  /etc/init.d/log restart
-  /etc/init.d/dnsmasq restart
+  if [ -x /etc/init.d/log ]; then
+    /etc/init.d/log restart
+  fi
+  if [ -x /etc/init.d/dnsmasq ]; then
+    /etc/init.d/dnsmasq restart
+  fi
 
-  echo "==> Pushing initial /tmp/dhcp.leases..."
-  push_leases
+  if [ -f /tmp/dhcp.leases ]; then
+    echo "==> Pushing initial /tmp/dhcp.leases..."
+    push_leases
+  else
+    echo "==> Skipping initial /tmp/dhcp.leases push (file not found yet)"
+  fi
+
+  echo "==> Pushing initial passive router telemetry..."
+  push_telemetry
+
   echo "==> Done! Save credentials in /root/.watchdog-env (chmod 600):"
   echo "    WATCHDOG_HOST=${WATCHDOG_HOST}"
+  echo "    WATCHDOG_INGEST_SCHEME=${WATCHDOG_INGEST_SCHEME}"
   echo "    WATCHDOG_INGEST_PORT=${WATCHDOG_INGEST_PORT}"
   echo "    WATCHDOG_INGEST_TOKEN=<token from data/.ingest_token>"
-  echo "==> Then add a cron entry to sync DHCP leases every 5 minutes:"
-  echo "    */5 * * * * /root/openwrt-shipper.sh --push-leases >/dev/null 2>&1"
+  echo "==> Then add a cron entry to sync DHCP leases + passive telemetry every 2 minutes:"
+  echo "    */2 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1"
+  echo "    (or every 5 minutes: */5 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1)"
 }
 
 case "${1:-}" in
   --setup) setup_openwrt ;;
   --push-leases) push_leases ;;
+  --push-telemetry) push_telemetry ;;
+  --push-all) push_all ;;
   *)
-    echo "Usage: WATCHDOG_HOST=<thinkpad-ip> WATCHDOG_INGEST_TOKEN=<token> $0 [--setup | --push-leases]"
+    echo "Usage: WATCHDOG_HOST=<thinkpad-ip> WATCHDOG_INGEST_TOKEN=<token> $0 [--setup | --push-leases | --push-telemetry | --push-all]"
     exit 1
     ;;
 esac

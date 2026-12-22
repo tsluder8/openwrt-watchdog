@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import re
+import threading
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
-from app.db import WatchdogDB, utc_now_iso
+from app.db import WatchdogDB, utc_now, utc_now_iso
 from app.enrichment import analyze_domain, infer_default_category, lookup_oui_vendor
-from app.rules import evaluate_dns_query, evaluate_new_device
+from app.rules import evaluate_dns_query, evaluate_new_device, evaluate_wifi_event
 from app.security import IPNetwork, is_ip_allowed
 
 logger = logging.getLogger(__name__)
@@ -17,6 +20,7 @@ logger = logging.getLogger(__name__)
 MAX_SYSLOG_DATAGRAM_BYTES = 8192
 MAX_SYSLOG_LINE_CHARS = 2048
 MAC_RE = re.compile(r"^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){5}$")
+MAC_INLINE_RE = re.compile(r"\b([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\b")
 
 # Optional `log-queries=extra` prefix: `<query_id> <client_ip>/<client_port>`
 EXTRA_PREFIX = r"(?:(?P<qid>\d+)\s+(?P<extra_ip>[0-9a-fA-F:.]+)/(?P<extra_port>\d+)\s+)?"
@@ -34,6 +38,99 @@ BLOCKED_RE = re.compile(
     rf"dnsmasq(?:\[\d+\])?:\s+{EXTRA_PREFIX}(?:config|/\S+)\s+(?P<domain>\S+)\s+is\s+(?P<reply>0\.0\.0\.0|::|NXDOMAIN)"
 )
 
+HOSTAPD_BASE_RE = re.compile(
+    r"hostapd(?:\[\d+\])?:\s+(?:(?P<iface>[A-Za-z0-9_.-]+):\s+)?(?P<msg>.+)"
+)
+HOSTAPD_AP_STA_RE = re.compile(
+    r"^(?P<ev>AP-STA-CONNECTED|AP-STA-DISCONNECTED|AP-STA-POSSIBLE-PSK-MISMATCH)\s+"
+    r"(?P<mac>[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})(?:\s+(?P<detail>.*))?$"
+)
+HOSTAPD_IEEE_RE = re.compile(
+    r"^STA\s+(?P<mac>[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+IEEE 802\.11:\s+"
+    r"(?P<ev>authenticated|associated|disassociated|deauthenticated)(?P<detail>.*)$",
+    re.IGNORECASE,
+)
+HOSTAPD_WPA_FAIL_RE = re.compile(
+    r"^STA\s+(?P<mac>[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+WPA:\s+(?P<detail>.*(?:authentication failed|handshake failed|pre-shared key may be incorrect|4-way handshake failed|invalid mic).*)$",
+    re.IGNORECASE,
+)
+
+
+class CollectorStats:
+    """Thread-safe runtime telemetry for syslog, lease sync, and router telemetry health."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.started_at: str = utc_now_iso()
+        self.last_syslog_at: str | None = None
+        self.last_lease_sync_at: str | None = None
+        self.last_telemetry_at: str | None = None
+        self.syslog_dropped_datagrams: int = 0
+        self.syslog_parse_errors: int = 0
+        self.syslog_ingested_total: int = 0
+
+    def record_syslog(
+        self, ingested: int, parse_errors: int = 0, at: str | None = None
+    ) -> None:
+        ts = at or utc_now_iso()
+        with self._lock:
+            if ingested > 0:
+                self.last_syslog_at = ts
+                self.syslog_ingested_total += ingested
+            if parse_errors > 0:
+                self.syslog_parse_errors += parse_errors
+
+    def record_dropped(self, count: int = 1) -> None:
+        with self._lock:
+            self.syslog_dropped_datagrams += max(0, count)
+
+    def record_leases(self, at: str | None = None) -> None:
+        ts = at or utc_now_iso()
+        with self._lock:
+            self.last_lease_sync_at = ts
+
+    def record_telemetry(self, at: str | None = None) -> None:
+        ts = at or utc_now_iso()
+        with self._lock:
+            self.last_telemetry_at = ts
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            last_syslog = self.last_syslog_at
+            last_leases = self.last_lease_sync_at
+            last_telemetry = self.last_telemetry_at
+            dropped = self.syslog_dropped_datagrams
+            parse_errors = self.syslog_parse_errors
+            ingested_total = self.syslog_ingested_total
+
+        timestamps: list[datetime] = []
+        for raw_ts in (last_syslog, last_leases, last_telemetry):
+            if not raw_ts:
+                continue
+            try:
+                dt = datetime.fromisoformat(raw_ts)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                timestamps.append(dt)
+            except ValueError:
+                continue
+
+        if not timestamps:
+            status = "idle"
+        else:
+            latest = max(timestamps)
+            status = "live" if (utc_now() - latest) <= timedelta(minutes=15) else "stale"
+
+        return {
+            "collector_status": status,
+            "last_syslog_at": last_syslog,
+            "last_lease_sync_at": last_leases,
+            "last_telemetry_at": last_telemetry,
+            "syslog_dropped_datagrams": dropped,
+            "syslog_parse_errors": parse_errors,
+            "syslog_ingested_total": ingested_total,
+        }
+
 
 @dataclass
 class ParsedDnsLine:
@@ -44,6 +141,15 @@ class ParsedDnsLine:
     query_type: str = ""
     rcode: str = ""
     upstream_or_reply: str = ""
+    raw_line: str = ""
+
+
+@dataclass
+class ParsedHostapdEvent:
+    iface: str
+    mac: str
+    event_type: str
+    detail: str = ""
     raw_line: str = ""
 
 
@@ -121,6 +227,73 @@ def parse_dnsmasq_line(line: str) -> ParsedDnsLine | None:
     return None
 
 
+def parse_hostapd_line(line: str) -> ParsedHostapdEvent | None:
+    raw = line.strip()[:MAX_SYSLOG_LINE_CHARS]
+    if not raw or "hostapd" not in raw:
+        return None
+    m = HOSTAPD_BASE_RE.search(raw)
+    if not m:
+        return None
+    iface = (m.group("iface") or "").strip()
+    msg = m.group("msg").strip()
+
+    ev_m = HOSTAPD_AP_STA_RE.match(msg)
+    if ev_m:
+        ev_map = {
+            "AP-STA-CONNECTED": "connected",
+            "AP-STA-DISCONNECTED": "disconnected",
+            "AP-STA-POSSIBLE-PSK-MISMATCH": "psk_mismatch",
+        }
+        return ParsedHostapdEvent(
+            iface=iface,
+            mac=ev_m.group("mac").lower(),
+            event_type=ev_map[ev_m.group("ev")],
+            detail=(ev_m.group("detail") or "").strip(),
+            raw_line=raw,
+        )
+
+    ev_m = HOSTAPD_IEEE_RE.match(msg)
+    if ev_m:
+        return ParsedHostapdEvent(
+            iface=iface,
+            mac=ev_m.group("mac").lower(),
+            event_type=ev_m.group("ev").lower(),
+            detail=(ev_m.group("detail") or "").strip(" :"),
+            raw_line=raw,
+        )
+
+    ev_m = HOSTAPD_WPA_FAIL_RE.match(msg)
+    if ev_m:
+        return ParsedHostapdEvent(
+            iface=iface,
+            mac=ev_m.group("mac").lower(),
+            event_type="auth_failed",
+            detail=(ev_m.group("detail") or "").strip(),
+            raw_line=raw,
+        )
+
+    return None
+
+
+def _lease_expiry_to_iso(expiry_raw: str) -> str:
+    val = (expiry_raw or "").strip()
+    if not val:
+        return ""
+    if val == "0":
+        return "infinite"
+    try:
+        epoch = int(val)
+        if epoch <= 0:
+            return ""
+        return (
+            datetime.fromtimestamp(epoch, tz=timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+        )
+    except (ValueError, OSError, OverflowError):
+        return ""
+
+
 def parse_dhcp_leases(content: str) -> list[dict[str, str]]:
     leases: list[dict[str, str]] = []
     for raw in content.splitlines():
@@ -140,6 +313,7 @@ def parse_dhcp_leases(content: str) -> list[dict[str, str]]:
         leases.append(
             {
                 "expiry": expiry,
+                "lease_expires_at": _lease_expiry_to_iso(expiry),
                 "mac": mac.lower(),
                 "ip": ip,
                 "hostname": "" if hostname == "*" else hostname[:120],
@@ -154,6 +328,8 @@ def ingest_dhcp_leases(
     *,
     seen_at: str | None = None,
     webhook_url: str = "",
+    webhook_format: str = "generic",
+    stats: CollectorStats | None = None,
 ) -> dict[str, Any]:
     parsed = parse_dhcp_leases(content)
     new_devices = 0
@@ -168,11 +344,17 @@ def ingest_dhcp_leases(
             vendor=vendor,
             category=category,
             seen_at=seen_at,
+            lease_expires_at=lease.get("lease_expires_at") or "",
+            discovery_source="dhcp",
         )
         if is_new:
             new_devices += 1
-            if evaluate_new_device(db, device, webhook_url=webhook_url):
+            if evaluate_new_device(
+                db, device, webhook_url=webhook_url, webhook_format=webhook_format
+            ):
                 alerts_created += 1
+    if stats is not None:
+        stats.record_leases(seen_at)
     return {
         "leases_processed": len(parsed),
         "new_devices": new_devices,
@@ -186,37 +368,760 @@ def ingest_syslog_lines(
     *,
     timestamp: str | None = None,
     webhook_url: str = "",
+    webhook_format: str = "generic",
+    stats: CollectorStats | None = None,
 ) -> dict[str, int]:
     ingested = 0
+    wifi_ingested = 0
     alerts_created = 0
     for line in lines:
-        parsed = parse_dnsmasq_line(line)
-        if parsed is None:
-            continue
         ts = timestamp or utc_now_iso()
-        client_mac = (
-            db.resolve_mac_for_ip(parsed.client_ip) if parsed.client_ip else None
+        parsed = parse_dnsmasq_line(line)
+        if parsed is not None:
+            client_mac = (
+                db.resolve_mac_for_ip(parsed.client_ip) if parsed.client_ip else None
+            )
+            analysis = analyze_domain(parsed.domain)
+            query_row, is_new_domain = db.insert_dns_query(
+                timestamp=ts,
+                query_id=parsed.query_id,
+                client_ip=parsed.client_ip,
+                client_mac=client_mac,
+                query_type=parsed.query_type,
+                domain=parsed.domain,
+                action=parsed.action,
+                rcode=parsed.rcode,
+                domain_tag=str(analysis.get("tag") or ""),
+                upstream_or_reply=parsed.upstream_or_reply,
+                raw_line=parsed.raw_line,
+            )
+            ingested += 1
+            alerts = evaluate_dns_query(
+                db,
+                query_row,
+                is_new_domain,
+                webhook_url=webhook_url,
+                webhook_format=webhook_format,
+            )
+            alerts_created += len(alerts)
+            continue
+
+        wifi_ev = parse_hostapd_line(line)
+        if wifi_ev is not None:
+            ev_row = db.insert_wifi_event(
+                timestamp=ts,
+                iface=wifi_ev.iface,
+                mac=wifi_ev.mac,
+                event_type=wifi_ev.event_type,
+                detail=wifi_ev.detail,
+                raw_line=wifi_ev.raw_line,
+            )
+            if db.get_device(wifi_ev.mac) is not None:
+                desc = (
+                    f"{wifi_ev.iface}: {wifi_ev.detail}"
+                    if wifi_ev.detail
+                    else wifi_ev.iface or "wifi"
+                )
+                db.record_device_event(
+                    wifi_ev.mac, f"wifi_{wifi_ev.event_type}", "", desc, ts
+                )
+            wifi_ingested += 1
+            ingested += 1
+            alert = evaluate_wifi_event(
+                db,
+                ev_row,
+                webhook_url=webhook_url,
+                webhook_format=webhook_format,
+            )
+            if alert is not None:
+                alerts_created += 1
+
+    if stats is not None and ingested > 0:
+        stats.record_syslog(ingested, at=timestamp)
+    return {
+        "ingested": ingested,
+        "wifi_events": wifi_ingested,
+        "alerts_created": alerts_created,
+    }
+
+
+# --- Passive OpenWrt Telemetry Parsers ---
+def _parse_openwrt_release(raw: str) -> str:
+    if not raw:
+        return ""
+    for key in ("DISTRIB_DESCRIPTION", "PRETTY_NAME", "DISTRIB_RELEASE", "VERSION"):
+        m = re.search(rf"^{key}=['\"]?([^'\"\r\n]+)['\"]?", raw, re.MULTILINE)
+        if m:
+            return m.group(1).strip()[:120]
+    first_line = raw.strip().splitlines()[0].strip() if raw.strip() else ""
+    return first_line[:120]
+
+
+def _parse_loadavg(raw: str) -> tuple[float | None, float | None, float | None]:
+    parts = raw.strip().split()
+    if len(parts) < 3:
+        return None, None, None
+    try:
+        return float(parts[0]), float(parts[1]), float(parts[2])
+    except ValueError:
+        return None, None, None
+
+
+def _parse_uptime(raw: str) -> int | None:
+    parts = raw.strip().split()
+    if not parts:
+        return None
+    try:
+        return max(0, int(float(parts[0])))
+    except ValueError:
+        return None
+
+
+def _parse_meminfo(raw: str) -> tuple[int | None, int | None]:
+    values: dict[str, int] = {}
+    for line in raw.splitlines():
+        m = re.match(r"^([A-Za-z0-9_()]+):\s+(\d+)", line.strip())
+        if m:
+            values[m.group(1)] = int(m.group(2))
+    total = values.get("MemTotal")
+    avail = values.get("MemAvailable")
+    if avail is None and "MemFree" in values:
+        avail = values["MemFree"] + values.get("Buffers", 0) + values.get("Cached", 0)
+    return total, avail
+
+
+def _parse_temp(raw: str) -> float | None:
+    temps: list[float] = []
+    for token in re.findall(r"-?\d+(?:\.\d+)?", raw or ""):
+        try:
+            val = float(token)
+        except ValueError:
+            continue
+        if val > 200.0:
+            val = val / 1000.0
+        if -40.0 < val < 150.0:
+            temps.append(round(val, 1))
+    return max(temps) if temps else None
+
+
+def _parse_net_dev(raw: str) -> list[dict[str, Any]]:
+    interfaces: list[dict[str, Any]] = []
+    for line in (raw or "").splitlines():
+        if ":" not in line:
+            continue
+        iface_part, rest = line.split(":", 1)
+        name = iface_part.strip()
+        if not name or name == "lo" or "|" in name:
+            continue
+        cols = rest.split()
+        if len(cols) < 12:
+            continue
+        try:
+            interfaces.append(
+                {
+                    "name": name[:32],
+                    "rx_bytes": int(cols[0]),
+                    "rx_packets": int(cols[1]),
+                    "rx_errors": int(cols[2]),
+                    "rx_drops": int(cols[3]),
+                    "tx_bytes": int(cols[8]),
+                    "tx_packets": int(cols[9]),
+                    "tx_errors": int(cols[10]),
+                    "tx_drops": int(cols[11]),
+                }
+            )
+        except ValueError:
+            continue
+    return interfaces
+
+
+def _parse_wan_status(raw: str | dict[str, Any] | None) -> dict[str, Any]:
+    data: dict[str, Any] | None = None
+    if isinstance(raw, dict):
+        data = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            data = None
+    if not data:
+        return {}
+
+    wan_up = data.get("up")
+    wan_proto = str(data.get("proto") or "")
+    wan_device = str(data.get("l3_device") or data.get("device") or "")
+    wan_uptime = data.get("uptime")
+    wan_ip = str(data.get("wan_ip") or data.get("ip") or "")
+    if not wan_ip:
+        ipv4_list = data.get("ipv4-address") or data.get("ipv4_address") or []
+        if isinstance(ipv4_list, list) and ipv4_list and isinstance(ipv4_list[0], dict):
+            wan_ip = str(ipv4_list[0].get("address") or "")
+    wan_gw = str(data.get("wan_gateway") or data.get("gateway") or "")
+    if not wan_gw:
+        routes = data.get("route") or []
+        if isinstance(routes, list):
+            for rt in routes:
+                if (
+                    isinstance(rt, dict)
+                    and rt.get("target") in ("0.0.0.0", "::")
+                    and int(rt.get("mask", -1)) == 0
+                    and rt.get("nexthop")
+                ):
+                    wan_gw = str(rt["nexthop"])
+                    break
+
+    return {
+        "wan_up": bool(wan_up) if wan_up is not None else None,
+        "wan_proto": wan_proto[:32],
+        "wan_device": wan_device[:32],
+        "wan_uptime_seconds": int(wan_uptime) if isinstance(wan_uptime, (int, float)) else None,
+        "wan_ip": wan_ip[:64],
+        "wan_gateway": wan_gw[:64],
+    }
+
+
+def _parse_neighbors(
+    raw: str | None, structured: list[dict[str, Any]] | None = None
+) -> dict[str, dict[str, str]]:
+    """Return mapping mac -> {'ip': v4, 'ipv6': v6} from ip neigh output or structured list."""
+    by_mac: dict[str, dict[str, str]] = {}
+
+    def _record(mac: str, ip_str: str) -> None:
+        mac_l = mac.strip().lower()
+        if not MAC_RE.fullmatch(mac_l):
+            return
+        clean_ip = ip_str.split("%", 1)[0].strip()
+        try:
+            addr = ipaddress.ip_address(clean_ip)
+        except ValueError:
+            return
+        if addr.is_multicast or addr.is_unspecified or addr.is_loopback:
+            return
+        entry = by_mac.setdefault(mac_l, {"ip": "", "ipv6": ""})
+        if addr.version == 4:
+            entry["ip"] = str(addr)
+        else:
+            existing_v6 = entry["ipv6"]
+            if not existing_v6 or (
+                existing_v6.lower().startswith("fe80:")
+                and not str(addr).lower().startswith("fe80:")
+            ):
+                entry["ipv6"] = str(addr)
+
+    for line in (raw or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) < 4:
+            continue
+        state = parts[-1].upper()
+        if state in ("FAILED", "INCOMPLETE", "NONE"):
+            continue
+        ip_str = parts[0]
+        if "lladdr" in parts:
+            idx = parts.index("lladdr")
+            if idx + 1 < len(parts):
+                _record(parts[idx + 1], ip_str)
+
+    if isinstance(structured, list):
+        for item in structured:
+            if not isinstance(item, dict):
+                continue
+            state = str(item.get("state") or "REACHABLE").upper()
+            if state in ("FAILED", "INCOMPLETE", "NONE"):
+                continue
+            mac = str(item.get("mac") or item.get("lladdr") or "")
+            ip_str = str(item.get("ip") or "")
+            if mac and ip_str:
+                _record(mac, ip_str)
+            ipv6_str = str(item.get("ipv6") or "")
+            if mac and ipv6_str:
+                _record(mac, ipv6_str)
+
+    return by_mac
+
+
+def _parse_odhcpd(raw: str) -> list[tuple[str, str]]:
+    """Parse /tmp/hosts/odhcpd (hosts lines or odhcpd lease comments) into (hostname, ipv6)."""
+    results: list[tuple[str, str]] = []
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            # odhcpd lease format: # <iface> <duid> <iaid> <hostname> <ts> <id> <len> <ipv6/prefix>
+            parts = s.lstrip("#").strip().split()
+            if len(parts) >= 8:
+                host = parts[3]
+                addr_str = parts[7].split("/", 1)[0]
+                if host and host != "-":
+                    try:
+                        addr = ipaddress.ip_address(addr_str)
+                        if addr.version == 6 and not addr.is_multicast:
+                            results.append((host, str(addr)))
+                    except ValueError:
+                        pass
+            continue
+        parts = s.split()
+        if len(parts) >= 2:
+            addr_str, host = parts[0], parts[1]
+            try:
+                addr = ipaddress.ip_address(addr_str)
+                if addr.version == 6 and not addr.is_multicast:
+                    results.append((host, str(addr)))
+            except ValueError:
+                pass
+    return results
+
+
+def _infer_band(freq_mhz: int | None = None, channel: int | None = None, iface: str = "") -> str:
+    if freq_mhz is not None:
+        if freq_mhz < 3000:
+            return "2.4 GHz"
+        if freq_mhz < 5900:
+            return "5 GHz"
+        return "6 GHz"
+    if channel is not None:
+        if 1 <= channel <= 14:
+            return "2.4 GHz"
+        if 32 <= channel <= 177:
+            return "5 GHz"
+        return "6 GHz"
+    low = iface.lower()
+    if "5g" in low or "phy1" in low or "wlan1" in low:
+        return "5 GHz"
+    if "2g" in low or "phy0" in low or "wlan0" in low:
+        return "2.4 GHz"
+    return ""
+
+
+def _parse_wifi_raw(
+    raw: str | None, structured: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    clients_by_mac: dict[str, dict[str, Any]] = {}
+
+    if raw:
+        iface_meta: dict[str, dict[str, str]] = {}
+        cur_dev_iface = ""
+        cur_station: dict[str, Any] | None = None
+
+        def _flush_station() -> None:
+            nonlocal cur_station
+            if cur_station and cur_station.get("mac"):
+                meta = iface_meta.get(cur_station.get("iface", ""), {})
+                if not cur_station.get("ssid") and meta.get("ssid"):
+                    cur_station["ssid"] = meta["ssid"]
+                if not cur_station.get("band"):
+                    cur_station["band"] = meta.get("band") or _infer_band(
+                        iface=str(cur_station.get("iface") or "")
+                    )
+                clients_by_mac[cur_station["mac"]] = cur_station
+            cur_station = None
+
+        def _ingest_ubus_clients_json(json_text: str, iface_name: str) -> None:
+            try:
+                parsed = json.loads(json_text)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(parsed, dict):
+                return
+            freq = parsed.get("freq")
+            freq_int = int(freq) if isinstance(freq, (int, float)) else None
+            if freq_int is not None and iface_name:
+                meta = iface_meta.setdefault(iface_name, {"ssid": "", "band": ""})
+                meta["band"] = _infer_band(freq_mhz=freq_int, iface=iface_name)
+            clients_obj = parsed.get("clients")
+            if not isinstance(clients_obj, dict):
+                return
+            meta = iface_meta.get(iface_name, {})
+            for mac_raw, info in clients_obj.items():
+                mac_l = str(mac_raw).strip().lower()
+                if not MAC_RE.fullmatch(mac_l) or not isinstance(info, dict):
+                    continue
+                sig = info.get("signal")
+                sig_int = int(sig) if isinstance(sig, (int, float)) else None
+                rx_rate = None
+                tx_rate = None
+                if isinstance(info.get("rx"), dict) and isinstance(info["rx"].get("rate"), (int, float)):
+                    rx_rate = round(float(info["rx"]["rate"]) / 1000.0, 1)
+                if isinstance(info.get("tx"), dict) and isinstance(info["tx"].get("rate"), (int, float)):
+                    tx_rate = round(float(info["tx"]["rate"]) / 1000.0, 1)
+                clients_by_mac[mac_l] = {
+                    "mac": mac_l,
+                    "iface": iface_name,
+                    "ssid": meta.get("ssid", ""),
+                    "band": meta.get("band") or _infer_band(freq_mhz=freq_int, iface=iface_name),
+                    "signal_dbm": sig_int,
+                    "rx_rate_mbps": rx_rate,
+                    "tx_rate_mbps": tx_rate,
+                }
+
+        json_buf: list[str] = []
+        json_depth = 0
+
+        for raw_line in raw.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+
+            # Capture multi-line JSON objects emitted by `ubus call hostapd.<iface> get_clients`
+            if json_depth > 0 or line.startswith("{"):
+                json_buf.append(line)
+                json_depth += line.count("{") - line.count("}")
+                if json_depth <= 0:
+                    _ingest_ubus_clients_json("\n".join(json_buf), cur_dev_iface)
+                    json_buf = []
+                    json_depth = 0
+                continue
+
+            # Shipper header: `===IFACE:phy1-ap0===` or `=== IFACE phy1-ap0 SSID HomeNet FREQ 5180 ===`
+            hdr = re.match(
+                r"^={2,}\s*IFACE[:\s]+([^=\s]+)(?:\s+SSID\s+(.+?))?(?:\s+FREQ\s+(\d+))?\s*={2,}$",
+                line,
+                re.IGNORECASE,
+            )
+            if hdr:
+                _flush_station()
+                ifname = hdr.group(1).strip()
+                cur_dev_iface = ifname
+                freq = int(hdr.group(3)) if hdr.group(3) else None
+                iface_meta[ifname] = {
+                    "ssid": (hdr.group(2) or "").strip(),
+                    "band": _infer_band(freq_mhz=freq, iface=ifname),
+                }
+                continue
+
+            # `iwinfo <iface> info` metadata lines (`ESSID: "HomeWiFi"`, `Channel: 36 (5.180 GHz)`)
+            m_essid = re.search(r'ESSID:\s*"([^"]+)"', line)
+            if m_essid and cur_dev_iface:
+                ssid_val = m_essid.group(1).strip()
+                iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})["ssid"] = ssid_val
+                for c in clients_by_mac.values():
+                    if c.get("iface") == cur_dev_iface and not c.get("ssid"):
+                        c["ssid"] = ssid_val
+                continue
+
+            m_iwinfo_chan = re.search(
+                r"Channel:\s*(\d+)\s*\((\d+(?:\.\d+)?)\s*GHz", line, re.IGNORECASE
+            )
+            if m_iwinfo_chan and cur_dev_iface:
+                ch = int(m_iwinfo_chan.group(1))
+                freq_mhz = int(round(float(m_iwinfo_chan.group(2)) * 1000))
+                band_val = _infer_band(freq_mhz=freq_mhz, channel=ch, iface=cur_dev_iface)
+                iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})["band"] = band_val
+                for c in clients_by_mac.values():
+                    if c.get("iface") == cur_dev_iface and not c.get("band"):
+                        c["band"] = band_val
+                continue
+
+            # `iw dev` output
+            m_iface = re.match(r"^Interface\s+(\S+)$", line)
+            if m_iface:
+                _flush_station()
+                cur_dev_iface = m_iface.group(1).strip()
+                iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})
+                continue
+
+            if cur_dev_iface and cur_station is None:
+                m_ssid = re.match(r"^ssid\s+(.+)$", line)
+                if m_ssid:
+                    iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})[
+                        "ssid"
+                    ] = m_ssid.group(1).strip()
+                    continue
+                m_chan = re.match(r"^channel\s+(\d+)\s+\((\d+)\s*MHz", line)
+                if m_chan:
+                    iface_meta.setdefault(cur_dev_iface, {"ssid": "", "band": ""})[
+                        "band"
+                    ] = _infer_band(
+                        freq_mhz=int(m_chan.group(2)),
+                        channel=int(m_chan.group(1)),
+                        iface=cur_dev_iface,
+                    )
+                    continue
+
+            # `iw dev <iface> station dump`
+            m_sta = re.match(
+                r"^Station\s+([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+\(on\s+([^)]+)\)",
+                line,
+            )
+            if m_sta:
+                _flush_station()
+                ifname = m_sta.group(2).strip()
+                cur_dev_iface = ifname
+                cur_station = {
+                    "mac": m_sta.group(1).lower(),
+                    "iface": ifname,
+                    "ssid": iface_meta.get(ifname, {}).get("ssid", ""),
+                    "band": iface_meta.get(ifname, {}).get("band", ""),
+                    "signal_dbm": None,
+                    "rx_rate_mbps": None,
+                    "tx_rate_mbps": None,
+                }
+                continue
+
+            # `iwinfo <iface> assoclist` fallback line: `AA:BB:CC:DD:EE:FF  -54 dBm / -95 dBm ...`
+            m_assoc = re.match(
+                r"^([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+(-?\d+)\s*dBm", line
+            )
+            if m_assoc:
+                _flush_station()
+                ifname = cur_dev_iface or "wlan"
+                cur_station = {
+                    "mac": m_assoc.group(1).lower(),
+                    "iface": ifname,
+                    "ssid": iface_meta.get(ifname, {}).get("ssid", ""),
+                    "band": iface_meta.get(ifname, {}).get("band", ""),
+                    "signal_dbm": int(m_assoc.group(2)),
+                    "rx_rate_mbps": None,
+                    "tx_rate_mbps": None,
+                }
+                continue
+
+            if cur_station is not None:
+                m_sig = re.match(r"^signal(?:\s+avg)?:\s*(-?\d+)", line)
+                if m_sig:
+                    # Prefer instant signal, keep avg if instant not seen yet
+                    if cur_station["signal_dbm"] is None or not line.startswith("signal avg"):
+                        cur_station["signal_dbm"] = int(m_sig.group(1))
+                    continue
+                m_rx = re.match(r"^(?:rx bitrate|RX):\s*(\d+(?:\.\d+)?)\s*MBit/s", line, re.IGNORECASE)
+                if m_rx:
+                    cur_station["rx_rate_mbps"] = round(float(m_rx.group(1)), 1)
+                    continue
+                m_tx = re.match(r"^(?:tx bitrate|TX):\s*(\d+(?:\.\d+)?)\s*MBit/s", line, re.IGNORECASE)
+                if m_tx:
+                    cur_station["tx_rate_mbps"] = round(float(m_tx.group(1)), 1)
+                    continue
+
+        _flush_station()
+
+    if isinstance(structured, list):
+        for item in structured:
+            if not isinstance(item, dict):
+                continue
+            mac = str(item.get("mac") or "").strip().lower()
+            if not MAC_RE.fullmatch(mac):
+                continue
+            iface = str(item.get("iface") or "")
+            clients_by_mac[mac] = {
+                "mac": mac,
+                "iface": iface,
+                "ssid": str(item.get("ssid") or ""),
+                "band": str(item.get("band") or _infer_band(iface=iface)),
+                "signal_dbm": int(item["signal_dbm"])
+                if item.get("signal_dbm") is not None
+                else None,
+                "rx_rate_mbps": float(item["rx_rate_mbps"])
+                if item.get("rx_rate_mbps") is not None
+                else None,
+                "tx_rate_mbps": float(item["tx_rate_mbps"])
+                if item.get("tx_rate_mbps") is not None
+                else None,
+            }
+
+    return list(clients_by_mac.values())
+
+
+def _parse_wireguard(
+    raw: str | None, structured: list[dict[str, Any]] | None = None
+) -> list[dict[str, Any]]:
+    """Parse `wg show all dump` (never storing private keys or preshared keys)."""
+    peers: list[dict[str, Any]] = []
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        cols = s.split("\t") if "\t" in s else s.split()
+        # Peer lines in `wg show all dump` have 9 columns; interface lines have 5.
+        if len(cols) >= 8 and len(cols) != 5:
+            iface = cols[0].strip()
+            peer_key = cols[1].strip()
+            # cols[2] is preshared key — intentionally ignored!
+            endpoint = "" if cols[3] in ("(none)", "-") else cols[3].strip()
+            allowed_ips = "" if cols[4] in ("(none)", "-") else cols[4].strip()
+            try:
+                latest_hs = int(cols[5])
+                rx_bytes = int(cols[6])
+                tx_bytes = int(cols[7])
+            except ValueError:
+                continue
+            if iface and peer_key:
+                peers.append(
+                    {
+                        "iface": iface[:32],
+                        "peer_key": peer_key[:64],
+                        "endpoint": endpoint[:120],
+                        "allowed_ips": allowed_ips[:255],
+                        "latest_handshake": latest_hs,
+                        "rx_bytes": rx_bytes,
+                        "tx_bytes": tx_bytes,
+                    }
+                )
+
+    if isinstance(structured, list):
+        for item in structured:
+            if not isinstance(item, dict):
+                continue
+            iface = str(item.get("iface") or "").strip()
+            peer_key = str(item.get("peer_key") or "").strip()
+            if not iface or not peer_key:
+                continue
+            peers.append(
+                {
+                    "iface": iface[:32],
+                    "peer_key": peer_key[:64],
+                    "endpoint": str(item.get("endpoint") or "")[:120],
+                    "allowed_ips": str(item.get("allowed_ips") or "")[:255],
+                    "latest_handshake": int(item.get("latest_handshake") or 0),
+                    "rx_bytes": int(item.get("rx_bytes") or 0),
+                    "tx_bytes": int(item.get("tx_bytes") or 0),
+                }
+            )
+    return peers
+
+
+def ingest_router_telemetry(
+    db: WatchdogDB,
+    payload: dict[str, Any],
+    *,
+    timestamp: str | None = None,
+    webhook_url: str = "",
+    webhook_format: str = "generic",
+    stats: CollectorStats | None = None,
+) -> dict[str, Any]:
+    ts = timestamp or str(payload.get("timestamp") or "") or utc_now_iso()
+
+    router_name = str(payload.get("router_name") or "").strip()[:120]
+    openwrt_version = str(payload.get("openwrt_version") or "").strip() or _parse_openwrt_release(
+        str(payload.get("openwrt_release_raw") or "")
+    )
+    l1, l5, l15 = _parse_loadavg(str(payload.get("loadavg_raw") or ""))
+    if payload.get("load_1m") is not None:
+        l1 = float(payload["load_1m"])
+    if payload.get("load_5m") is not None:
+        l5 = float(payload["load_5m"])
+    if payload.get("load_15m") is not None:
+        l15 = float(payload["load_15m"])
+
+    uptime_seconds = (
+        int(payload["uptime_seconds"])
+        if payload.get("uptime_seconds") is not None
+        else _parse_uptime(str(payload.get("uptime_raw") or ""))
+    )
+
+    mem_total_kb, mem_avail_kb = _parse_meminfo(str(payload.get("meminfo_raw") or ""))
+    if payload.get("mem_total_kb") is not None:
+        mem_total_kb = int(payload["mem_total_kb"])
+    if payload.get("mem_available_kb") is not None:
+        mem_avail_kb = int(payload["mem_available_kb"])
+
+    temp_c = (
+        float(payload["temp_c"])
+        if payload.get("temp_c") is not None
+        else _parse_temp(str(payload.get("temp_raw") or ""))
+    )
+
+    interfaces = (
+        payload["interfaces"]
+        if isinstance(payload.get("interfaces"), list)
+        else _parse_net_dev(str(payload.get("net_dev_raw") or ""))
+    )
+    wan_info = _parse_wan_status(
+        payload.get("wan") if payload.get("wan") is not None else payload.get("wan_status_raw")
+    )
+
+    snapshot = db.insert_router_snapshot(
+        timestamp=ts,
+        router_name=router_name or "OpenWrt",
+        openwrt_version=openwrt_version,
+        uptime_seconds=uptime_seconds,
+        load_1m=l1,
+        load_5m=l5,
+        load_15m=l15,
+        mem_total_kb=mem_total_kb,
+        mem_available_kb=mem_avail_kb,
+        temp_c=temp_c,
+        wan_up=wan_info.get("wan_up"),
+        wan_ip=str(wan_info.get("wan_ip") or ""),
+        wan_gateway=str(wan_info.get("wan_gateway") or ""),
+        wan_proto=str(wan_info.get("wan_proto") or ""),
+        wan_device=str(wan_info.get("wan_device") or ""),
+        wan_uptime_seconds=wan_info.get("wan_uptime_seconds"),
+        interfaces=interfaces,
+    )
+
+    # Neighbor table & odhcpd IPv6 discovery
+    neighbors = _parse_neighbors(
+        payload.get("neighbors_raw"),
+        payload.get("neighbors"),
+    )
+    new_devices = 0
+    alerts_created = 0
+    for mac, ips in neighbors.items():
+        vendor = lookup_oui_vendor(mac)
+        category = infer_default_category(vendor, "")
+        device, is_new = db.upsert_device(
+            mac=mac,
+            ip=ips.get("ip", ""),
+            hostname="",
+            vendor=vendor,
+            category=category,
+            seen_at=ts,
+            ipv6=ips.get("ipv6", ""),
+            last_neighbor_at=ts,
+            discovery_source="neighbor",
         )
-        analysis = analyze_domain(parsed.domain)
-        query_row, is_new_domain = db.insert_dns_query(
-            timestamp=ts,
-            query_id=parsed.query_id,
-            client_ip=parsed.client_ip,
-            client_mac=client_mac,
-            query_type=parsed.query_type,
-            domain=parsed.domain,
-            action=parsed.action,
-            rcode=parsed.rcode,
-            domain_tag=str(analysis.get("tag") or ""),
-            upstream_or_reply=parsed.upstream_or_reply,
-            raw_line=parsed.raw_line,
+        if is_new:
+            new_devices += 1
+            if evaluate_new_device(
+                db, device, webhook_url=webhook_url, webhook_format=webhook_format
+            ):
+                alerts_created += 1
+
+    odhcpd_entries = _parse_odhcpd(str(payload.get("odhcpd_raw") or ""))
+    for host, ipv6_addr in odhcpd_entries:
+        matched_mac = db.resolve_mac_for_hostname(host)
+        if matched_mac:
+            existing = db.get_device(matched_mac)
+            if existing:
+                db.upsert_device(
+                    mac=matched_mac,
+                    ip=existing.get("ip", ""),
+                    hostname=existing.get("hostname", ""),
+                    vendor=existing.get("vendor", "Unknown"),
+                    seen_at=ts,
+                    ipv6=ipv6_addr,
+                )
+
+    wifi_count = 0
+    if payload.get("wifi_raw") is not None or payload.get("wifi_clients") is not None:
+        wifi_clients = _parse_wifi_raw(
+            payload.get("wifi_raw"),
+            payload.get("wifi_clients"),
         )
-        ingested += 1
-        alerts = evaluate_dns_query(
-            db, query_row, is_new_domain, webhook_url=webhook_url
+        wifi_count = db.replace_wifi_clients(wifi_clients, updated_at=ts)
+
+    wg_count = 0
+    if payload.get("wireguard_raw") is not None or payload.get("wireguard_peers") is not None:
+        wg_peers = _parse_wireguard(
+            payload.get("wireguard_raw"),
+            payload.get("wireguard_peers"),
         )
-        alerts_created += len(alerts)
-    return {"ingested": ingested, "alerts_created": alerts_created}
+        wg_count = db.replace_wireguard_peers(wg_peers, updated_at=ts)
+
+    if stats is not None:
+        stats.record_telemetry(ts)
+
+    return {
+        "snapshot_id": snapshot["id"],
+        "interfaces": len(interfaces),
+        "neighbors_processed": len(neighbors),
+        "new_devices": new_devices,
+        "wifi_clients": wifi_count,
+        "wireguard_peers": wg_count,
+        "alerts_created": alerts_created,
+    }
 
 
 class SyslogUDPProtocol(asyncio.DatagramProtocol):
@@ -226,11 +1131,15 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
         webhook_url: str = "",
         allowed_networks: Sequence[IPNetwork] = (),
         queue: asyncio.Queue[list[str]] | None = None,
+        webhook_format: str = "generic",
+        stats: CollectorStats | None = None,
     ) -> None:
         self.db = db
         self.webhook_url = webhook_url
+        self.webhook_format = webhook_format
         self.allowed_networks = tuple(allowed_networks)
         self.queue = queue
+        self.stats = stats
         self._dropped_count = 0
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
@@ -249,12 +1158,20 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
                     self.queue.put_nowait(lines)
                 except asyncio.QueueFull:
                     self._dropped_count += 1
+                    if self.stats is not None:
+                        self.stats.record_dropped(1)
                     if self._dropped_count == 1 or self._dropped_count % 100 == 0:
                         logger.warning(
                             "Syslog ingest queue full; dropped %d datagrams",
                             self._dropped_count,
                         )
             else:
-                ingest_syslog_lines(self.db, lines, webhook_url=self.webhook_url)
+                ingest_syslog_lines(
+                    self.db,
+                    lines,
+                    webhook_url=self.webhook_url,
+                    webhook_format=self.webhook_format,
+                    stats=self.stats,
+                )
         except Exception:
             logger.exception("Failed to process syslog UDP datagram from %s", addr)

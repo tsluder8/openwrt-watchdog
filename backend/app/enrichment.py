@@ -2,56 +2,9 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from collections.abc import Iterable
 
-# Compact offline OUI vendor prefix table for common home/homelab devices.
-OUI_VENDORS: dict[str, str] = {
-    "00:1a:11": "Google",
-    "3c:5a:b4": "Google",
-    "f4:f5:d8": "Google",
-    "a4:83:e7": "Apple",
-    "ac:de:48": "Apple",
-    "ac:bc:32": "Apple",
-    "f0:18:98": "Apple",
-    "dc:a6:32": "Raspberry Pi",
-    "b8:27:eb": "Raspberry Pi",
-    "e4:5f:01": "Raspberry Pi",
-    "28:cd:c1": "Raspberry Pi",
-    "54:e1:ad": "Lenovo",
-    "00:21:cc": "Lenovo",
-    "98:fa:9b": "Lenovo",
-    "3c:f0:11": "Intel",
-    "a0:36:9f": "Intel",
-    "70:85:c2": "ASRock",
-    "24:5e:be": "QNAP",
-    "00:11:32": "Synology",
-    "74:ac:b9": "Ubiquiti",
-    "fc:ec:da": "Ubiquiti",
-    "b0:be:76": "TP-Link",
-    "50:c7:bf": "TP-Link",
-    "68:ff:7b": "TP-Link",
-    "30:ae:a4": "Espressif",
-    "24:0a:c4": "Espressif",
-    "7c:df:a1": "Espressif",
-    "cc:50:e3": "Espressif",
-    "b8:e9:37": "Sonos",
-    "00:0e:58": "Sonos",
-    "d8:31:34": "Roku",
-    "b0:a7:37": "Roku",
-    "78:bd:bc": "Samsung",
-    "00:16:32": "Samsung",
-    "c4:73:1e": "LG Electronics",
-    "a8:23:fe": "LG Electronics",
-    "44:65:0d": "Amazon",
-    "fc:65:de": "Amazon",
-    "94:83:c4": "GL.iNet",
-    "52:54:00": "QEMU / KVM",
-    "bc:24:11": "Proxmox",
-    "00:50:56": "VMware",
-    "00:1b:21": "Intel",
-    "c8:63:f1": "Sony",
-    "7c:bb:8a": "Nintendo",
-    "00:15:5d": "Microsoft Hyper-V",
-}
+from app.oui_data import OUI_VENDORS
 
 SUSPICIOUS_TLDS: frozenset[str] = frozenset(
     {
@@ -69,6 +22,105 @@ SUSPICIOUS_TLDS: frozenset[str] = frozenset(
         "zip",
         "mov",
     }
+)
+
+TWO_LEVEL_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "co.uk",
+        "org.uk",
+        "gov.uk",
+        "ac.uk",
+        "net.uk",
+        "me.uk",
+        "com.au",
+        "net.au",
+        "org.au",
+        "edu.au",
+        "gov.au",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "go.jp",
+        "com.br",
+        "org.br",
+        "net.br",
+        "co.nz",
+        "co.za",
+        "co.in",
+        "co.kr",
+        "co.il",
+        "co.id",
+        "co.th",
+        "com.cn",
+        "com.mx",
+        "com.sg",
+        "com.hk",
+        "com.tw",
+        "com.tr",
+        "com.ar",
+        "com.my",
+        "com.ph",
+        "com.vn",
+        "com.ua",
+        "com.pl",
+    }
+)
+
+ENTROPY_EXEMPT_SUFFIXES: tuple[str, ...] = (
+    "cloudfront.net",
+    "akamaiedge.net",
+    "akamaihd.net",
+    "akadns.net",
+    "amazonaws.com",
+    "googleusercontent.com",
+    "gstatic.com",
+    "azureedge.net",
+    "fastly.net",
+    "fbcdn.net",
+    "apple-dns.net",
+    "icloud-content.com",
+    "mzstatic.com",
+    "cdninstagram.com",
+    "nflxvideo.net",
+    "googlevideo.com",
+    "edgekey.net",
+    "edgesuite.net",
+    "cloudflare.net",
+)
+
+LOCAL_CRYPTOMINER_SUFFIXES: tuple[str, ...] = (
+    "coinhive.com",
+    "coin-hive.com",
+    "authedmine.com",
+    "cryptoloot.pro",
+    "minero.cc",
+    "webminepool.com",
+    "moneroocean.stream",
+    "supportxmr.com",
+    "xmrpool.eu",
+    "hashvault.pro",
+    "minexmr.com",
+)
+
+LOCAL_EXFIL_CALLBACK_SUFFIXES: tuple[str, ...] = (
+    "interact.sh",
+    "interactsh.com",
+    "oast.pro",
+    "oast.live",
+    "oast.site",
+    "oast.online",
+    "oast.fun",
+    "oast.me",
+    "burpcollaborator.net",
+    "dnslog.cn",
+    "ceye.io",
+)
+
+LOCAL_THREAT_LABEL_MARKERS: tuple[str, ...] = (
+    "cobaltstrike",
+    "xmrig",
+    "cryptominer",
+    "ransomware",
 )
 
 DOH_CANARY_DOMAINS: frozenset[str] = frozenset(
@@ -126,6 +178,131 @@ INFRA_SUFFIXES: tuple[str, ...] = (
     "local",
 )
 
+_IOT_VENDOR_KEYWORDS: tuple[str, ...] = (
+    "espressif",
+    "lg electronics",
+    "roku",
+    "sonos",
+    "samsung",
+    "tuya",
+    "shelly",
+    "allterco",
+    "philips hue",
+    "signify",
+    "ring",
+    "blink",
+    "nest",
+    "wyze",
+    "ecobee",
+    "irobot",
+    "anker",
+    "eufy",
+    "hikvision",
+    "reolink",
+    "axis",
+    "amazon",
+    "bose",
+    "garmin",
+    "brother",
+    "epson",
+    "canon",
+    "meross",
+    "aqara",
+    "nanoleaf",
+    "lutron",
+    "chamberlain",
+    "vizio",
+    "hisense",
+    "tesla",
+)
+
+_IOT_HOSTNAME_KEYWORDS: tuple[str, ...] = (
+    "tv",
+    "plug",
+    "cam",
+    "thermostat",
+    "bulb",
+    "sensor",
+    "printer",
+    "speaker",
+    "doorbell",
+    "vacuum",
+    "roomba",
+    "shelly",
+    "tuya",
+    "echo",
+)
+
+_INFRA_VENDOR_KEYWORDS: tuple[str, ...] = (
+    "raspberry pi",
+    "ubiquiti",
+    "synology",
+    "qnap",
+    "proxmox",
+    "gl.inet",
+    "mikrotik",
+    "netgear",
+    "tp-link",
+    "cisco",
+    "aruba",
+    "vmware",
+    "qemu",
+    "hyper-v",
+    "eero",
+)
+
+_INFRA_HOSTNAME_KEYWORDS: tuple[str, ...] = (
+    "pihole",
+    "server",
+    "nas",
+    "lab",
+    "router",
+    "openwrt",
+    "switch",
+    "unifi",
+    "proxmox",
+    "gateway",
+    "firewall",
+)
+
+_PERSONAL_VENDOR_KEYWORDS: tuple[str, ...] = (
+    "apple",
+    "lenovo",
+    "dell",
+    "intel",
+    "google",
+    "hp",
+    "asus",
+    "asrock",
+    "acer",
+    "microsoft",
+    "xiaomi",
+    "oneplus",
+    "motorola",
+    "huawei",
+    "sony",
+    "nintendo",
+    "valve",
+)
+
+_PERSONAL_HOSTNAME_KEYWORDS: tuple[str, ...] = (
+    "thinkpad",
+    "iphone",
+    "macbook",
+    "ipad",
+    "pixel",
+    "laptop",
+    "desktop",
+    "workstation",
+    "steamdeck",
+    "xbox",
+    "playstation",
+)
+
+
+def _matches_suffix(domain: str, suffix: str) -> bool:
+    return domain == suffix or domain.endswith("." + suffix)
+
 
 def is_randomized_mac(mac: str) -> bool:
     parts = mac.strip().lower().replace("-", ":").split(":")
@@ -154,16 +331,16 @@ def infer_default_category(vendor: str, hostname: str) -> str:
     h = hostname.lower()
     if "randomized" in v:
         return "guest"
-    if any(k in v for k in ("espressif", "lg electronics", "roku", "sonos", "samsung")) or any(
-        k in h for k in ("tv", "plug", "cam", "thermostat", "bulb", "sensor")
+    if any(k in v for k in _IOT_VENDOR_KEYWORDS) or any(
+        k in h for k in _IOT_HOSTNAME_KEYWORDS
     ):
         return "iot"
-    if any(k in v for k in ("raspberry pi", "ubiquiti", "synology", "qnap", "proxmox", "gl.inet")) or any(
-        k in h for k in ("pihole", "server", "nas", "lab", "router", "openwrt")
+    if any(k in v for k in _INFRA_VENDOR_KEYWORDS) or any(
+        k in h for k in _INFRA_HOSTNAME_KEYWORDS
     ):
         return "infra"
-    if any(k in v for k in ("apple", "lenovo", "dell", "intel", "google")) or any(
-        k in h for k in ("thinkpad", "iphone", "macbook", "ipad", "pixel", "laptop")
+    if any(k in v for k in _PERSONAL_VENDOR_KEYWORDS) or any(
+        k in h for k in _PERSONAL_HOSTNAME_KEYWORDS
     ):
         return "personal"
     return "guest"
@@ -176,12 +353,72 @@ def extract_tld(domain: str) -> str:
     return clean.rsplit(".", 1)[-1]
 
 
+def extract_apex_domain(domain: str) -> str:
+    clean = domain.strip().lower().rstrip(".")
+    if not clean or "." not in clean:
+        return clean
+    labels = [lbl for lbl in clean.split(".") if lbl]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    if all(lbl.isdigit() for lbl in labels):
+        return clean
+    two_level = f"{labels[-2]}.{labels[-1]}"
+    if two_level in TWO_LEVEL_PUBLIC_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def is_entropy_exempt(domain: str) -> bool:
+    clean = domain.strip().lower().rstrip(".")
+    if not clean:
+        return False
+    if _matches_suffix(clean, "in-addr.arpa") or _matches_suffix(clean, "ip6.arpa"):
+        return True
+    if (
+        _matches_suffix(clean, "local")
+        or _matches_suffix(clean, "home.arpa")
+        or "_dns-sd" in clean
+        or "._tcp." in clean
+        or "._udp." in clean
+        or clean.endswith("._tcp")
+        or clean.endswith("._udp")
+    ):
+        return True
+    return any(_matches_suffix(clean, suffix) for suffix in ENTROPY_EXEMPT_SUFFIXES)
+
+
 def shannon_entropy(text: str) -> float:
     if not text:
         return 0.0
     counts = Counter(text)
     length = len(text)
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
+
+
+def classify_local_threat(
+    domain: str,
+    custom_blocklist: Iterable[str] | None = None,
+) -> str:
+    clean = domain.strip().lower().rstrip(".")
+    if not clean:
+        return ""
+    if custom_blocklist is not None:
+        for raw_entry in custom_blocklist:
+            entry = raw_entry.strip().lower().lstrip("*.").rstrip(".")
+            if entry and _matches_suffix(clean, entry):
+                return f"Matched local custom blocklist ({entry})"
+    if any(_matches_suffix(clean, s) for s in LOCAL_CRYPTOMINER_SUFFIXES):
+        return "Known cryptomining domain"
+    if any(_matches_suffix(clean, s) for s in LOCAL_EXFIL_CALLBACK_SUFFIXES):
+        return "Known DNS exfiltration / OAST callback domain"
+    labels = [lbl for lbl in clean.split(".") if lbl]
+    for marker in LOCAL_THREAT_LABEL_MARKERS:
+        if any(marker in lbl for lbl in labels[:-1]):
+            return f"Suspicious threat indicator label ({marker})"
+    tld = extract_tld(clean)
+    if tld in SUSPICIOUS_TLDS and any(lbl.startswith("xn--") for lbl in labels):
+        return f"Punycode IDN domain on high-risk TLD (.{tld})"
+    return ""
 
 
 def classify_domain_tag(domain: str, analysis: dict[str, object] | None = None) -> str:
@@ -192,9 +429,9 @@ def classify_domain_tag(domain: str, analysis: dict[str, object] | None = None) 
         clean.endswith("." + d) for d in DOH_CANARY_DOMAINS
     ):
         return "DoH Canary"
-    if any(clean == s or clean.endswith("." + s) for s in INFRA_SUFFIXES):
+    if any(_matches_suffix(clean, s) for s in INFRA_SUFFIXES):
         return "Infra/NTP"
-    if any(clean == s or clean.endswith("." + s) for s in DDNS_SUFFIXES):
+    if any(_matches_suffix(clean, s) for s in DDNS_SUFFIXES):
         return "DDNS"
     if any(k in clean for k in TRACKER_KEYWORDS):
         return "Tracker"
@@ -205,26 +442,34 @@ def classify_domain_tag(domain: str, analysis: dict[str, object] | None = None) 
         return "High-Entropy"
     if info["is_high_risk_tld"]:
         return "Risk TLD"
+    if classify_local_threat(clean):
+        return "Local Threat"
     return ""
 
 
 def analyze_domain(domain: str) -> dict[str, object]:
     clean = domain.strip().lower().rstrip(".")
     tld = extract_tld(clean)
+    apex_domain = extract_apex_domain(clean)
+    exempt = is_entropy_exempt(clean)
     labels = [lbl for lbl in clean.split(".") if lbl]
     longest_label = max(labels[:-1], key=len, default="") if len(labels) > 1 else ""
     entropy = round(shannon_entropy(longest_label), 3) if longest_label else 0.0
     is_high_risk_tld = tld in SUSPICIOUS_TLDS
-    is_high_entropy = (len(longest_label) >= 18 and entropy >= 3.8) or len(clean) >= 65
+    is_high_entropy = (not exempt) and (
+        (len(longest_label) >= 18 and entropy >= 3.8) or len(clean) >= 65
+    )
     is_doh_canary = clean in DOH_CANARY_DOMAINS or any(
         clean.endswith("." + d) for d in DOH_CANARY_DOMAINS
     )
     info: dict[str, object] = {
         "domain": clean,
         "tld": tld,
+        "apex_domain": apex_domain,
         "longest_label": longest_label,
         "entropy": entropy,
         "is_high_risk_tld": is_high_risk_tld,
+        "is_entropy_exempt": exempt,
         "is_high_entropy": is_high_entropy,
         "is_doh_canary": is_doh_canary,
     }

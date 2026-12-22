@@ -5,7 +5,21 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
+
+DEFAULT_APP_SETTINGS: dict[str, Any] = {
+    "new_domain_burst_threshold": 10,
+    "new_domain_burst_suspicious": 25,
+    "query_spike_floor": 60,
+    "query_spike_multiplier": 4.0,
+    "nxdomain_burst_threshold": 15,
+    "servfail_spike_threshold": 10,
+    "dns_tunneling_subdomains": 12,
+    "dns_tunneling_txt_burst": 20,
+    "wifi_auth_failure_threshold": 5,
+    "webhook_url": "",
+    "webhook_format": "",
+}
 
 
 def utc_now() -> datetime:
@@ -14,6 +28,43 @@ def utc_now() -> datetime:
 
 def utc_now_iso() -> str:
     return utc_now().isoformat()
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _is_device_online(
+    dev: dict[str, Any], wifi_updated_at: str | None, now: datetime
+) -> bool:
+    lease_exp = str(dev.get("lease_expires_at") or "").strip()
+    if lease_exp == "infinite":
+        return True
+    lease_dt = _parse_iso_dt(lease_exp)
+    if lease_dt is not None and lease_dt > now:
+        return True
+
+    neigh_dt = _parse_iso_dt(dev.get("last_neighbor_at"))
+    if neigh_dt is not None and (now - neigh_dt) <= timedelta(minutes=15):
+        return True
+
+    seen_dt = _parse_iso_dt(dev.get("last_seen"))
+    if seen_dt is not None and (now - seen_dt) <= timedelta(minutes=15):
+        return True
+
+    wifi_dt = _parse_iso_dt(wifi_updated_at)
+    if wifi_dt is not None and (now - wifi_dt) <= timedelta(minutes=10):
+        return True
+
+    return False
 
 
 SCHEMA_SQL = """
@@ -28,7 +79,14 @@ CREATE TABLE IF NOT EXISTS devices (
     can_sleep INTEGER NOT NULL DEFAULT 0,
     first_seen TEXT NOT NULL,
     last_seen TEXT NOT NULL,
-    trusted INTEGER NOT NULL DEFAULT 0
+    trusted INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at TEXT NOT NULL DEFAULT '',
+    ipv6 TEXT NOT NULL DEFAULT '',
+    wifi_iface TEXT NOT NULL DEFAULT '',
+    wifi_ssid TEXT NOT NULL DEFAULT '',
+    wifi_signal INTEGER,
+    last_neighbor_at TEXT NOT NULL DEFAULT '',
+    discovery_source TEXT NOT NULL DEFAULT 'dhcp'
 );
 
 CREATE TABLE IF NOT EXISTS device_events (
@@ -89,15 +147,89 @@ CREATE TABLE IF NOT EXISTS mute_rules (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS router_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    router_name TEXT NOT NULL DEFAULT '',
+    openwrt_version TEXT NOT NULL DEFAULT '',
+    uptime_seconds INTEGER,
+    load_1m REAL,
+    load_5m REAL,
+    load_15m REAL,
+    mem_total_kb INTEGER,
+    mem_available_kb INTEGER,
+    temp_c REAL,
+    wan_up INTEGER,
+    wan_ip TEXT NOT NULL DEFAULT '',
+    wan_gateway TEXT NOT NULL DEFAULT '',
+    wan_proto TEXT NOT NULL DEFAULT '',
+    wan_device TEXT NOT NULL DEFAULT '',
+    wan_uptime_seconds INTEGER,
+    interfaces_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS wifi_clients (
+    mac TEXT PRIMARY KEY,
+    iface TEXT NOT NULL DEFAULT '',
+    ssid TEXT NOT NULL DEFAULT '',
+    band TEXT NOT NULL DEFAULT '',
+    signal_dbm INTEGER,
+    rx_rate_mbps REAL,
+    tx_rate_mbps REAL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wifi_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    iface TEXT NOT NULL DEFAULT '',
+    mac TEXT NOT NULL DEFAULT '',
+    event_type TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    raw_line TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS wireguard_peers (
+    iface TEXT NOT NULL,
+    peer_key TEXT NOT NULL,
+    endpoint TEXT NOT NULL DEFAULT '',
+    allowed_ips TEXT NOT NULL DEFAULT '',
+    latest_handshake INTEGER NOT NULL DEFAULT 0,
+    rx_bytes INTEGER NOT NULL DEFAULT 0,
+    tx_bytes INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (iface, peer_key)
+);
+
+CREATE TABLE IF NOT EXISTS wan_probes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    target TEXT NOT NULL,
+    success INTEGER NOT NULL DEFAULT 0,
+    latency_ms REAL,
+    error TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_dns_queries_ts ON dns_queries(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_ip_ts ON dns_queries(client_ip, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_mac_ts ON dns_queries(client_mac, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_domain ON dns_queries(domain);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_rcode ON dns_queries(rcode, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_dns_queries_qid_ts ON dns_queries(query_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_device_domains_key_first ON device_domains(client_key, first_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_device_events_mac ON device_events(mac, id DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_status_id ON alerts(status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_rule_client ON alerts(rule_id, client_mac, client_ip, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_router_snapshots_ts ON router_snapshots(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_wifi_events_ts ON wifi_events(timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_wifi_events_type_ts ON wifi_events(event_type, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_wan_probes_ts ON wan_probes(timestamp DESC);
 """
 
 
@@ -126,6 +258,13 @@ class WatchdogDB:
             ("devices", "category", "TEXT NOT NULL DEFAULT 'guest'"),
             ("devices", "notes", "TEXT NOT NULL DEFAULT ''"),
             ("devices", "can_sleep", "INTEGER NOT NULL DEFAULT 0"),
+            ("devices", "lease_expires_at", "TEXT NOT NULL DEFAULT ''"),
+            ("devices", "ipv6", "TEXT NOT NULL DEFAULT ''"),
+            ("devices", "wifi_iface", "TEXT NOT NULL DEFAULT ''"),
+            ("devices", "wifi_ssid", "TEXT NOT NULL DEFAULT ''"),
+            ("devices", "wifi_signal", "INTEGER"),
+            ("devices", "last_neighbor_at", "TEXT NOT NULL DEFAULT ''"),
+            ("devices", "discovery_source", "TEXT NOT NULL DEFAULT 'dhcp'"),
             ("dns_queries", "query_id", "TEXT NOT NULL DEFAULT ''"),
             ("dns_queries", "rcode", "TEXT NOT NULL DEFAULT ''"),
             ("dns_queries", "domain_tag", "TEXT NOT NULL DEFAULT ''"),
@@ -174,15 +313,24 @@ class WatchdogDB:
         *,
         category: str = "guest",
         seen_at: str | None = None,
+        lease_expires_at: str | None = None,
+        ipv6: str | None = None,
+        discovery_source: str | None = None,
+        last_neighbor_at: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         mac_norm = mac.strip().lower()
         ts = seen_at or utc_now_iso()
         clean_host = "" if hostname in ("*", "-", "") else hostname.strip()
+        clean_ip = (ip or "").strip()
+        clean_ipv6 = (ipv6 or "").strip()
+        clean_lease_exp = (lease_expires_at or "").strip()
+        clean_neigh_at = (last_neighbor_at or "").strip()
+        clean_source = (discovery_source or "").strip().lower()
         with self._lock:
-            if ip:
+            if clean_ip:
                 stale_holders = self._conn.execute(
                     "SELECT mac FROM devices WHERE ip = ? AND mac != ?",
-                    (ip, mac_norm),
+                    (clean_ip, mac_norm),
                 ).fetchall()
                 for holder in stale_holders:
                     old_mac = str(holder["mac"])
@@ -192,7 +340,7 @@ class WatchdogDB:
                     self.record_device_event(
                         old_mac,
                         "ip_released",
-                        ip,
+                        clean_ip,
                         f"Reassigned to {mac_norm}",
                         ts,
                     )
@@ -201,26 +349,45 @@ class WatchdogDB:
                 "SELECT * FROM devices WHERE mac = ?", (mac_norm,)
             ).fetchone()
             if existing is None:
+                src = clean_source or "dhcp"
+                src_label = "DHCP" if src == "dhcp" else src
                 self._conn.execute(
                     """
                     INSERT INTO devices (
                         mac, ip, hostname, custom_name, vendor, category, notes,
-                        can_sleep, first_seen, last_seen, trusted
-                    ) VALUES (?, ?, ?, '', ?, ?, '', 0, ?, ?, 0)
+                        can_sleep, first_seen, last_seen, trusted,
+                        lease_expires_at, ipv6, last_neighbor_at, discovery_source
+                    ) VALUES (?, ?, ?, '', ?, ?, '', 0, ?, ?, 0, ?, ?, ?, ?)
                     """,
-                    (mac_norm, ip, clean_host, vendor, category, ts, ts),
+                    (
+                        mac_norm,
+                        clean_ip,
+                        clean_host,
+                        vendor,
+                        category,
+                        ts,
+                        ts,
+                        clean_lease_exp,
+                        clean_ipv6,
+                        clean_neigh_at,
+                        src,
+                    ),
                 )
                 self.record_device_event(
-                    mac_norm, "joined", "", f"Assigned {ip or 'unknown'} via DHCP", ts
+                    mac_norm,
+                    "joined",
+                    "",
+                    f"Assigned {clean_ip or clean_ipv6 or 'unknown'} via {src_label}",
+                    ts,
                 )
                 row = self._conn.execute(
                     "SELECT * FROM devices WHERE mac = ?", (mac_norm,)
                 ).fetchone()
                 return dict(row), True
 
-            if ip and existing["ip"] and ip != existing["ip"]:
+            if clean_ip and existing["ip"] and clean_ip != existing["ip"]:
                 self.record_device_event(
-                    mac_norm, "ip_changed", existing["ip"], ip, ts
+                    mac_norm, "ip_changed", existing["ip"], clean_ip, ts
                 )
             if clean_host and existing["hostname"] and clean_host != existing["hostname"]:
                 self.record_device_event(
@@ -229,14 +396,39 @@ class WatchdogDB:
 
             new_host = clean_host or existing["hostname"]
             new_vendor = vendor if vendor != "Unknown" else existing["vendor"]
-            new_ip = ip or existing["ip"]
+            new_ip = clean_ip or existing["ip"]
+            new_lease_exp = clean_lease_exp or existing["lease_expires_at"]
+            new_ipv6 = clean_ipv6 or existing["ipv6"]
+            # Prefer non-link-local IPv6 over fe80:: if existing is global/ULA
+            if (
+                clean_ipv6.lower().startswith("fe80:")
+                and existing["ipv6"]
+                and not str(existing["ipv6"]).lower().startswith("fe80:")
+            ):
+                new_ipv6 = existing["ipv6"]
+            new_neigh_at = clean_neigh_at or existing["last_neighbor_at"]
+            existing_src = existing["discovery_source"] or "dhcp"
+            new_src = existing_src
+            if clean_source == "dhcp" or not existing["discovery_source"]:
+                new_src = clean_source or existing_src
             self._conn.execute(
                 """
                 UPDATE devices
-                SET ip = ?, hostname = ?, vendor = ?, last_seen = ?
+                SET ip = ?, hostname = ?, vendor = ?, last_seen = ?,
+                    lease_expires_at = ?, ipv6 = ?, last_neighbor_at = ?, discovery_source = ?
                 WHERE mac = ?
                 """,
-                (new_ip, new_host, new_vendor, ts, mac_norm),
+                (
+                    new_ip,
+                    new_host,
+                    new_vendor,
+                    ts,
+                    new_lease_exp,
+                    new_ipv6,
+                    new_neigh_at,
+                    new_src,
+                    mac_norm,
+                ),
             )
             row = self._conn.execute(
                 "SELECT * FROM devices WHERE mac = ?", (mac_norm,)
@@ -246,12 +438,36 @@ class WatchdogDB:
     def resolve_mac_for_ip(self, ip: str) -> str | None:
         if not ip:
             return None
+        clean = ip.strip()
         with self._lock:
             row = self._conn.execute(
-                "SELECT mac FROM devices WHERE ip = ? ORDER BY last_seen DESC LIMIT 1",
-                (ip,),
+                "SELECT mac FROM devices WHERE ip = ? OR ipv6 = ? ORDER BY last_seen DESC LIMIT 1",
+                (clean, clean),
             ).fetchone()
             return str(row["mac"]) if row else None
+
+    def resolve_mac_for_hostname(self, hostname: str) -> str | None:
+        if not hostname:
+            return None
+        clean = hostname.strip().lower()
+        short = clean.split(".", 1)[0]
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT mac FROM devices
+                WHERE LOWER(hostname) = ? OR LOWER(hostname) = ?
+                ORDER BY last_seen DESC LIMIT 1
+                """,
+                (clean, short),
+            ).fetchone()
+            return str(row["mac"]) if row else None
+
+    def delete_device(self, mac: str) -> bool:
+        mac_norm = mac.strip().lower()
+        with self._lock:
+            self._conn.execute("DELETE FROM wifi_clients WHERE mac = ?", (mac_norm,))
+            cur = self._conn.execute("DELETE FROM devices WHERE mac = ?", (mac_norm,))
+            return cur.rowcount > 0
 
     def get_device(self, mac: str) -> dict[str, Any] | None:
         with self._lock:
@@ -478,6 +694,78 @@ class WatchdogDB:
                 (client_key, since_iso),
             ).fetchall()
             return [str(r["domain"]) for r in rows]
+
+    def get_recent_subdomains(
+        self, client_key: str, apex_domain: str, since_iso: str
+    ) -> list[str]:
+        apex = apex_domain.strip().lower().rstrip(".")
+        if not client_key or not apex:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT domain FROM device_domains
+                WHERE client_key = ? AND first_seen >= ? AND domain LIKE ?
+                ORDER BY first_seen DESC
+                """,
+                (client_key, since_iso, f"%.{apex}"),
+            ).fetchall()
+            return [str(r["domain"]) for r in rows]
+
+    def count_recent_subdomains(
+        self, client_key: str, apex_domain: str, since_iso: str
+    ) -> int:
+        apex = apex_domain.strip().lower().rstrip(".")
+        if not client_key or not apex:
+            return 0
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM device_domains
+                WHERE client_key = ? AND first_seen >= ? AND domain LIKE ?
+                """,
+                (client_key, since_iso, f"%.{apex}"),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def count_recent_qtype(
+        self,
+        client_mac: str | None,
+        client_ip: str,
+        query_type: str | Sequence[str],
+        since_iso: str,
+    ) -> int:
+        if isinstance(query_type, str):
+            qtypes = [query_type.strip().upper()]
+        else:
+            qtypes = [str(q).strip().upper() for q in query_type if str(q).strip()]
+        if not qtypes:
+            return 0
+        placeholders = ",".join("?" for _ in qtypes)
+        with self._lock:
+            if client_mac:
+                row = self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt FROM dns_queries
+                    WHERE action = 'query'
+                      AND UPPER(query_type) IN ({placeholders})
+                      AND (client_mac = ? OR client_ip = ?)
+                      AND timestamp >= ?
+                    """,
+                    (*qtypes, client_mac, client_ip, since_iso),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt FROM dns_queries
+                    WHERE action = 'query'
+                      AND UPPER(query_type) IN ({placeholders})
+                      AND client_ip = ?
+                      AND timestamp >= ?
+                    """,
+                    (*qtypes, client_ip, since_iso),
+                ).fetchone()
+            return int(row["cnt"]) if row else 0
 
     # --- Mute / Allowlist Rules ---
     def list_mute_rules(self, include_expired: bool = False) -> list[dict[str, Any]]:
@@ -744,9 +1032,23 @@ class WatchdogDB:
             ).fetchone()
             return self._hydrate_alert(row) if row else None
 
+    def ack_all_alerts(self, severity: str | None = None) -> int:
+        with self._lock:
+            if severity and severity != "all":
+                cur = self._conn.execute(
+                    "UPDATE alerts SET status = 'acknowledged' WHERE status = 'open' AND severity = ?",
+                    (severity.strip().lower(),),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE alerts SET status = 'acknowledged' WHERE status = 'open'"
+                )
+            return int(cur.rowcount)
+
     # --- Devices & Details ---
     def list_devices(self, category: str | None = None) -> list[dict[str, Any]]:
-        since_24h = (utc_now() - timedelta(hours=24)).isoformat()
+        now = utc_now()
+        since_24h = (now - timedelta(hours=24)).isoformat()
         where = ""
         params: list[Any] = [since_24h, since_24h, since_24h]
         if category and category != "all":
@@ -757,6 +1059,10 @@ class WatchdogDB:
                 f"""
                 SELECT
                     d.*,
+                    w.band AS wifi_band,
+                    w.rx_rate_mbps AS wifi_rx_rate_mbps,
+                    w.tx_rate_mbps AS wifi_tx_rate_mbps,
+                    w.updated_at AS _wifi_updated_at,
                     (
                         SELECT COUNT(*) FROM dns_queries q
                         WHERE q.action = 'query'
@@ -778,23 +1084,44 @@ class WatchdogDB:
                         WHERE a.client_mac = d.mac AND a.status = 'open'
                     ) AS open_alerts
                 FROM devices d
+                LEFT JOIN wifi_clients w ON w.mac = d.mac
                 {where}
                 ORDER BY open_alerts DESC, queries_24h DESC, d.last_seen DESC
                 """,
                 params,
             ).fetchall()
-            return [dict(r) for r in rows]
+            result: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                wifi_ts = d.pop("_wifi_updated_at", None)
+                d["is_online"] = _is_device_online(d, wifi_ts, now)
+                result.append(d)
+            return result
 
     def get_device_detail(self, mac: str) -> dict[str, Any] | None:
         mac_norm = mac.strip().lower()
-        since_24h = (utc_now() - timedelta(hours=24)).isoformat()
+        now = utc_now()
+        since_24h = (now - timedelta(hours=24)).isoformat()
         with self._lock:
             dev_row = self._conn.execute(
-                "SELECT * FROM devices WHERE mac = ?", (mac_norm,)
+                """
+                SELECT
+                    d.*,
+                    w.band AS wifi_band,
+                    w.rx_rate_mbps AS wifi_rx_rate_mbps,
+                    w.tx_rate_mbps AS wifi_tx_rate_mbps,
+                    w.updated_at AS _wifi_updated_at
+                FROM devices d
+                LEFT JOIN wifi_clients w ON w.mac = d.mac
+                WHERE d.mac = ?
+                """,
+                (mac_norm,),
             ).fetchone()
             if dev_row is None:
                 return None
             dev = dict(dev_row)
+            wifi_ts = dev.pop("_wifi_updated_at", None)
+            dev["is_online"] = _is_device_online(dev, wifi_ts, now)
             ip = dev["ip"]
 
             top_domains = [
@@ -863,8 +1190,8 @@ class WatchdogDB:
             ).fetchone()
             return dict(row) if row else None
 
-    def list_dns_logs(
-        self,
+    @staticmethod
+    def _build_dns_log_where(
         *,
         search: str | None = None,
         client_ip: str | None = None,
@@ -873,8 +1200,7 @@ class WatchdogDB:
         tag: str | None = None,
         since: str | None = None,
         until: str | None = None,
-        limit: int = 100,
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[str, list[Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if search:
@@ -907,6 +1233,29 @@ class WatchdogDB:
             clauses.append("timestamp <= ?")
             params.append(until)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where, params
+
+    def list_dns_logs(
+        self,
+        *,
+        search: str | None = None,
+        client_ip: str | None = None,
+        client_mac: str | None = None,
+        outcome: str | None = None,
+        tag: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        where, params = self._build_dns_log_where(
+            search=search,
+            client_ip=client_ip,
+            client_mac=client_mac,
+            outcome=outcome,
+            tag=tag,
+            since=since,
+            until=until,
+        )
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(
@@ -914,6 +1263,190 @@ class WatchdogDB:
                 params,
             ).fetchall()
             return [dict(r) for r in rows]
+
+    @staticmethod
+    def _correlate_dns_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Group rows sharing non-empty (query_id, domain) in a window into single transactions."""
+        groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+        order: list[tuple[Any, ...]] = []
+        for row in rows:
+            qid = str(row.get("query_id") or "").strip()
+            dom = str(row.get("domain") or "").strip()
+            ts_hour = str(row.get("timestamp") or "")[:13]
+            if qid and dom:
+                key: tuple[Any, ...] = ("qid", qid, dom, ts_hour)
+            else:
+                key = ("row", row["id"])
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(row)
+
+        rcode_priority = {
+            "BLOCKED": 6,
+            "SERVFAIL": 5,
+            "REFUSED": 4,
+            "NXDOMAIN": 3,
+            "NODATA": 2,
+            "NOERROR": 1,
+        }
+        result: list[dict[str, Any]] = []
+        for key in order:
+            grp = list(reversed(groups[key]))  # chronological (id ASC)
+            base = next((r for r in grp if r.get("action") == "query"), grp[0])
+            newest = grp[-1]
+
+            query_type = next(
+                (str(r["query_type"]) for r in grp if r.get("query_type")), ""
+            )
+            client_ip = next(
+                (str(r["client_ip"]) for r in grp if r.get("client_ip")), ""
+            )
+            client_mac = next(
+                (r["client_mac"] for r in grp if r.get("client_mac")), None
+            )
+            domain_tag = next(
+                (str(r["domain_tag"]) for r in grp if r.get("domain_tag")), ""
+            )
+            upstream = next(
+                (
+                    str(r["upstream_or_reply"])
+                    for r in grp
+                    if r.get("action") == "forwarded" and r.get("upstream_or_reply")
+                ),
+                "",
+            )
+            reply = next(
+                (
+                    str(r["upstream_or_reply"])
+                    for r in reversed(grp)
+                    if r.get("action") in ("blocked", "reply", "cached")
+                    and r.get("upstream_or_reply")
+                ),
+                "",
+            )
+            best_rcode = ""
+            best_rank = 0
+            actions = set()
+            for r in grp:
+                act = str(r.get("action") or "").lower()
+                if act:
+                    actions.add(act)
+                rc = str(r.get("rcode") or "").upper()
+                if rcode_priority.get(rc, 0) > best_rank:
+                    best_rank = rcode_priority[rc]
+                    best_rcode = rc
+
+            if best_rcode == "BLOCKED" or "blocked" in actions:
+                outcome = "BLOCKED"
+                eff_action = "blocked"
+            elif best_rcode in ("NXDOMAIN", "SERVFAIL", "REFUSED"):
+                outcome = best_rcode
+                eff_action = "reply"
+            elif "cached" in actions:
+                outcome = "Cached"
+                eff_action = "cached"
+            elif "forwarded" in actions:
+                outcome = "Forwarded"
+                eff_action = "forwarded"
+            elif "reply" in actions:
+                outcome = "Reply"
+                eff_action = "reply"
+            else:
+                outcome = "Query"
+                eff_action = str(base.get("action") or "query")
+
+            merged = {
+                "id": newest["id"],
+                "timestamp": base["timestamp"],
+                "query_id": base.get("query_id") or "",
+                "client_ip": client_ip,
+                "client_mac": client_mac,
+                "query_type": query_type,
+                "domain": base["domain"],
+                "action": eff_action,
+                "rcode": best_rcode,
+                "domain_tag": domain_tag,
+                "upstream_or_reply": reply or upstream,
+                "raw_line": base.get("raw_line") or newest.get("raw_line") or "",
+                "upstream": upstream,
+                "reply": reply,
+                "outcome": outcome,
+                "event_count": len(grp),
+            }
+            result.append(merged)
+        return result
+
+    def list_dns_logs_paged(
+        self,
+        *,
+        search: str | None = None,
+        client_ip: str | None = None,
+        client_mac: str | None = None,
+        outcome: str | None = None,
+        tag: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+        grouped: bool = False,
+    ) -> dict[str, Any]:
+        where, params = self._build_dns_log_where(
+            search=search,
+            client_ip=client_ip,
+            client_mac=client_mac,
+            outcome=outcome,
+            tag=tag,
+            since=since,
+            until=until,
+        )
+        with self._lock:
+            if not grouped:
+                total = int(
+                    self._conn.execute(
+                        f"SELECT COUNT(*) FROM dns_queries {where}", params
+                    ).fetchone()[0]
+                )
+                rows = self._conn.execute(
+                    f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                    [*params, limit, offset],
+                ).fetchall()
+                return {
+                    "items": [dict(r) for r in rows],
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "grouped": False,
+                }
+
+            total = int(
+                self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM (
+                        SELECT 1 FROM dns_queries {where}
+                        GROUP BY CASE
+                            WHEN query_id != '' THEN query_id || '|' || domain || '|' || substr(timestamp, 1, 13)
+                            ELSE CAST(id AS TEXT)
+                        END
+                    )
+                    """,
+                    params,
+                ).fetchone()[0]
+            )
+            fetch_limit = min(max((offset + limit) * 4, 400), 6000)
+            rows = self._conn.execute(
+                f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ?",
+                [*params, fetch_limit],
+            ).fetchall()
+            correlated = self._correlate_dns_rows([dict(r) for r in rows])
+            page = correlated[offset : offset + limit]
+            return {
+                "items": page,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "grouped": True,
+            }
 
     def get_timeline(self, range_key: str = "24h") -> list[dict[str, Any]]:
         now = utc_now()
@@ -931,6 +1464,7 @@ class WatchdogDB:
         step = timedelta(minutes=total_minutes / bucket_count)
         start = now - timedelta(minutes=total_minutes)
         buckets: list[dict[str, Any]] = []
+        query_only_counts: list[int] = [0] * bucket_count
         for idx in range(bucket_count):
             b_start = start + step * idx
             b_end = start + step * (idx + 1)
@@ -981,11 +1515,17 @@ class WatchdogDB:
                         CASE
                             WHEN UPPER(rcode) NOT IN ('NXDOMAIN', 'SERVFAIL', 'REFUSED')
                                  AND NOT (LOWER(action) = 'blocked' OR UPPER(rcode) = 'BLOCKED')
-                                 AND LOWER(action) != 'cached'
+                                 AND LOWER(action) = 'forwarded'
                             THEN 1
                             ELSE 0
                         END
-                    ) AS forwarded_cnt
+                    ) AS forwarded_cnt,
+                    SUM(
+                        CASE
+                            WHEN LOWER(action) = 'query' THEN 1
+                            ELSE 0
+                        END
+                    ) AS query_cnt
                 FROM dns_queries
                 WHERE timestamp >= ?
                   AND strftime('%s', timestamp) IS NOT NULL
@@ -1003,13 +1543,37 @@ class WatchdogDB:
             buckets[idx]["blocked"] += int(r["blocked_cnt"] or 0)
             buckets[idx]["cached"] += int(r["cached_cnt"] or 0)
             buckets[idx]["forwarded"] += int(r["forwarded_cnt"] or 0)
+            query_only_counts[idx] += int(r["query_cnt"] or 0)
+
+        # Fallback for standard (non-extra) syslog where only `query` lines arrive
+        for idx, bucket in enumerate(buckets):
+            outcomes = (
+                bucket["forwarded"]
+                + bucket["cached"]
+                + bucket["blocked"]
+                + bucket["error"]
+            )
+            if outcomes == 0 and query_only_counts[idx] > 0:
+                bucket["forwarded"] = query_only_counts[idx]
         return buckets
 
     def get_overview(self) -> dict[str, Any]:
-        since_24h = (utc_now() - timedelta(hours=24)).isoformat()
+        now = utc_now()
+        since_24h = (now - timedelta(hours=24)).isoformat()
         with self._lock:
-            device_count = int(
-                self._conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0]
+            dev_rows = self._conn.execute(
+                """
+                SELECT d.lease_expires_at, d.last_neighbor_at, d.last_seen,
+                       w.updated_at AS _wifi_updated_at
+                FROM devices d
+                LEFT JOIN wifi_clients w ON w.mac = d.mac
+                """
+            ).fetchall()
+            device_count = len(dev_rows)
+            online_device_count = sum(
+                1
+                for r in dev_rows
+                if _is_device_online(dict(r), r["_wifi_updated_at"], now)
             )
             random_mac_count = int(
                 self._conn.execute(
@@ -1025,6 +1589,12 @@ class WatchdogDB:
             total_events_24h = int(
                 self._conn.execute(
                     "SELECT COUNT(*) FROM dns_queries WHERE timestamp >= ?",
+                    (since_24h,),
+                ).fetchone()[0]
+            )
+            forwarded_24h = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM dns_queries WHERE action = 'forwarded' AND timestamp >= ?",
                     (since_24h,),
                 ).fetchone()[0]
             )
@@ -1073,20 +1643,802 @@ class WatchdogDB:
                     "SELECT COUNT(*) FROM alerts WHERE status = 'open' AND severity = 'worth_a_look'"
                 ).fetchone()[0]
             )
-            denom = max(total_events_24h, 1)
+            outcome_denom = (
+                queries_24h
+                if queries_24h > 0
+                else max(cached_24h + blocked_24h + nxdomain_24h + forwarded_24h, 1)
+            )
+
+            def _pct(num: int) -> float:
+                val = round((num / outcome_denom) * 100.0, 1)
+                return max(0.0, min(100.0, val))
+
             return {
                 "device_count": device_count,
+                "online_device_count": online_device_count,
                 "random_mac_count": random_mac_count,
                 "queries_24h": queries_24h or total_events_24h,
                 "unique_domains_24h": unique_domains_24h,
-                "cache_hit_pct": round((cached_24h / denom) * 100, 1),
-                "blocked_pct": round((blocked_24h / denom) * 100, 1),
-                "nxdomain_pct": round((nxdomain_24h / denom) * 100, 1),
+                "cache_hit_pct": _pct(cached_24h),
+                "blocked_pct": _pct(blocked_24h),
+                "nxdomain_pct": _pct(nxdomain_24h),
                 "servfail_24h": servfail_24h,
                 "open_alerts": open_alerts,
                 "suspicious_open": suspicious_open,
                 "worth_a_look_open": worth_a_look_open,
             }
+
+    def get_analytics(self, range_key: str = "24h") -> dict[str, Any]:
+        now = utc_now()
+        if range_key == "1h":
+            delta = timedelta(hours=1)
+        elif range_key == "7d":
+            delta = timedelta(days=7)
+        else:
+            range_key = "24h"
+            delta = timedelta(hours=24)
+        since_iso = (now - delta).isoformat()
+
+        with self._lock:
+            has_query_rows = (
+                int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM dns_queries WHERE action = 'query' AND timestamp >= ?",
+                        (since_iso,),
+                    ).fetchone()[0]
+                )
+                > 0
+            )
+            action_filter = "AND action = 'query'" if has_query_rows else ""
+
+            top_domains = [
+                {
+                    "domain": str(r["domain"]),
+                    "hits": int(r["hits"]),
+                    "tag": str(r["tag"] or ""),
+                }
+                for r in self._conn.execute(
+                    f"""
+                    SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
+                    FROM dns_queries
+                    WHERE timestamp >= ? {action_filter} AND domain != ''
+                    GROUP BY domain
+                    ORDER BY hits DESC
+                    LIMIT 15
+                    """,
+                    (since_iso,),
+                ).fetchall()
+            ]
+
+            top_blocked = [
+                {
+                    "domain": str(r["domain"]),
+                    "hits": int(r["hits"]),
+                    "tag": str(r["tag"] or ""),
+                }
+                for r in self._conn.execute(
+                    """
+                    SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
+                    FROM dns_queries
+                    WHERE timestamp >= ?
+                      AND (action = 'blocked' OR rcode = 'BLOCKED')
+                      AND domain != ''
+                    GROUP BY domain
+                    ORDER BY hits DESC
+                    LIMIT 15
+                    """,
+                    (since_iso,),
+                ).fetchall()
+            ]
+
+            top_nxdomain = [
+                {
+                    "domain": str(r["domain"]),
+                    "hits": int(r["hits"]),
+                    "tag": str(r["tag"] or ""),
+                }
+                for r in self._conn.execute(
+                    """
+                    SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
+                    FROM dns_queries
+                    WHERE timestamp >= ?
+                      AND UPPER(rcode) = 'NXDOMAIN'
+                      AND domain != ''
+                    GROUP BY domain
+                    ORDER BY hits DESC
+                    LIMIT 15
+                    """,
+                    (since_iso,),
+                ).fetchall()
+            ]
+
+            talker_rows = self._conn.execute(
+                f"""
+                SELECT
+                    COALESCE(NULLIF(q.client_mac, ''), q.client_ip) AS client_key,
+                    MAX(q.client_mac) AS client_mac,
+                    MAX(q.client_ip) AS client_ip,
+                    COUNT(*) AS hits,
+                    d.custom_name,
+                    d.hostname,
+                    d.category,
+                    d.vendor
+                FROM dns_queries q
+                LEFT JOIN devices d ON d.mac = q.client_mac
+                WHERE q.timestamp >= ? {action_filter.replace('action', 'q.action')}
+                  AND (q.client_mac IS NOT NULL OR q.client_ip != '')
+                GROUP BY client_key
+                ORDER BY hits DESC
+                LIMIT 12
+                """,
+                (since_iso,),
+            ).fetchall()
+            top_talkers = [
+                {
+                    "client_mac": r["client_mac"],
+                    "client_ip": str(r["client_ip"] or ""),
+                    "label": str(
+                        r["custom_name"]
+                        or r["hostname"]
+                        or r["client_ip"]
+                        or r["client_mac"]
+                        or "unknown"
+                    ),
+                    "category": str(r["category"] or "guest"),
+                    "vendor": str(r["vendor"] or "Unknown"),
+                    "hits": int(r["hits"]),
+                }
+                for r in talker_rows
+            ]
+
+            query_types = [
+                {"query_type": str(r["query_type"]), "count": int(r["cnt"])}
+                for r in self._conn.execute(
+                    f"""
+                    SELECT UPPER(query_type) AS query_type, COUNT(*) AS cnt
+                    FROM dns_queries
+                    WHERE timestamp >= ? {action_filter} AND query_type != ''
+                    GROUP BY UPPER(query_type)
+                    ORDER BY cnt DESC
+                    LIMIT 15
+                    """,
+                    (since_iso,),
+                ).fetchall()
+            ]
+
+            domain_tags = [
+                {"tag": str(r["domain_tag"]), "count": int(r["cnt"])}
+                for r in self._conn.execute(
+                    f"""
+                    SELECT domain_tag, COUNT(*) AS cnt
+                    FROM dns_queries
+                    WHERE timestamp >= ? {action_filter} AND domain_tag != ''
+                    GROUP BY domain_tag
+                    ORDER BY cnt DESC
+                    LIMIT 15
+                    """,
+                    (since_iso,),
+                ).fetchall()
+            ]
+
+            upstream_rows = self._conn.execute(
+                """
+                SELECT upstream_or_reply AS upstream, COUNT(*) AS cnt
+                FROM dns_queries
+                WHERE timestamp >= ? AND action = 'forwarded' AND upstream_or_reply != ''
+                GROUP BY upstream_or_reply
+                ORDER BY cnt DESC
+                LIMIT 15
+                """,
+                (since_iso,),
+            ).fetchall()
+
+            # Estimate upstream latency by matching query_id between forwarded -> reply
+            latency_rows = self._conn.execute(
+                """
+                SELECT query_id, domain, action, upstream_or_reply, timestamp
+                FROM dns_queries
+                WHERE timestamp >= ?
+                  AND query_id != ''
+                  AND action IN ('forwarded', 'reply')
+                ORDER BY id ASC
+                LIMIT 20000
+                """,
+                (since_iso,),
+            ).fetchall()
+
+        pending_fwd: dict[tuple[str, str], tuple[str, datetime, bool]] = {}
+        latencies_by_upstream: dict[str, list[float]] = {}
+        has_measurable_ts: dict[str, bool] = {}
+
+        for r in latency_rows:
+            qid = str(r["query_id"])
+            dom = str(r["domain"])
+            act = str(r["action"])
+            ts_str = str(r["timestamp"])
+            dt = _parse_iso_dt(ts_str)
+            if dt is None:
+                continue
+            subsec = "." in ts_str
+            key = (qid, dom)
+            if act == "forwarded":
+                pending_fwd[key] = (str(r["upstream_or_reply"]), dt, subsec)
+            elif act == "reply" and key in pending_fwd:
+                upstream_name, fwd_dt, fwd_subsec = pending_fwd.pop(key)
+                delta_ms = (dt - fwd_dt).total_seconds() * 1000.0
+                if 0.0 <= delta_ms <= 10_000.0:
+                    if subsec or fwd_subsec or delta_ms > 0.0:
+                        has_measurable_ts[upstream_name] = True
+                    latencies_by_upstream.setdefault(upstream_name, []).append(delta_ms)
+
+        upstreams: list[dict[str, Any]] = []
+        for r in upstream_rows:
+            up_name = str(r["upstream"])
+            samples = latencies_by_upstream.get(up_name, [])
+            avg_ms: float | None = None
+            p95_ms: float | None = None
+            if samples and has_measurable_ts.get(up_name, False):
+                samples_sorted = sorted(samples)
+                avg_ms = round(sum(samples_sorted) / len(samples_sorted), 1)
+                p95_idx = min(
+                    len(samples_sorted) - 1, int(0.95 * (len(samples_sorted) - 1))
+                )
+                p95_ms = round(samples_sorted[p95_idx], 1)
+            upstreams.append(
+                {
+                    "upstream": up_name,
+                    "count": int(r["cnt"]),
+                    "avg_latency_ms": avg_ms,
+                    "p95_latency_ms": p95_ms,
+                }
+            )
+
+        return {
+            "range": range_key,
+            "since": since_iso,
+            "top_domains": top_domains,
+            "top_blocked": top_blocked,
+            "top_nxdomain": top_nxdomain,
+            "top_talkers": top_talkers,
+            "query_types": query_types,
+            "domain_tags": domain_tags,
+            "upstreams": upstreams,
+        }
+
+    # --- Router Telemetry, Wi-Fi, WireGuard, WAN Probes & Settings ---
+    def insert_router_snapshot(
+        self,
+        *,
+        timestamp: str | None = None,
+        router_name: str = "",
+        openwrt_version: str = "",
+        uptime_seconds: int | None = None,
+        load_1m: float | None = None,
+        load_5m: float | None = None,
+        load_15m: float | None = None,
+        mem_total_kb: int | None = None,
+        mem_available_kb: int | None = None,
+        temp_c: float | None = None,
+        wan_up: bool | int | None = None,
+        wan_ip: str = "",
+        wan_gateway: str = "",
+        wan_proto: str = "",
+        wan_device: str = "",
+        wan_uptime_seconds: int | None = None,
+        interfaces: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        ts = timestamp or utc_now_iso()
+        wan_up_int = None if wan_up is None else (1 if wan_up else 0)
+        iface_json = json.dumps(interfaces or [], sort_keys=True)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO router_snapshots (
+                    timestamp, router_name, openwrt_version, uptime_seconds,
+                    load_1m, load_5m, load_15m, mem_total_kb, mem_available_kb,
+                    temp_c, wan_up, wan_ip, wan_gateway, wan_proto, wan_device,
+                    wan_uptime_seconds, interfaces_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    router_name,
+                    openwrt_version,
+                    uptime_seconds,
+                    load_1m,
+                    load_5m,
+                    load_15m,
+                    mem_total_kb,
+                    mem_available_kb,
+                    temp_c,
+                    wan_up_int,
+                    wan_ip,
+                    wan_gateway,
+                    wan_proto,
+                    wan_device,
+                    wan_uptime_seconds,
+                    iface_json,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM router_snapshots WHERE id = ?", (int(cur.lastrowid),)
+            ).fetchone()
+            return self._hydrate_router_snapshot(row)
+
+    @staticmethod
+    def _hydrate_router_snapshot(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            ifaces = json.loads(d.pop("interfaces_json", "[]") or "[]")
+        except json.JSONDecodeError:
+            ifaces = []
+        d["interfaces"] = ifaces if isinstance(ifaces, list) else []
+        if d.get("wan_up") is not None:
+            d["wan_up"] = bool(d["wan_up"])
+        mem_tot = d.get("mem_total_kb")
+        mem_avail = d.get("mem_available_kb")
+        if mem_tot and mem_avail is not None and mem_tot > 0:
+            d["mem_used_pct"] = round(((mem_tot - mem_avail) / mem_tot) * 100.0, 1)
+        else:
+            d["mem_used_pct"] = None
+        return d
+
+    def get_router_status(self) -> dict[str, Any]:
+        since_24h = (utc_now() - timedelta(hours=24)).isoformat()
+        with self._lock:
+            recent_two = self._conn.execute(
+                "SELECT * FROM router_snapshots ORDER BY id DESC LIMIT 2"
+            ).fetchall()
+            history_rows = self._conn.execute(
+                """
+                SELECT timestamp, load_1m, load_5m, mem_total_kb, mem_available_kb, temp_c, wan_up
+                FROM router_snapshots
+                WHERE timestamp >= ?
+                ORDER BY id ASC
+                """,
+                (since_24h,),
+            ).fetchall()
+            wg_rows = self._conn.execute(
+                "SELECT * FROM wireguard_peers ORDER BY iface ASC, peer_key ASC"
+            ).fetchall()
+
+        latest: dict[str, Any] | None = None
+        if recent_two:
+            latest = self._hydrate_router_snapshot(recent_two[0])
+            prev = (
+                self._hydrate_router_snapshot(recent_two[1])
+                if len(recent_two) > 1
+                else None
+            )
+            dt_sec = 0.0
+            prev_ifaces: dict[str, dict[str, Any]] = {}
+            if prev is not None:
+                t_cur = _parse_iso_dt(latest.get("timestamp"))
+                t_prev = _parse_iso_dt(prev.get("timestamp"))
+                if t_cur and t_prev:
+                    dt_sec = (t_cur - t_prev).total_seconds()
+                for item in prev.get("interfaces", []):
+                    name = str(item.get("name") or "")
+                    if name:
+                        prev_ifaces[name] = item
+
+            enriched_ifaces: list[dict[str, Any]] = []
+            for item in latest.get("interfaces", []):
+                entry = dict(item)
+                name = str(entry.get("name") or "")
+                rx_bps: float | None = None
+                tx_bps: float | None = None
+                rx_bytes_sec: float | None = None
+                tx_bytes_sec: float | None = None
+                if dt_sec > 0.0 and name in prev_ifaces:
+                    p = prev_ifaces[name]
+                    rx_delta = int(entry.get("rx_bytes", 0)) - int(p.get("rx_bytes", 0))
+                    tx_delta = int(entry.get("tx_bytes", 0)) - int(p.get("tx_bytes", 0))
+                    if rx_delta >= 0:
+                        rx_bytes_sec = round(rx_delta / dt_sec, 1)
+                        rx_bps = round(rx_bytes_sec * 8.0, 1)
+                    if tx_delta >= 0:
+                        tx_bytes_sec = round(tx_delta / dt_sec, 1)
+                        tx_bps = round(tx_bytes_sec * 8.0, 1)
+                entry["rx_bps"] = rx_bps
+                entry["tx_bps"] = tx_bps
+                entry["rx_bytes_sec"] = rx_bytes_sec
+                entry["tx_bytes_sec"] = tx_bytes_sec
+                enriched_ifaces.append(entry)
+            latest["interfaces"] = enriched_ifaces
+
+        # Downsample 24h history to at most 120 points for lightweight sparklines
+        history: list[dict[str, Any]] = []
+        step = max(1, len(history_rows) // 120) if len(history_rows) > 120 else 1
+        for idx in range(0, len(history_rows), step):
+            r = history_rows[idx]
+            tot = r["mem_total_kb"]
+            avail = r["mem_available_kb"]
+            used_pct = (
+                round(((tot - avail) / tot) * 100.0, 1)
+                if tot and avail is not None and tot > 0
+                else None
+            )
+            history.append(
+                {
+                    "timestamp": r["timestamp"],
+                    "load_1m": r["load_1m"],
+                    "load_5m": r["load_5m"],
+                    "mem_used_pct": used_pct,
+                    "mem_total_kb": tot,
+                    "mem_available_kb": avail,
+                    "temp_c": r["temp_c"],
+                    "wan_up": None if r["wan_up"] is None else bool(r["wan_up"]),
+                }
+            )
+
+        return {
+            "has_telemetry": latest is not None,
+            "latest": latest,
+            "history_24h": history,
+            "wireguard_peers": [dict(r) for r in wg_rows],
+            "wan_probes": self.get_wan_probe_summary(hours=24),
+        }
+
+    def replace_wifi_clients(
+        self, clients: list[dict[str, Any]], *, updated_at: str | None = None
+    ) -> int:
+        ts = updated_at or utc_now_iso()
+        with self._lock:
+            self._conn.execute("DELETE FROM wifi_clients")
+            active_macs: set[str] = set()
+            for c in clients:
+                mac = str(c.get("mac") or "").strip().lower()
+                if not mac:
+                    continue
+                active_macs.add(mac)
+                iface = str(c.get("iface") or "")
+                ssid = str(c.get("ssid") or "")
+                band = str(c.get("band") or "")
+                sig = c.get("signal_dbm")
+                sig_int = int(sig) if sig is not None else None
+                rx_rate = c.get("rx_rate_mbps")
+                tx_rate = c.get("tx_rate_mbps")
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO wifi_clients (
+                        mac, iface, ssid, band, signal_dbm, rx_rate_mbps, tx_rate_mbps, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mac,
+                        iface,
+                        ssid,
+                        band,
+                        sig_int,
+                        float(rx_rate) if rx_rate is not None else None,
+                        float(tx_rate) if tx_rate is not None else None,
+                        ts,
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE devices
+                    SET wifi_iface = ?, wifi_ssid = ?, wifi_signal = ?, last_seen = ?
+                    WHERE mac = ?
+                    """,
+                    (iface, ssid, sig_int, ts, mac),
+                )
+            # Clear stale Wi-Fi signal on devices no longer associated
+            if active_macs:
+                placeholders = ",".join("?" for _ in active_macs)
+                self._conn.execute(
+                    f"""
+                    UPDATE devices
+                    SET wifi_iface = '', wifi_ssid = '', wifi_signal = NULL
+                    WHERE mac NOT IN ({placeholders}) AND (wifi_iface != '' OR wifi_signal IS NOT NULL)
+                    """,
+                    tuple(active_macs),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE devices SET wifi_iface = '', wifi_ssid = '', wifi_signal = NULL WHERE wifi_iface != '' OR wifi_signal IS NOT NULL"
+                )
+            return len(active_macs)
+
+    def insert_wifi_event(
+        self,
+        *,
+        timestamp: str | None = None,
+        iface: str = "",
+        mac: str = "",
+        event_type: str,
+        detail: str = "",
+        raw_line: str = "",
+    ) -> dict[str, Any]:
+        ts = timestamp or utc_now_iso()
+        mac_norm = mac.strip().lower()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO wifi_events (timestamp, iface, mac, event_type, detail, raw_line)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (ts, iface.strip(), mac_norm, event_type.strip(), detail.strip(), raw_line),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM wifi_events WHERE id = ?", (int(cur.lastrowid),)
+            ).fetchone()
+            return dict(row)
+
+    def count_recent_wifi_events(
+        self,
+        *,
+        event_types: Sequence[str],
+        since_iso: str,
+        mac: str | None = None,
+    ) -> int:
+        types = [t.strip() for t in event_types if t.strip()]
+        if not types:
+            return 0
+        placeholders = ",".join("?" for _ in types)
+        with self._lock:
+            if mac:
+                row = self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt FROM wifi_events
+                    WHERE event_type IN ({placeholders}) AND mac = ? AND timestamp >= ?
+                    """,
+                    (*types, mac.strip().lower(), since_iso),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    f"""
+                    SELECT COUNT(*) AS cnt FROM wifi_events
+                    WHERE event_type IN ({placeholders}) AND timestamp >= ?
+                    """,
+                    (*types, since_iso),
+                ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def list_wifi_status(self, event_limit: int = 50) -> dict[str, Any]:
+        with self._lock:
+            client_rows = self._conn.execute(
+                """
+                SELECT
+                    w.*,
+                    d.custom_name,
+                    d.hostname,
+                    d.ip,
+                    d.vendor,
+                    d.category,
+                    d.trusted
+                FROM wifi_clients w
+                LEFT JOIN devices d ON d.mac = w.mac
+                ORDER BY w.signal_dbm DESC, w.mac ASC
+                """
+            ).fetchall()
+            event_rows = self._conn.execute(
+                """
+                SELECT
+                    e.*,
+                    d.custom_name,
+                    d.hostname
+                FROM wifi_events e
+                LEFT JOIN devices d ON d.mac = e.mac
+                ORDER BY e.id DESC
+                LIMIT ?
+                """,
+                (event_limit,),
+            ).fetchall()
+
+        clients = [
+            {
+                "mac": r["mac"],
+                "iface": r["iface"],
+                "ssid": r["ssid"],
+                "band": r["band"],
+                "signal_dbm": r["signal_dbm"],
+                "rx_rate_mbps": r["rx_rate_mbps"],
+                "tx_rate_mbps": r["tx_rate_mbps"],
+                "updated_at": r["updated_at"],
+                "device_name": str(
+                    r["custom_name"] or r["hostname"] or r["mac"]
+                ),
+                "ip": str(r["ip"] or ""),
+                "vendor": str(r["vendor"] or "Unknown"),
+                "category": str(r["category"] or "guest"),
+                "trusted": bool(r["trusted"]) if r["trusted"] is not None else False,
+            }
+            for r in client_rows
+        ]
+        events = [
+            {
+                "id": r["id"],
+                "timestamp": r["timestamp"],
+                "iface": r["iface"],
+                "mac": r["mac"],
+                "event_type": r["event_type"],
+                "detail": r["detail"],
+                "raw_line": r["raw_line"],
+                "device_name": str(
+                    r["custom_name"] or r["hostname"] or r["mac"] or "unknown"
+                ),
+            }
+            for r in event_rows
+        ]
+        return {"clients": clients, "events": events}
+
+    def replace_wireguard_peers(
+        self, peers: list[dict[str, Any]], *, updated_at: str | None = None
+    ) -> int:
+        ts = updated_at or utc_now_iso()
+        with self._lock:
+            self._conn.execute("DELETE FROM wireguard_peers")
+            count = 0
+            for p in peers:
+                iface = str(p.get("iface") or "").strip()
+                peer_key = str(p.get("peer_key") or "").strip()
+                if not iface or not peer_key:
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO wireguard_peers (
+                        iface, peer_key, endpoint, allowed_ips,
+                        latest_handshake, rx_bytes, tx_bytes, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        iface,
+                        peer_key,
+                        str(p.get("endpoint") or ""),
+                        str(p.get("allowed_ips") or ""),
+                        int(p.get("latest_handshake") or 0),
+                        int(p.get("rx_bytes") or 0),
+                        int(p.get("tx_bytes") or 0),
+                        ts,
+                    ),
+                )
+                count += 1
+            return count
+
+    def insert_wan_probes(self, results: list[dict[str, Any]]) -> int:
+        if not results:
+            return 0
+        with self._lock:
+            count = 0
+            for r in results:
+                ts = str(r.get("timestamp") or utc_now_iso())
+                target = str(r.get("target") or "").strip()
+                if not target:
+                    continue
+                success = 1 if r.get("success") else 0
+                lat = r.get("latency_ms")
+                lat_val = float(lat) if lat is not None else None
+                err = str(r.get("error") or "")[:240]
+                self._conn.execute(
+                    """
+                    INSERT INTO wan_probes (timestamp, target, success, latency_ms, error)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (ts, target, success, lat_val, err),
+                )
+                count += 1
+            return count
+
+    def get_wan_probe_summary(self, hours: int = 24) -> dict[str, Any]:
+        since_iso = (utc_now() - timedelta(hours=hours)).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM wan_probes
+                WHERE timestamp >= ?
+                ORDER BY id DESC
+                LIMIT 2000
+                """,
+                (since_iso,),
+            ).fetchall()
+
+        if not rows:
+            return {
+                "overall_uptime_pct": None,
+                "avg_latency_ms": None,
+                "targets": [],
+                "recent": [],
+            }
+
+        total = len(rows)
+        total_ok = sum(1 for r in rows if r["success"])
+        all_latencies = [
+            float(r["latency_ms"])
+            for r in rows
+            if r["success"] and r["latency_ms"] is not None
+        ]
+
+        by_target: dict[str, list[sqlite3.Row]] = {}
+        for r in rows:
+            by_target.setdefault(str(r["target"]), []).append(r)
+
+        targets_summary: list[dict[str, Any]] = []
+        for target, t_rows in sorted(by_target.items()):
+            t_ok = sum(1 for r in t_rows if r["success"])
+            t_lats = [
+                float(r["latency_ms"])
+                for r in t_rows
+                if r["success"] and r["latency_ms"] is not None
+            ]
+            latest = t_rows[0]
+            targets_summary.append(
+                {
+                    "target": target,
+                    "uptime_pct": round((t_ok / len(t_rows)) * 100.0, 2),
+                    "avg_latency_ms": round(sum(t_lats) / len(t_lats), 1)
+                    if t_lats
+                    else None,
+                    "latest_success": bool(latest["success"]),
+                    "latest_latency_ms": latest["latency_ms"],
+                    "latest_timestamp": latest["timestamp"],
+                    "sample_count": len(t_rows),
+                }
+            )
+
+        recent = [
+            {
+                "id": r["id"],
+                "timestamp": r["timestamp"],
+                "target": r["target"],
+                "success": bool(r["success"]),
+                "latency_ms": r["latency_ms"],
+                "error": r["error"],
+            }
+            for r in reversed(rows[:60])
+        ]
+        return {
+            "overall_uptime_pct": round((total_ok / total) * 100.0, 2),
+            "avg_latency_ms": round(sum(all_latencies) / len(all_latencies), 1)
+            if all_latencies
+            else None,
+            "targets": targets_summary,
+            "recent": recent,
+        }
+
+    def get_settings(self) -> dict[str, Any]:
+        merged = dict(DEFAULT_APP_SETTINGS)
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value_json FROM app_settings").fetchall()
+        for r in rows:
+            key = str(r["key"])
+            if key not in DEFAULT_APP_SETTINGS:
+                continue
+            try:
+                merged[key] = json.loads(r["value_json"])
+            except json.JSONDecodeError:
+                continue
+        return merged
+
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        now_iso = utc_now_iso()
+        with self._lock:
+            for key, val in patch.items():
+                if key not in DEFAULT_APP_SETTINGS or val is None:
+                    continue
+                self._conn.execute(
+                    """
+                    INSERT INTO app_settings (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (key, json.dumps(val), now_iso),
+                )
+        return self.get_settings()
+
+    def get_db_size_bytes(self) -> int:
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            try:
+                if p.exists():
+                    total += p.stat().st_size
+            except OSError:
+                continue
+        return total
 
     def prune_old_records(self, retention_days: int) -> int:
         if retention_days <= 0:
@@ -1111,6 +2463,15 @@ class WatchdogDB:
             extra_deleted += self._conn.execute(
                 "DELETE FROM mute_rules WHERE expires_at IS NOT NULL AND expires_at < ?",
                 (cutoff,),
+            ).rowcount
+            extra_deleted += self._conn.execute(
+                "DELETE FROM router_snapshots WHERE timestamp < ?", (cutoff,)
+            ).rowcount
+            extra_deleted += self._conn.execute(
+                "DELETE FROM wifi_events WHERE timestamp < ?", (cutoff,)
+            ).rowcount
+            extra_deleted += self._conn.execute(
+                "DELETE FROM wan_probes WHERE timestamp < ?", (cutoff,)
             ).rowcount
             if deleted > 0 or extra_deleted > 0:
                 self._conn.execute("PRAGMA wal_checkpoint(PASSIVE);")

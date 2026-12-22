@@ -4,16 +4,18 @@
 
 ## 1. System Overview
 
-This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra` over UDP `:5514`) and `/tmp/dhcp.leases` snapshots into a local **SQLite** database (`./data/watchdog.db`, WAL mode) running inside a Podman container on the host ThinkPad. Because `./data/` is bind-mounted from the host, inspect the SQLite database directly in **read-only mode** (`sqlite3 -readonly data/watchdog.db`).
+This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) and `hostapd` Wi-Fi events over UDP syslog (`:5514`), `/tmp/dhcp.leases` snapshots (`/api/ingest/leases`), passive router/Wi-Fi/WireGuard/ARP/IPv6 telemetry (`/api/ingest/telemetry`), and host-side TCP WAN latency probes into a local **SQLite** database (`./data/watchdog.db`, WAL mode) running inside a Podman container on the host ThinkPad. Because `./data/` is bind-mounted from the host, inspect the SQLite database directly in **read-only mode** (`sqlite3 -readonly data/watchdog.db`).
 
 ### Repository Layout
-- `backend/app/db.py` — SQLite schema, migrations, WAL config, timeline aggregation, mute rules, alert roll-up.
-- `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) parser, UDP listener (`:5514`), DHCP lease importer.
-- `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, local domain tagging, Shannon entropy.
-- `backend/app/rules.py` — Deterministic anomaly detection rules + mute/allowlist checks + optional webhook.
+- `backend/app/db.py` — SQLite schema, backwards-compatible migrations, WAL config, timeline/DNS analytics aggregation, router/Wi-Fi/WAN probe storage, `app_settings`, mute rules, alert roll-up, and retention pruning.
+- `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `/tmp/hosts/odhcpd`, `wg`).
+- `backend/app/oui_data.py` — Offline IEEE OUI vendor prefix table (zero external dependencies).
+- `backend/app/enrichment.py` — Offline OUI vendor lookup, randomized-MAC detection, default device category inference, local domain tagging/threat heuristics, Shannon entropy, and CDN/reverse-DNS high-entropy exemptions.
+- `backend/app/wan_probe.py` — Zero-router-load ThinkPad-side TCP connect WAN latency and reachability probe (no raw ICMP sockets; compatible with rootless Podman `--cap-drop=ALL`).
+- `backend/app/rules.py` — 9 deterministic anomaly detection rules + `app_settings` threshold loading + mute/allowlist checks + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`).
 - `backend/app/explain.py` — Generates Markdown investigation prompts & `openwrt-explain://` URIs (alerts, devices, logs, filtered slices).
-- `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP simulator (`POST /api/simulate`, disabled by default in Podman via `WATCHDOG_ENABLE_SIMULATOR=0`).
-- `backend/app/security.py` — Constant-time bearer token verification and IP/CIDR allowlist enforcement.
+- `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP + router/Wi-Fi telemetry simulator (`POST /api/simulate`, disabled by default in Podman via `WATCHDOG_ENABLE_SIMULATOR=0`).
+- `backend/app/security.py` — Constant-time bearer token verification, Origin/Fetch Metadata CSRF checks, one-time Explain nonces, and IP/CIDR allowlist enforcement.
 - `backend/app/main.py` — Localhost-bound FastAPI REST API + static React frontend hosting (`127.0.0.1:8080`) and dedicated token-authenticated LAN ingest server (`:8081`).
 
 ---
@@ -25,15 +27,22 @@ Known LAN devices keyed by normalized lowercase MAC address (`aa:bb:cc:dd:ee:ff`
 | Column | Type | Description |
 |---|---|---|
 | `mac` | TEXT PK | Normalized MAC address |
-| `ip` | TEXT | Most recently seen IPv4/IPv6 address |
-| `hostname` | TEXT | DHCP hostname (or empty) |
+| `ip` | TEXT | Most recently seen IPv4 address (or empty if released/IPv6-only) |
+| `hostname` | TEXT | DHCP / `odhcpd` hostname (or empty) |
 | `custom_name` | TEXT | Optional user-assigned friendly name |
-| `vendor` | TEXT | OUI vendor or `Randomized / Private MAC` |
+| `vendor` | TEXT | OUI vendor (`oui_data.py`) or `Randomized / Private MAC` |
 | `category` | TEXT | `personal`, `iot`, `infra`, or `guest` |
 | `notes` | TEXT | Freeform user notes (included in Explain prompts) |
 | `can_sleep` | INTEGER | `1` if device sleeps intermittently |
 | `first_seen` / `last_seen` | TEXT | ISO-8601 UTC timestamps |
 | `trusted` | INTEGER | `0` = unverified, `1` = trusted |
+| `lease_expires_at` | TEXT | ISO-8601 UTC DHCP lease expiry, `infinite`, or empty |
+| `ipv6` | TEXT | Most recently observed IPv6 address (prefers global/ULA over `fe80::`) |
+| `wifi_iface` | TEXT | Associated OpenWrt wireless interface (e.g., `phy0-ap0`, `wlan0`) |
+| `wifi_ssid` | TEXT | Connected Wi-Fi SSID |
+| `wifi_signal` | INTEGER | Latest Wi-Fi signal strength in dBm (nullable) |
+| `last_neighbor_at` | TEXT | ISO-8601 UTC timestamp when last seen in ARP/NDP (`ip neigh`) |
+| `discovery_source` | TEXT | Primary discovery source (`dhcp`, `arp`, `ndp`, `odhcpd`, `wifi`) |
 
 ### `device_events`
 Lifecycle & presence history (`joined`, `ip_changed`, `ip_released`, `hostname_changed`).
@@ -57,12 +66,12 @@ Parsed `dnsmasq` transactions (`log-queries=extra` attributes `client_ip`/`clien
 | `domain` | TEXT | Lowercased FQDN |
 | `action` | TEXT | `query`, `forwarded`, `cached`, `reply`, `blocked` |
 | `rcode` | TEXT | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, `REFUSED`, `NODATA`, `BLOCKED` |
-| `domain_tag` | TEXT | Local tag (`Telemetry`, `Tracker`, `DoH Canary`, `Infra/NTP`, `DDNS`, `High-Entropy`, `Risk TLD`) |
+| `domain_tag` | TEXT | Local tag (`Telemetry`, `Tracker`, `DoH Canary`, `Infra/NTP`, `DDNS`, `High-Entropy`, `Risk TLD`, `Local Threat`) |
 | `upstream_or_reply` | TEXT | Upstream resolver or resolved IP/status |
 | `raw_line` | TEXT | Original syslog line |
 
 ### `device_domains`
-Tracks `(client_key, domain)` first/last seen and `query_count` to detect newly seen domains cheaply.
+Tracks `(client_key, domain)` first/last seen and `query_count` to detect newly seen domains and subdomain fanout cheaply.
 
 ### `alerts`
 Deterministic anomalies with automatic 30-minute roll-up (`hit_count`, `last_seen_at`).
@@ -72,7 +81,7 @@ Deterministic anomalies with automatic 30-minute roll-up (`hit_count`, `last_see
 | `created_at` / `last_seen_at` | TEXT | First and latest trigger timestamps |
 | `hit_count` | INTEGER | Roll-up count for repeated triggers |
 | `severity` | TEXT | `normal`, `worth_a_look`, or `suspicious` |
-| `rule_id` | TEXT | `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, `doh_canary` |
+| `rule_id` | TEXT | `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, `doh_canary`, `dns_tunneling`, `wifi_auth_failure_burst` |
 | `title` / `summary` | TEXT | Plain-English description |
 | `client_mac` / `client_ip` | TEXT | Related device |
 | `evidence_json` | TEXT | JSON evidence object |
@@ -81,17 +90,95 @@ Deterministic anomalies with automatic 30-minute roll-up (`hit_count`, `last_see
 ### `mute_rules`
 Active noise-control / allowlist rules checked before creating alerts (`rule_id`, `client_mac`, `domain_suffix`, `expires_at`, `reason`).
 
+### `router_snapshots`
+Periodic passive OpenWrt health and WAN snapshots ingested via `POST /api/ingest/telemetry` (pruned by `WATCHDOG_RETENTION_DAYS`).
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment ID |
+| `timestamp` | TEXT | ISO-8601 UTC snapshot timestamp |
+| `router_name` | TEXT | OpenWrt system hostname |
+| `openwrt_version` | TEXT | Parsed OpenWrt release string from `/etc/openwrt_release` |
+| `uptime_seconds` | INTEGER | Router uptime in seconds (`/proc/uptime`) |
+| `load_1m` / `load_5m` / `load_15m` | REAL | Linux load averages (`/proc/loadavg`) |
+| `mem_total_kb` / `mem_available_kb` | INTEGER | RAM totals in KiB (`/proc/meminfo`) |
+| `temp_c` | REAL | SoC/thermal zone temperature in °C (`/sys/class/thermal`, nullable) |
+| `wan_up` | INTEGER | `1` if WAN interface is up, `0` if down (nullable) |
+| `wan_ip` / `wan_gateway` | TEXT | WAN IPv4/IPv6 address and default gateway (`ubus call network.interface.wan status`) |
+| `wan_proto` / `wan_device` | TEXT | WAN protocol (`dhcp`, `pppoe`, etc.) and L3 device name |
+| `wan_uptime_seconds` | INTEGER | WAN interface uptime in seconds |
+| `interfaces_json` | TEXT | JSON array of per-interface RX/TX byte & packet counters (`/proc/net/dev`) |
+
+### `wifi_clients`
+Latest associated Wi-Fi station table keyed by normalized lowercase MAC address (populated passively from `ubus call hostapd.* get_clients` / `iwinfo`, never active Wi-Fi scans).
+| Column | Type | Description |
+|---|---|---|
+| `mac` | TEXT PK | Client MAC address |
+| `iface` | TEXT | Wireless AP interface (e.g., `phy0-ap0`, `wlan0`) |
+| `ssid` | TEXT | Wireless network SSID |
+| `band` | TEXT | Frequency band (e.g., `2.4 GHz`, `5 GHz`, `6 GHz`) |
+| `signal_dbm` | INTEGER | Signal strength in dBm (nullable) |
+| `rx_rate_mbps` / `tx_rate_mbps` | REAL | Last reported RX/TX PHY link rates in Mbps (nullable) |
+| `updated_at` | TEXT | ISO-8601 UTC timestamp of latest observation |
+
+### `wifi_events`
+Parsed `hostapd` syslog events received over UDP `:5514` (pruned by `WATCHDOG_RETENTION_DAYS`).
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment ID |
+| `timestamp` | TEXT | ISO-8601 UTC event timestamp |
+| `iface` | TEXT | Wireless interface name |
+| `mac` | TEXT | Normalized client MAC address |
+| `event_type` | TEXT | `connected`, `disconnected`, `psk_mismatch`, `authenticated`, `associated`, `disassociated`, `deauthenticated`, `auth_failed` |
+| `detail` | TEXT | Extra event context (reason code, WPA detail, etc.) |
+| `raw_line` | TEXT | Original `hostapd` syslog line |
+
+### `wireguard_peers`
+Latest WireGuard peer state keyed by composite primary key `(iface, peer_key)` (populated passively from `wg show all dump` with preshared keys redacted on the router before transmission).
+| Column | Type | Description |
+|---|---|---|
+| `iface` | TEXT PK | WireGuard interface name (e.g., `wg0`) |
+| `peer_key` | TEXT PK | Peer public key |
+| `endpoint` | TEXT | Last observed remote `ip:port` endpoint (or empty) |
+| `allowed_ips` | TEXT | Comma-separated allowed CIDRs |
+| `latest_handshake` | INTEGER | Unix epoch seconds of latest handshake (`0` if none) |
+| `rx_bytes` / `tx_bytes` | INTEGER | Cumulative peer RX/TX bytes |
+| `updated_at` | TEXT | ISO-8601 UTC timestamp of latest snapshot |
+
+### `wan_probes`
+Host-side (ThinkPad) TCP connect WAN reachability and latency probes from `backend/app/wan_probe.py` (pruned by `WATCHDOG_RETENTION_DAYS`).
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment ID |
+| `timestamp` | TEXT | ISO-8601 UTC probe timestamp |
+| `target` | TEXT | TCP `host:port` target (defaults: `1.1.1.1:53`, `9.9.9.9:53`) |
+| `success` | INTEGER | `1` if TCP handshake succeeded, `0` on timeout/error |
+| `latency_ms` | REAL | TCP handshake round-trip time in milliseconds (nullable on failure) |
+| `error` | TEXT | Failure reason (`timeout`, socket error, or empty) |
+
+### `app_settings`
+Runtime-configurable rule thresholds and webhook overrides managed via the Settings UI (`GET`/`PATCH /api/settings`).
+| Column | Type | Description |
+|---|---|---|
+| `key` | TEXT PK | Setting key (`new_domain_burst_threshold`, `new_domain_burst_suspicious`, `query_spike_floor`, `query_spike_multiplier`, `nxdomain_burst_threshold`, `servfail_spike_threshold`, `dns_tunneling_subdomains`, `dns_tunneling_txt_burst`, `wifi_auth_failure_threshold`, `webhook_url`, `webhook_format`) |
+| `value_json` | TEXT | JSON-encoded setting value |
+| `updated_at` | TEXT | ISO-8601 UTC timestamp of last update |
+
 ---
 
 ## 3. Deterministic Rules (`backend/app/rules.py`)
 
-1. **`new_device` (`worth_a_look`)**: First time a MAC appears in DHCP leases.
-2. **`suspicious_domain` (`suspicious`)**: High-risk/uncommon TLD or high-entropy DGA-like label (len >= 18 & entropy >= 3.8, or total QNAME >= 65 chars).
-3. **`new_domain_burst` (`worth_a_look` / `suspicious`)**: ≥10 newly seen domains in 10 minutes (≥25 = `suspicious`).
-4. **`query_spike` (`worth_a_look`)**: Rolling per-device baseline (`max(60, 4 × rolling_5m_avg)` queries in 5 minutes).
-5. **`nxdomain_burst` (`worth_a_look`)**: ≥15 `NXDOMAIN` replies for a client in 10 minutes.
-6. **`servfail_spike` (`suspicious`)**: ≥10 global `SERVFAIL` replies in 5 minutes (upstream/WAN issue).
-7. **`doh_canary` (`worth_a_look`)**: Client queried DoH/Private Relay canary domains (`mask.icloud.com`, `use-application-dns.net`, etc.).
+Thresholds below show built-in defaults; all numeric thresholds (plus webhook URL/format) can be customized live via the `app_settings` table or Settings UI (`PATCH /api/settings`), and any rule can be scoped/silenced via `mute_rules`.
+
+1. **`new_device` (`worth_a_look`)**: First time a MAC appears in DHCP leases or passive ARP/NDP/Wi-Fi telemetry.
+2. **`suspicious_domain` (`suspicious`)**: High-risk/uncommon TLD (`.ru`, `.su`, `.tk`, `.top`, `.xyz`, `.pw`, `.cc`, `.gq`, `.ml`, `.cf`, `.ga`, `.zip`, `.mov`) or high-entropy DGA-like label (longest non-TLD label ≥ 18 chars & Shannon entropy ≥ 3.8, or total FQDN ≥ 65 chars).
+   - **CDN & reverse-DNS high-entropy exemptions (`backend/app/enrichment.py`):** Reverse-DNS (`in-addr.arpa`, `ip6.arpa`), local/mDNS/DNS-SD (`.local`, `home.arpa`, `_dns-sd`, `._tcp`, `._udp`), and known CDN/cloud suffixes (`cloudfront.net`, `akamaiedge.net`, `akamaihd.net`, `akadns.net`, `amazonaws.com`, `googleusercontent.com`, `gstatic.com`, `azureedge.net`, `fastly.net`, `fbcdn.net`, `apple-dns.net`, `icloud-content.com`, `mzstatic.com`, `cdninstagram.com`, `nflxvideo.net`, `googlevideo.com`, `edgekey.net`, `edgesuite.net`, `cloudflare.net`) are exempt from high-entropy flagging to prevent false positives.
+3. **`new_domain_burst` (`worth_a_look` / `suspicious`)**: ≥ 10 newly seen domains in 10 minutes (`worth_a_look`), ≥ 25 = `suspicious` (`new_domain_burst_threshold`, `new_domain_burst_suspicious`).
+4. **`query_spike` (`worth_a_look`)**: Rolling 7-day per-device baseline — `max(60, int(4.0 × rolling_5m_avg))` queries in 5 minutes (`query_spike_floor`, `query_spike_multiplier`).
+5. **`nxdomain_burst` (`worth_a_look`)**: ≥ 15 `NXDOMAIN` replies for a client in 10 minutes (`nxdomain_burst_threshold`).
+6. **`servfail_spike` (`suspicious`)**: ≥ 10 global `SERVFAIL` replies in 5 minutes (`servfail_spike_threshold`; indicates upstream resolver or WAN issue).
+7. **`doh_canary` (`worth_a_look`)**: Client queried DoH / Private Relay canary domains (`use-application-dns.net`, `mask.icloud.com`, `mask-h2.icloud.com`, `dns.google`, `dns.quad9.net`, `cloudflare-dns.com`, `mozilla.cloudflare-dns.com`, `doh.opendns.com`).
+8. **`dns_tunneling` (`suspicious`)**: Triggers on either (a) ≥ 12 distinct deep/long subdomains (multi-label prefix ≥ 12 chars or single prefix ≥ 22 chars) under the same apex domain within 10 minutes, exempting CDN/reverse-DNS/`.arpa`/`.local` domains (`dns_tunneling_subdomains`), or (b) ≥ 20 `TXT`/`NULL` queries from a client in 5 minutes (`dns_tunneling_txt_burst`).
+9. **`wifi_auth_failure_burst` (`worth_a_look`)**: ≥ 5 `hostapd` WPA/PSK authentication failures (`psk_mismatch` or `auth_failed`) for a client MAC in 10 minutes (`wifi_auth_failure_threshold`).
 
 ---
 
@@ -114,4 +201,63 @@ WHERE (client_mac = 'aa:bb:cc:dd:ee:ff' OR client_ip = '192.168.1.119')
   AND timestamp >= datetime('now', '-24 hours')
 GROUP BY domain, rcode, domain_tag
 ORDER BY hits DESC LIMIT 30;
+
+-- Latest router health snapshots (load, RAM, temp, WAN status)
+SELECT timestamp, router_name, openwrt_version,
+       ROUND(uptime_seconds / 3600.0, 1) AS uptime_h,
+       load_1m, mem_available_kb, mem_total_kb, temp_c, wan_up, wan_ip
+FROM router_snapshots
+ORDER BY timestamp DESC LIMIT 10;
+
+-- WAN probe reachability & latency summary (last 24h)
+SELECT target,
+       COUNT(*) AS probes,
+       SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS ok,
+       ROUND(AVG(CASE WHEN success = 1 THEN latency_ms END), 2) AS avg_ms,
+       ROUND(MAX(CASE WHEN success = 1 THEN latency_ms END), 2) AS max_ms
+FROM wan_probes
+WHERE timestamp >= datetime('now', '-24 hours')
+GROUP BY target;
+
+-- Recent failed WAN probes
+SELECT timestamp, target, error
+FROM wan_probes
+WHERE success = 0
+ORDER BY timestamp DESC LIMIT 20;
+
+-- Connected Wi-Fi clients with device names and signal strength
+SELECT w.mac, COALESCE(NULLIF(d.custom_name, ''), NULLIF(d.hostname, ''), w.mac) AS device,
+       w.iface, w.ssid, w.band, w.signal_dbm, w.rx_rate_mbps, w.tx_rate_mbps, w.updated_at
+FROM wifi_clients w
+LEFT JOIN devices d ON d.mac = w.mac
+ORDER BY w.signal_dbm ASC;
+
+-- Recent hostapd Wi-Fi events (auth failures, disconnects, roaming)
+SELECT timestamp, iface, mac, event_type, detail
+FROM wifi_events
+ORDER BY timestamp DESC LIMIT 30;
+
+-- WireGuard peer status and transfer totals
+SELECT iface, substr(peer_key, 1, 12) AS peer_prefix, endpoint, allowed_ips,
+       datetime(latest_handshake, 'unixepoch') AS handshake_utc, rx_bytes, tx_bytes, updated_at
+FROM wireguard_peers
+ORDER BY latest_handshake DESC;
+
+-- Global DNS analytics: top queried domains (24h)
+SELECT domain, domain_tag, COUNT(*) AS queries, COUNT(DISTINCT COALESCE(client_mac, client_ip)) AS clients
+FROM dns_queries
+WHERE action = 'query' AND timestamp >= datetime('now', '-24 hours')
+GROUP BY domain, domain_tag
+ORDER BY queries DESC LIMIT 25;
+
+-- Global DNS analytics: rcode distribution & top NXDOMAIN clients (24h)
+SELECT rcode, COUNT(*) AS hits
+FROM dns_queries
+WHERE rcode != '' AND timestamp >= datetime('now', '-24 hours')
+GROUP BY rcode ORDER BY hits DESC;
+
+SELECT COALESCE(client_mac, client_ip) AS client, COUNT(*) AS nxdomains
+FROM dns_queries
+WHERE rcode = 'NXDOMAIN' AND timestamp >= datetime('now', '-24 hours')
+GROUP BY client ORDER BY nxdomains DESC LIMIT 15;
 ```
