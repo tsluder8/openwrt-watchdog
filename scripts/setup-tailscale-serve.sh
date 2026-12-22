@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # Expose OpenWrt Network Watchdog over Tailscale Serve (tailnet-only HTTPS,
-# never public Tailscale Funnel) on a dedicated HTTPS port so existing services
-# on :443 stay untouched and 127.0.0.1:8080 remains loopback-only.
+# never public Tailscale Funnel) while 127.0.0.1:8080 remains loopback-only.
+# Existing handlers on the chosen port are only replaced with --force.
 
-TS_PORT="${WATCHDOG_TAILSCALE_PORT:-8443}"
+TS_PORT="${WATCHDOG_TAILSCALE_PORT:-443}"
 HTTP_PORT="${WATCHDOG_HTTP_PORT:-8080}"
 MODE="apply"
 FORCE=0
@@ -22,7 +22,7 @@ Options:
   -h, --help
 
 Environment variables:
-  WATCHDOG_TAILSCALE_PORT  Tailscale HTTPS port to serve on (default: 8443)
+  WATCHDOG_TAILSCALE_PORT  Tailscale HTTPS port to serve on (default: 443)
   WATCHDOG_HTTP_PORT       Local loopback dashboard port (default: 8080)
 EOF
 }

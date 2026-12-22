@@ -72,7 +72,7 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_INGEST_TOKEN` | Auto-generated in `data/.ingest_token` | Shared bearer secret required by `:8081` (`Authorization: Bearer <token>`). |
 | `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Host interface for the dashboard/API (`:8080`). `run-podman.sh` refuses non-loopback binds unless `WATCHDOG_ADMIN_TOKEN` is also set. |
 | `WATCHDOG_ADMIN_TOKEN` | *(empty)* | Required alongside non-loopback `WATCHDOG_HTTP_BIND`; enforces auth on all management API routes (browser UI prompts to sign in for an `HttpOnly` session cookie; CLI/API clients use `Authorization: Bearer <token>` or `X-Watchdog-Token`). |
-| `WATCHDOG_CORS_ORIGINS` | *(empty)* | Comma-separated trusted browser origins (e.g. `https://<node>.<tailnet>.ts.net:8443`) allowed by CSRF Origin checks when accessing the dashboard through a loopback reverse proxy like Tailscale Serve. |
+| `WATCHDOG_CORS_ORIGINS` | *(empty)* | Comma-separated trusted browser origins (e.g. `https://<node>.<tailnet>.ts.net`) allowed by CSRF Origin checks when accessing the dashboard through a loopback reverse proxy like Tailscale Serve. |
 | `WATCHDOG_DATA_DIR` | `./data` | Override the host directory bind-mounted to `/app/data` (`watchdog.db` and `.ingest_token`). |
 | `WATCHDOG_USE_SYSTEMD` | `auto` | `auto`/`1` start the container via `systemd-run --user` so it is owned by your user session (not the invoking terminal or agent scope); `0` falls back to a plain `podman start`. |
 | `WATCHDOG_SYSTEMD_UNIT` | `openwrt-watchdog-container` | Transient `systemd --user` unit name used when `WATCHDOG_USE_SYSTEMD` is enabled. |
@@ -91,19 +91,19 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 
 To access the dashboard from your phone while connected to your private Tailscale tailnet — without exposing port `8080` on the LAN or the public internet (Tailscale Serve is tailnet-only, unlike Funnel):
 
-1. Configure Tailscale Serve on a dedicated HTTPS port (default `:8443`, leaving `:443` free for other services):
+1. Configure Tailscale Serve on HTTPS port `:443` (the default). If another service already uses that port, the script refuses to replace it unless you pass `--force`; alternatively pick another port with `WATCHDOG_TAILSCALE_PORT=8443`:
    ```bash
    ./scripts/setup-tailscale-serve.sh
    ```
    *(Check status with `./scripts/setup-tailscale-serve.sh --status`, or disable just this port with `./scripts/setup-tailscale-serve.sh --off`.)*
-2. Start or restart the Podman container with `WATCHDOG_CORS_ORIGINS` set to the printed `https://<node>.<tailnet>.ts.net:8443` origin so browser `POST`/`PATCH`/`DELETE` actions pass CSRF Origin checks behind Tailscale Serve's loopback proxy:
+2. Start or restart the Podman container with `WATCHDOG_CORS_ORIGINS` set to the printed origin (`https://<node>.<tailnet>.ts.net`, plus `:<port>` for non-443 ports) so browser `POST`/`PATCH`/`DELETE` actions pass CSRF Origin checks behind Tailscale Serve's loopback proxy:
    ```bash
    WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" \
-   WATCHDOG_CORS_ORIGINS="https://<node>.<tailnet>.ts.net:8443" \
+   WATCHDOG_CORS_ORIGINS="https://<node>.<tailnet>.ts.net" \
    ./scripts/run-podman.sh
    ```
-3. Make sure your tailnet access policy (admin console → **Access controls**) allows your phone to reach this machine on `tcp:8443`. If the policy only lists ports like `22` and `443`, the phone's connections are silently dropped and `journalctl -u tailscaled` shows `Drop: TCP{<phone-ip>:… > <host-ip>:8443} … no rules matched`. Check the allowed ports with `tailscale debug netmap | jq '.PacketFilterRules'`.
-4. Open `https://<node>.<tailnet>.ts.net:8443` on your phone with Tailscale active.
+3. Make sure your tailnet access policy (admin console → **Access controls**) allows your phone to reach this machine on the chosen port. Policies often only allow ports like `tcp:22` and `tcp:443`; connections to other ports are silently dropped and `journalctl -u tailscaled` shows `Drop: TCP{<phone-ip>:… > <host-ip>:<port>} … no rules matched`. Check the allowed ports with `tailscale debug netmap | jq '.PacketFilterRules'`.
+4. Open `https://<node>.<tailnet>.ts.net` on your phone with Tailscale active.
 
 > **Notes:** `127.0.0.1:8080` remains loopback-only. If you share your tailnet with other users, consider also setting `WATCHDOG_ADMIN_TOKEN` (the UI provides an Unlock modal backed by `sessionStorage`). In the **Explain** modal on mobile, **Copy Markdown Prompt** and **Download .md** work over HTTPS, while **Launch in Omarchy Agent** (`openwrt-explain://`) is desktop-only.
 

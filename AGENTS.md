@@ -33,4 +33,4 @@ Project-specific guide for coding agents working in `openwrt-dashboard`.
   systemd-run --user --unit=openwrt-watchdog-container --remain-after-exit /usr/bin/podman start openwrt-watchdog
   ```
 - Verify: `cat /proc/$(podman inspect openwrt-watchdog --format '{{.State.ConmonPid}}')/cgroup` must show `openwrt-watchdog-container.service`, not a `t3code-*` scope, and `curl -fsS http://127.0.0.1:8080/api/health` must succeed.
-- Live deployments mount `<repo-root>/data`; from a worktree pass `WATCHDOG_DATA_DIR=/path/to/openwrt-dashboard/data`, plus `WATCHDOG_ALLOWED_INGEST_IPS=192.168.1.1` and `WATCHDOG_CORS_ORIGINS=https://<node>.<tailnet>.ts.net:8443` (Tailscale Serve).
+- Live deployments mount `<repo-root>/data`; from a worktree pass `WATCHDOG_DATA_DIR=/path/to/openwrt-dashboard/data`, plus `WATCHDOG_ALLOWED_INGEST_IPS=192.168.1.1` and `WATCHDOG_CORS_ORIGINS=https://<node>.<tailnet>.ts.net` (Tailscale Serve on :443).
