@@ -353,6 +353,13 @@ export interface AlertItem {
   status: "open" | "acknowledged";
 }
 
+export interface AckAlertsFilter {
+  severity?: "all" | "normal" | "worth_a_look" | "suspicious";
+  rule_id?: string;
+  client_mac?: string;
+  older_than_hours?: number;
+}
+
 export interface MuteRule {
   id: number;
   rule_id: string;
@@ -677,11 +684,25 @@ export const api = {
   getAlerts: (status = "open", severity = "all") =>
     fetchJson<AlertItem[]>(`/api/alerts?status=${status}&severity=${severity}`),
   ackAlert: (id: number) => fetchJson<AlertItem>(`/api/alerts/${id}/ack`, { method: "POST" }),
-  ackAllAlerts: (severity?: "all" | "normal" | "worth_a_look" | "suspicious") =>
-    fetchJson<{ acknowledged: number }>("/api/alerts/ack-all", {
+  ackAllAlerts: (
+    filter?:
+      | "all"
+      | "normal"
+      | "worth_a_look"
+      | "suspicious"
+      | AckAlertsFilter
+  ) => {
+    const payload: AckAlertsFilter =
+      typeof filter === "string"
+        ? { severity: filter }
+        : filter
+        ? { ...filter }
+        : {};
+    return fetchJson<{ acknowledged: number }>("/api/alerts/ack-all", {
       method: "POST",
-      body: JSON.stringify(severity ? { severity } : {}),
-    }),
+      body: JSON.stringify(payload),
+    });
+  },
   reopenAlert: (id: number) => fetchJson<AlertItem>(`/api/alerts/${id}/reopen`, { method: "POST" }),
   explainAlert: (id: number) => fetchJson<ExplainPayload>(`/api/alerts/${id}/explain`),
   getMutes: () => fetchJson<MuteRule[]>("/api/mutes"),

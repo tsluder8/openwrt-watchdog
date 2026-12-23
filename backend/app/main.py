@@ -175,6 +175,13 @@ class AckAllPayload(BaseModel):
     severity: str | None = Field(
         default=None, pattern="^(all|normal|worth_a_look|suspicious)$"
     )
+    rule_id: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.:-]+$"
+    )
+    client_mac: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[0-9a-fA-F:.-]+$"
+    )
+    older_than_hours: float | None = Field(default=None, gt=0, le=8760)
 
 
 class SettingsPatchPayload(BaseModel):
@@ -856,12 +863,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         severity: str | None = Query(
             default=None, pattern="^(all|normal|worth_a_look|suspicious)$"
         ),
+        rule_id: str | None = Query(
+            default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.:-]+$"
+        ),
+        client_mac: str | None = Query(
+            default=None, min_length=1, max_length=64, pattern=r"^[0-9a-fA-F:.-]+$"
+        ),
+        older_than_hours: float | None = Query(default=None, gt=0, le=8760),
         body: AckAllPayload | None = Body(default=None),
     ) -> dict[str, int]:
         eff_severity = severity or (body.severity if body else None)
-        count = db.ack_all_alerts(severity=eff_severity)
-        app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
-        app.state.sse_hub.publish(EVENT_ALERT, reason="ack_all")
+        eff_rule_id = rule_id or (body.rule_id if body else None)
+        eff_client_mac = client_mac or (body.client_mac if body else None)
+        eff_older_than = (
+            older_than_hours
+            if older_than_hours is not None
+            else (body.older_than_hours if body else None)
+        )
+        count = db.ack_all_alerts(
+            severity=eff_severity,
+            rule_id=eff_rule_id,
+            client_mac=eff_client_mac,
+            older_than_hours=eff_older_than,
+        )
+        if count > 0:
+            app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
+            app.state.sse_hub.publish(EVENT_ALERT, reason="ack_all")
         return {"acknowledged": count}
 
     @app.post("/api/alerts/{alert_id}/ack", dependencies=[Depends(_guard_admin)])

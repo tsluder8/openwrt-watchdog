@@ -1471,17 +1471,46 @@ class WatchdogDB:
             ).fetchone()
             return self._hydrate_alert(row) if row else None
 
-    def ack_all_alerts(self, severity: str | None = None) -> int:
+    def ack_all_alerts(
+        self,
+        severity: str | None = None,
+        *,
+        rule_id: str | None = None,
+        client_mac: str | None = None,
+        older_than_hours: float | None = None,
+    ) -> int:
+        clauses: list[str] = ["status = 'open'"]
+        params: list[Any] = []
+        if severity:
+            sev = severity.strip().lower()
+            if sev and sev != "all":
+                clauses.append("severity = ?")
+                params.append(sev)
+        if rule_id:
+            rid = rule_id.strip()
+            if rid:
+                clauses.append("rule_id = ?")
+                params.append(rid)
+        if client_mac:
+            mac = client_mac.strip().lower()
+            if mac:
+                clauses.append("LOWER(client_mac) = ?")
+                params.append(mac)
+        if older_than_hours is not None:
+            hours = float(older_than_hours)
+            if hours <= 0:
+                raise ValueError("older_than_hours must be greater than 0")
+            cutoff_iso = (utc_now() - timedelta(hours=hours)).isoformat()
+            clauses.append(
+                "julianday(COALESCE(NULLIF(last_seen_at, ''), created_at)) < julianday(?)"
+            )
+            params.append(cutoff_iso)
+        where = " AND ".join(clauses)
         with self._lock:
-            if severity and severity != "all":
-                cur = self._conn.execute(
-                    "UPDATE alerts SET status = 'acknowledged' WHERE status = 'open' AND severity = ?",
-                    (severity.strip().lower(),),
-                )
-            else:
-                cur = self._conn.execute(
-                    "UPDATE alerts SET status = 'acknowledged' WHERE status = 'open'"
-                )
+            cur = self._conn.execute(
+                f"UPDATE alerts SET status = 'acknowledged' WHERE {where}",
+                params,
+            )
             return int(cur.rowcount)
 
     # --- Devices & Details ---
