@@ -837,7 +837,7 @@ export default function App() {
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <h1 className="text-sm font-semibold tracking-tight">
-                  {latestSnap?.router_name || "OpenWrt Watchdog"}
+                  OpenWrt Watchdog
                 </h1>
                 <span
                   title={collectorTooltip}
