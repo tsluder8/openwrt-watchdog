@@ -6,6 +6,7 @@ import type {
   WifiStatusPayload,
 } from "../api";
 import { adblockBadge } from "../lib/adblockStatus";
+import { probeLabel } from "../lib/wanProbe";
 
 interface Props {
   routerStatus: RouterStatusPayload | null;
@@ -805,6 +806,7 @@ export function RouterHealthPanel({
             {wanProbes.targets.map((t) => (
               <div
                 key={t.target}
+                title={t.target}
                 className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[var(--bg)] border border-[var(--border)] text-xs"
               >
                 <span
@@ -812,7 +814,7 @@ export function RouterHealthPanel({
                     t.latest_success ? "bg-[var(--success)]" : "bg-[var(--error)]"
                   }`}
                 />
-                <span className="mono font-medium">{t.target}</span>
+                <span className="mono font-medium">{probeLabel(t.target)}</span>
                 <span className="mono text-[var(--muted)]">
                   {t.uptime_pct.toFixed(1)}%
                 </span>
@@ -839,10 +841,10 @@ export function RouterHealthPanel({
                     )
                   : 100;
                 const tooltip = sample.success
-                  ? `${sample.timestamp.replace("T", " ").slice(11, 19)} • ${sample.target} • ${
+                  ? `${sample.timestamp.replace("T", " ").slice(11, 19)} • ${probeLabel(sample.target)} • ${
                       sample.latency_ms != null ? `${sample.latency_ms.toFixed(1)} ms` : "OK"
                     }`
-                  : `${sample.timestamp.replace("T", " ").slice(11, 19)} • ${sample.target} • FAILED${
+                  : `${sample.timestamp.replace("T", " ").slice(11, 19)} • ${probeLabel(sample.target)} • FAILED${
                       sample.error ? `: ${sample.error}` : ""
                     }`;
                 return (

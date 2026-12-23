@@ -1895,19 +1895,36 @@ class TelemetryMixin:
             return count
 
     def get_wan_probe_summary(self, hours: int = 24) -> dict[str, Any]:
-        since_iso = (utc_now() - timedelta(hours=hours)).isoformat()
+        """Summarize the window for the targets in use now (all when none are set)."""
+        where = "timestamp >= ?"
+        params: list[Any] = [(utc_now() - timedelta(hours=hours)).isoformat()]
+        active = self.active_wan_probe_targets
+        if active:
+            where += f" AND target IN ({', '.join('?' * len(active))})"
+            params.extend(active)
         with self._read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM wan_probes
-                WHERE timestamp >= ?
-                ORDER BY id DESC
-                LIMIT 2000
+            # With a single MAX(), SQLite takes the bare columns from that row, so
+            # they describe each target's newest sample.
+            target_rows = conn.execute(
+                f"""
+                SELECT target, MAX(id) AS latest_id, timestamp, success, latency_ms,
+                       COUNT(*) AS samples,
+                       SUM(success != 0) AS ok_count,
+                       SUM(CASE WHEN success THEN latency_ms END) AS latency_sum,
+                       COUNT(CASE WHEN success THEN latency_ms END) AS latency_count
+                FROM wan_probes
+                WHERE {where}
+                GROUP BY target
+                ORDER BY target
                 """,
-                (since_iso,),
+                params,
+            ).fetchall()
+            recent_rows = conn.execute(
+                f"SELECT * FROM wan_probes WHERE {where} ORDER BY id DESC LIMIT 60",
+                params,
             ).fetchall()
 
-        if not rows:
+        if not target_rows:
             return {
                 "overall_uptime_pct": None,
                 "avg_latency_ms": None,
@@ -1915,41 +1932,25 @@ class TelemetryMixin:
                 "recent": [],
             }
 
-        total = len(rows)
-        total_ok = sum(1 for r in rows if r["success"])
-        all_latencies = [
-            float(r["latency_ms"])
-            for r in rows
-            if r["success"] and r["latency_ms"] is not None
+        total = sum(int(r["samples"]) for r in target_rows)
+        total_ok = sum(int(r["ok_count"]) for r in target_rows)
+        latency_count = sum(int(r["latency_count"]) for r in target_rows)
+        latency_sum = sum(float(r["latency_sum"] or 0.0) for r in target_rows)
+
+        targets_summary = [
+            {
+                "target": r["target"],
+                "uptime_pct": round((r["ok_count"] / r["samples"]) * 100.0, 2),
+                "avg_latency_ms": round(r["latency_sum"] / r["latency_count"], 1)
+                if r["latency_count"]
+                else None,
+                "latest_success": bool(r["success"]),
+                "latest_latency_ms": r["latency_ms"],
+                "latest_timestamp": r["timestamp"],
+                "sample_count": int(r["samples"]),
+            }
+            for r in target_rows
         ]
-
-        by_target: dict[str, list[sqlite3.Row]] = {}
-        for r in rows:
-            by_target.setdefault(str(r["target"]), []).append(r)
-
-        targets_summary: list[dict[str, Any]] = []
-        for target, t_rows in sorted(by_target.items()):
-            t_ok = sum(1 for r in t_rows if r["success"])
-            t_lats = [
-                float(r["latency_ms"])
-                for r in t_rows
-                if r["success"] and r["latency_ms"] is not None
-            ]
-            latest = t_rows[0]
-            targets_summary.append(
-                {
-                    "target": target,
-                    "uptime_pct": round((t_ok / len(t_rows)) * 100.0, 2),
-                    "avg_latency_ms": round(sum(t_lats) / len(t_lats), 1)
-                    if t_lats
-                    else None,
-                    "latest_success": bool(latest["success"]),
-                    "latest_latency_ms": latest["latency_ms"],
-                    "latest_timestamp": latest["timestamp"],
-                    "sample_count": len(t_rows),
-                }
-            )
-
         recent = [
             {
                 "id": r["id"],
@@ -1959,12 +1960,12 @@ class TelemetryMixin:
                 "latency_ms": r["latency_ms"],
                 "error": r["error"],
             }
-            for r in reversed(rows[:60])
+            for r in reversed(recent_rows)
         ]
         return {
             "overall_uptime_pct": round((total_ok / total) * 100.0, 2),
-            "avg_latency_ms": round(sum(all_latencies) / len(all_latencies), 1)
-            if all_latencies
+            "avg_latency_ms": round(latency_sum / latency_count, 1)
+            if latency_count
             else None,
             "targets": targets_summary,
             "recent": recent,

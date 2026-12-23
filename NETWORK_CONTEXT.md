@@ -227,7 +227,7 @@ UTC-day WireGuard transfer rollups keyed by `(day, iface, peer_key)` and retaine
 | `updated_at` | TEXT | ISO-8601 UTC timestamp of latest rollup update |
 
 ### `wan_probes`
-Host-side (ThinkPad) TCP connect WAN reachability and latency probes from `backend/app/wan_probe.py` (pruned by `WATCHDOG_RETENTION_DAYS`).
+Host-side (ThinkPad) TCP connect WAN reachability and latency probes from `backend/app/wan_probe.py` (pruned by `WATCHDOG_RETENTION_DAYS`). API and MCP summaries cover only the targets configured now, so filter by `target` when comparing raw rows with them after a target change.
 | Column | Type | Description |
 |---|---|---|
 | `id` | INTEGER PK | Auto-increment ID |
