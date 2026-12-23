@@ -19,12 +19,13 @@ from app.db import WatchdogDB
 from app.enrichment import OpenWrtReleaseChecker
 from app.ingest import CollectorStats
 from app.security import verify_secret
+from app.version import __version__
 
 logger = logging.getLogger(__name__)
 audit_logger = logging.getLogger("app.mcp.audit")
 
 MCP_SERVER_NAME = "openwrt-watchdog"
-MCP_SERVER_VERSION = "0.3.0"
+MCP_SERVER_VERSION = __version__
 DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05", "2025-06-18")
 MAX_MCP_PAYLOAD_BYTES = 65_536

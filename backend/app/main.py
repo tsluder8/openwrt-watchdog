@@ -85,6 +85,7 @@ from app.webpush import (
     validate_push_endpoint,
     validate_subscription_keys,
 )
+from app.version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -352,7 +353,7 @@ def create_ingest_app(
     """Dedicated minimal FastAPI app for LAN-facing router ingestion only."""
     ingest_app = FastAPI(
         title="OpenWrt Network Watchdog Ingest",
-        version="0.3.0",
+        version=__version__,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -763,7 +764,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
         db.close()
 
-    app = FastAPI(title="OpenWrt Network Watchdog", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="OpenWrt Network Watchdog", version=__version__, lifespan=lifespan)
     app.state.db = db
     app.state.settings = cfg
     app.state.collector_stats = collector_stats
@@ -798,6 +799,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         learning = db.get_learning_mode_status()
         return {
             "status": "ok",
+            "version": __version__,
             "syslog_port": cfg.syslog_port,
             "ingest_port": cfg.ingest_port,
             "retention_days": cfg.retention_days,

@@ -149,6 +149,7 @@ Each can be changed in the [configuration](./docs/configuration.md). Building th
 | [Remote access](./docs/remote-access.md) | Phone access with Tailscale, installing the app, notifications |
 | [AI agents](./docs/ai-agents.md) | Explain prompts, one-click launch, MCP |
 | [Network context](./NETWORK_CONTEXT.md) | Database tables, alert rules, sample queries |
+| [Changelog](./CHANGELOG.md) | What changed in each release |
 
 ## Local development
 

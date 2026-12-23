@@ -1,5 +1,6 @@
 export interface HealthStatus {
   status: string;
+  version?: string;
   syslog_port: number;
   ingest_port: number;
   retention_days: number;
