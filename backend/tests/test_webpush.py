@@ -510,6 +510,7 @@ def test_rules_dispatch_webpush_for_suspicious_and_leave_webhooks_intact(
         )
 
         wh = "https://hooks.example.test/alerts"
+        db.update_settings({"learning_mode_hours": 0})
         now_iso = datetime(2026, 12, 22, 12, 0, 0, tzinfo=timezone.utc).isoformat()
         dev, _ = db.upsert_device(
             mac="aa:bb:cc:dd:ee:10",

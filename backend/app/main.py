@@ -201,6 +201,10 @@ class SettingsPatchPayload(BaseModel):
     router_health_sustained_samples: int | None = Field(default=None, ge=1, le=20)
     weak_wifi_signal_dbm: int | None = Field(default=None, ge=-100, le=-30)
     weak_wifi_sustained_samples: int | None = Field(default=None, ge=1, le=20)
+    learning_mode_hours: int | None = Field(default=None, ge=0, le=168)
+    alert_rollup_window_hours: int | None = Field(default=None, ge=1, le=168)
+    alert_auto_expire_hours: int | None = Field(default=None, ge=0, le=720)
+    doh_canary_alerts_enabled: bool | None = None
     webhook_url: str | None = Field(default=None, max_length=512)
     webhook_format: str | None = Field(
         default=None, pattern="^(|generic|ntfy|discord|slack)$"
@@ -468,6 +472,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         deleted,
                         cfg.retention_days,
                     )
+                else:
+                    _app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
             except Exception:
                 logger.exception("Failed to prune old records")
 
@@ -711,6 +717,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         snap = collector_stats.snapshot()
+        learning = db.get_learning_mode_status()
         return {
             "status": "ok",
             "syslog_port": cfg.syslog_port,
@@ -722,6 +729,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "wan_probe_enabled": cfg.enable_wan_probe,
             "release_check_enabled": cfg.enable_release_check,
             "mcp_enabled": is_mcp_enabled(cfg),
+            "learning_mode_active": learning["learning_mode_active"],
+            "learning_mode_until": learning["learning_mode_until"],
             "last_syslog_at": snap["last_syslog_at"],
             "last_lease_sync_at": snap["last_lease_sync_at"],
             "last_telemetry_at": snap["last_telemetry_at"],

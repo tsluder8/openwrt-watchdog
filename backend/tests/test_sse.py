@@ -458,6 +458,7 @@ def test_ingest_mutations_and_cache_coherence_emit_coarse_events(tmp_path: Path)
             read_cache_ttl_seconds=30.0,
         )
         app = create_app(cfg)
+        app.state.db.update_settings({"learning_mode_hours": 0})
         sub = app.state.sse_hub.subscribe()
         stream = sub.iter_sse()
         _ = await asyncio.wait_for(anext(stream), timeout=1.0)

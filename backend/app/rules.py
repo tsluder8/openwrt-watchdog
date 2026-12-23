@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from app.baselines import compute_spike_threshold, compute_z_score
-from app.db import WatchdogDB, utc_now_iso
+from app.db import DEFAULT_ALERT_ROLLUP_WINDOW_HOURS, WatchdogDB, utc_now_iso
 from app.domain_heuristics import (
     assess_suspicious_domain,
     is_benign_infra_domain,
@@ -63,6 +63,11 @@ ROUTER_HEALTH_SUSTAINED_SAMPLES = 2
 WEAK_WIFI_SIGNAL_DBM = -75
 WEAK_WIFI_SUSTAINED_SAMPLES = 3
 WEAK_WIFI_RATE_LIMIT_HOURS = 24
+DOH_CANARY_RATE_LIMIT_DAYS = 7
+QUERY_SPIKE_COOLDOWN_HOURS = 6
+LEARNING_MODE_SUPPRESSED_RULES = frozenset(
+    {"new_device", "new_domain_burst", "query_spike"}
+)
 
 VALID_WEBHOOK_FORMATS = frozenset({"generic", "ntfy", "discord", "slack"})
 VALID_NOTIFY_LEVELS = frozenset({"none", "urgent", "all"})
@@ -441,6 +446,8 @@ def evaluate_new_device(
     if db.is_muted(rule_id="new_device", client_mac=mac):
         return None
     settings = _load_rule_settings(db)
+    if db.is_learning_mode_active(now=device.get("first_seen"), settings=settings):
+        return None
     eff_url, eff_fmt = _resolve_webhook(settings, webhook_url, webhook_format)
     ip = device.get("ip", "")
     hostname = device.get("hostname") or "unnamed device"
@@ -551,6 +558,11 @@ def evaluate_dns_query(
 
     settings = _load_rule_settings(db)
     eff_url, eff_fmt = _resolve_webhook(settings, webhook_url, webhook_format)
+    learning_active = db.is_learning_mode_active(now=ts, settings=settings)
+    rollup_hours = _setting_int(
+        settings, "alert_rollup_window_hours", DEFAULT_ALERT_ROLLUP_WINDOW_HOURS
+    )
+    doh_canary_enabled = bool(settings.get("doh_canary_alerts_enabled", True))
     nxd_threshold = _setting_int(
         settings, "nxdomain_burst_threshold", NXDOMAIN_BURST_THRESHOLD
     )
@@ -637,26 +649,51 @@ def evaluate_dns_query(
 
     analysis = analyze_domain(domain)
 
-    # Rule C: DoH / Private Relay canary detection
-    if analysis["is_doh_canary"] and not db.is_muted(
-        rule_id="doh_canary", client_mac=client_mac, domain=domain
-    ):
-        alert, is_new = db.create_or_rollup_alert(
-            severity="worth_a_look",
-            rule_id="doh_canary",
-            title=f"{label} queried DoH / Private Relay canary ({domain})",
-            summary=(
-                f"Device {label} ({client_ip}) queried {domain}. While encrypted DNS / Private Relay "
-                "is active, local OpenWrt DNS visibility for this device may be bypassed."
-            ),
-            client_mac=client_mac,
-            client_ip=client_ip,
-            evidence={"domain": domain, "domain_tag": "DoH Canary"},
-            created_at=ts,
+    # Rule C: DoH / Private Relay canary detection (normal severity, 7d per-client rate limit)
+    if (
+        doh_canary_enabled
+        and analysis["is_doh_canary"]
+        and not db.is_muted(
+            rule_id="doh_canary", client_mac=client_mac, domain=domain
         )
-        created_alerts.append(alert)
-        if is_new:
-            _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
+    ):
+        allow_doh = True
+        if client_mac or client_ip:
+            rate_limit_since = _minutes_ago_iso(
+                ts, DOH_CANARY_RATE_LIMIT_DAYS * 24 * 60
+            )
+            recent_doh = db.get_latest_alert_for_rule(
+                rule_id="doh_canary",
+                client_mac=client_mac,
+                client_ip=client_ip,
+                since_iso=rate_limit_since,
+                time_column="last_seen_at",
+            )
+            if recent_doh is not None:
+                rollup_since = _minutes_ago_iso(ts, rollup_hours * 60)
+                allow_doh = (
+                    recent_doh.get("status") == "open"
+                    and str(recent_doh.get("last_seen_at") or "") >= rollup_since
+                )
+        if allow_doh:
+            alert, is_new = db.create_or_rollup_alert(
+                severity="normal",
+                rule_id="doh_canary",
+                title=f"{label} queried DoH / Private Relay canary ({domain})",
+                summary=(
+                    f"Device {label} ({client_ip}) queried {domain}. While encrypted DNS / Private Relay "
+                    "is active, local OpenWrt DNS visibility for this device may be bypassed."
+                ),
+                client_mac=client_mac,
+                client_ip=client_ip,
+                evidence={"domain": domain, "domain_tag": "DoH Canary"},
+                created_at=ts,
+            )
+            created_alerts.append(alert)
+            if is_new:
+                _dispatch_alert_notifications(
+                    db, eff_url, alert, eff_fmt, settings=settings
+                )
 
     # Rule D: Suspicious TLD or high-entropy DGA-like domain
     suspicious_eval = assess_suspicious_domain(domain, base_analysis=analysis)
@@ -690,7 +727,8 @@ def evaluate_dns_query(
 
     # Rule E: Burst of newly seen non-benign registrable parent domains within 10 minutes
     if (
-        is_new_domain
+        not learning_active
+        and is_new_domain
         and client_key
         and not is_local_or_reverse_domain(domain)
         and not is_benign_infra_domain(domain)
@@ -756,57 +794,80 @@ def evaluate_dns_query(
                 _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     # Rule F: Time-of-week log1p(x) Welford->EWMA per-device query volume spike (5 min)
-    if client_key and not db.is_muted(
-        rule_id="query_spike", client_mac=client_mac, domain=domain
-    ):
-        five_min_ago = _minutes_ago_iso(ts, 5)
-        recent_count = db.count_recent_queries(
-            client_mac=client_mac, client_ip=client_ip, since_iso=five_min_ago
-        )
+    if client_key:
+        # Always advance the 168-slot baseline so diurnal/weekly patterns warm up
+        # even during first-run learning mode or temporary mute windows.
         estimate = db.query_baselines.evaluate_client(
             client_key=client_key,
             client_mac=client_mac,
             client_ip=client_ip,
             timestamp_iso=ts,
         )
-        dynamic_threshold, stat_threshold = compute_spike_threshold(
-            estimate,
-            spike_floor=spike_floor,
-            spike_multiplier=spike_mult,
-        )
-        if recent_count >= dynamic_threshold:
-            z_score = compute_z_score(estimate, recent_count)
-            alert, is_new = db.create_or_rollup_alert(
-                severity="worth_a_look",
-                rule_id="query_spike",
-                title=f"DNS query spike from {label} ({recent_count} queries in 5 min)",
-                summary=(
-                    f"Device {label} ({client_ip}) issued {recent_count} DNS queries in 5 minutes "
-                    f"(threshold: {dynamic_threshold}, time-of-week 5m baseline: {estimate.baseline_5m:.1f}, "
-                    f"slot {estimate.slot}/168)."
-                ),
-                client_mac=client_mac,
-                client_ip=client_ip,
-                evidence={
-                    "query_count_5m": recent_count,
-                    "threshold": dynamic_threshold,
-                    "baseline_5m": round(estimate.baseline_5m, 2),
-                    "baseline_source": estimate.source,
-                    "baseline_phase": estimate.phase,
-                    "hour_of_week_slot": estimate.slot,
-                    "slot_samples": estimate.slot_sample_count,
-                    "effective_samples": estimate.sample_count,
-                    "log_mean": round(estimate.log_mean, 4),
-                    "log_std": round(estimate.log_std, 4),
-                    "stat_threshold": round(stat_threshold, 2),
-                    "z_score": round(z_score, 2) if z_score is not None else None,
-                    "latest_domain": domain,
-                },
-                created_at=ts,
+        if not learning_active and not db.is_muted(
+            rule_id="query_spike", client_mac=client_mac, domain=domain
+        ):
+            five_min_ago = _minutes_ago_iso(ts, 5)
+            recent_count = db.count_recent_queries(
+                client_mac=client_mac, client_ip=client_ip, since_iso=five_min_ago
             )
-            created_alerts.append(alert)
-            if is_new:
-                _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
+            dynamic_threshold, stat_threshold = compute_spike_threshold(
+                estimate,
+                spike_floor=spike_floor,
+                spike_multiplier=spike_mult,
+            )
+            if recent_count >= dynamic_threshold:
+                cooldown_since = _minutes_ago_iso(
+                    ts, QUERY_SPIKE_COOLDOWN_HOURS * 60
+                )
+                recent_spike = db.get_latest_alert_for_rule(
+                    rule_id="query_spike",
+                    client_mac=client_mac,
+                    client_ip=client_ip,
+                    since_iso=cooldown_since,
+                    time_column="last_seen_at",
+                )
+                allow_spike = True
+                if recent_spike is not None:
+                    rollup_since = _minutes_ago_iso(ts, rollup_hours * 60)
+                    allow_spike = (
+                        recent_spike.get("status") == "open"
+                        and str(recent_spike.get("last_seen_at") or "") >= rollup_since
+                    )
+                if allow_spike:
+                    z_score = compute_z_score(estimate, recent_count)
+                    alert, is_new = db.create_or_rollup_alert(
+                        severity="worth_a_look",
+                        rule_id="query_spike",
+                        title=f"DNS query spike from {label} ({recent_count} queries in 5 min)",
+                        summary=(
+                            f"Device {label} ({client_ip}) issued {recent_count} DNS queries in 5 minutes "
+                            f"(threshold: {dynamic_threshold}, time-of-week 5m baseline: {estimate.baseline_5m:.1f}, "
+                            f"slot {estimate.slot}/168)."
+                        ),
+                        client_mac=client_mac,
+                        client_ip=client_ip,
+                        evidence={
+                            "query_count_5m": recent_count,
+                            "threshold": dynamic_threshold,
+                            "baseline_5m": round(estimate.baseline_5m, 2),
+                            "baseline_source": estimate.source,
+                            "baseline_phase": estimate.phase,
+                            "hour_of_week_slot": estimate.slot,
+                            "slot_samples": estimate.slot_sample_count,
+                            "effective_samples": estimate.sample_count,
+                            "log_mean": round(estimate.log_mean, 4),
+                            "log_std": round(estimate.log_std, 4),
+                            "stat_threshold": round(stat_threshold, 2),
+                            "z_score": round(z_score, 2) if z_score is not None else None,
+                            "latest_domain": domain,
+                        },
+                        created_at=ts,
+                    )
+                    created_alerts.append(alert)
+                    if is_new:
+                        _dispatch_alert_notifications(
+                            db, eff_url, alert, eff_fmt, settings=settings
+                        )
 
     # Rule G: DNS tunneling / exfiltration heuristic
     if client_key and not db.is_muted(
@@ -1156,7 +1217,10 @@ def evaluate_weak_wifi_signals(
             since_iso=rate_limit_since,
         )
         if recent_alert is not None:
-            rollup_since = _minutes_ago_iso(ev_ts, 30)
+            rollup_hours = _setting_int(
+                settings, "alert_rollup_window_hours", DEFAULT_ALERT_ROLLUP_WINDOW_HOURS
+            )
+            rollup_since = _minutes_ago_iso(ev_ts, rollup_hours * 60)
             can_rollup = (
                 recent_alert.get("status") == "open"
                 and str(recent_alert.get("last_seen_at") or "") >= rollup_since

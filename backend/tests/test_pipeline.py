@@ -65,6 +65,8 @@ def test_parse_dhcp_leases() -> None:
 
 def test_end_to_end_simulation_rules_mutes_and_explain(tmp_path: Path) -> None:
     with _make_client(tmp_path) as client:
+        # Disable first-run learning mode so simulator exercises all rules immediately
+        client.patch("/api/settings", json={"learning_mode_hours": 0})
         # 1. Run simulation
         sim = client.post("/api/simulate")
         assert sim.status_code == 200

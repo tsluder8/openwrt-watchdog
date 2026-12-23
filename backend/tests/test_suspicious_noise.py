@@ -352,6 +352,7 @@ def test_new_domain_burst_escalation_and_ephemeral_warmup_calibration(
 ) -> None:
     db = WatchdogDB(tmp_path / "burst-calibration.db")
     try:
+        db.update_settings({"learning_mode_hours": 0})
         old_ts = (utc_now() - timedelta(hours=4)).isoformat()
         now_ts = utc_now().isoformat()
 
@@ -455,6 +456,7 @@ def test_new_domain_burst_escalation_and_ephemeral_warmup_calibration(
 def test_new_domain_burst_respects_custom_app_settings_and_mutes(tmp_path: Path) -> None:
     db = WatchdogDB(tmp_path / "burst-settings.db")
     try:
+        db.update_settings({"learning_mode_hours": 0})
         old_ts = (utc_now() - timedelta(hours=2)).isoformat()
         now_ts = utc_now().isoformat()
         db.upsert_device("54:e1:ad:42:10:01", "192.168.1.20", "workstation", "Lenovo", seen_at=old_ts)

@@ -213,6 +213,7 @@ def test_slot_fallback_hierarchy_and_bimodal_sigma_cap() -> None:
 def test_diurnal_time_of_week_query_spike_and_floor_enforcement(tmp_path: Path) -> None:
     db = WatchdogDB(tmp_path / "watchdog.db")
     try:
+        db.update_settings({"learning_mode_hours": 0})
         mac = "aa:bb:cc:dd:ee:10"
         ip = "192.168.1.50"
         db.upsert_device(mac, ip, "workstation", "TestVendor")

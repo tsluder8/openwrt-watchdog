@@ -30,6 +30,10 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "router_health_sustained_samples": 2,
     "weak_wifi_signal_dbm": -75,
     "weak_wifi_sustained_samples": 3,
+    "learning_mode_hours": 24,
+    "alert_rollup_window_hours": 24,
+    "alert_auto_expire_hours": 24,
+    "doh_canary_alerts_enabled": True,
     "webhook_url": "",
     "webhook_format": "",
     "notify_level": "all",
@@ -86,6 +90,8 @@ def _is_device_online(
 
 WIREGUARD_RAW_RETENTION_DAYS = 7
 WIREGUARD_DAILY_RETENTION_DAYS = 90
+DEFAULT_ALERT_ROLLUP_WINDOW_HOURS = 24
+DEFAULT_ALERT_ROLLUP_WINDOW_MINUTES = DEFAULT_ALERT_ROLLUP_WINDOW_HOURS * 60
 WIFI_SIGNAL_MIN_INTERVAL_SECONDS = 300
 WIFI_SIGNAL_CHANGE_THRESHOLD_DBM = 3
 WIFI_ROAM_FALLBACK_WINDOW_SECONDS = 1800
@@ -417,6 +423,7 @@ class WatchdogDB:
             self._conn.execute("PRAGMA temp_store=MEMORY;")
             self._conn.executescript(SCHEMA_SQL)
             self._run_migrations()
+            self._ensure_installed_at()
         self.query_baselines = QuerySpikeBaselineStore(self)
 
     def _run_migrations(self) -> None:
@@ -450,6 +457,172 @@ class WatchdogDB:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
         self._conn.execute(
             "UPDATE alerts SET last_seen_at = created_at WHERE last_seen_at = ''"
+        )
+
+    def _ensure_installed_at(self) -> None:
+        """Persist ``installed_at`` in ``app_settings`` once on DB initialization.
+
+        Brand-new databases (no devices and no dns_queries yet) record ``now`` so
+        first-run learning mode warms up quietly. Upgrading existing databases
+        infers ``installed_at`` from the earliest ``devices.first_seen`` or
+        ``dns_queries.timestamp`` (or marks learning elapsed if timestamps cannot
+        be parsed) so established deployments are not unexpectedly muted.
+        """
+        existing = self._conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = 'installed_at'"
+        ).fetchone()
+        if existing is not None:
+            try:
+                parsed = json.loads(existing["value_json"])
+                if isinstance(parsed, str) and _parse_iso_dt(parsed) is not None:
+                    return
+            except json.JSONDecodeError:
+                pass
+
+        now = utc_now()
+        now_iso = now.isoformat()
+        candidates: list[datetime] = []
+        has_existing_data = False
+        for count_sql, min_sql in (
+            (
+                "SELECT 1 FROM devices LIMIT 1",
+                "SELECT MIN(first_seen) AS ts FROM devices WHERE first_seen != ''",
+            ),
+            (
+                "SELECT 1 FROM dns_queries LIMIT 1",
+                "SELECT MIN(timestamp) AS ts FROM dns_queries WHERE timestamp != ''",
+            ),
+        ):
+            if self._conn.execute(count_sql).fetchone() is not None:
+                has_existing_data = True
+                row = self._conn.execute(min_sql).fetchone()
+                if row and row["ts"]:
+                    dt = _parse_iso_dt(str(row["ts"]))
+                    if dt is not None:
+                        candidates.append(
+                            dt.astimezone(timezone.utc).replace(microsecond=0)
+                        )
+
+        if candidates:
+            installed_iso = min(candidates).isoformat()
+        elif has_existing_data:
+            fallback_hours = int(DEFAULT_APP_SETTINGS["learning_mode_hours"]) + 1
+            installed_iso = (now - timedelta(hours=fallback_hours)).isoformat()
+        else:
+            installed_iso = now_iso
+
+        self._conn.execute(
+            """
+            INSERT INTO app_settings (key, value_json, updated_at)
+            VALUES ('installed_at', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                updated_at = excluded.updated_at
+            """,
+            (json.dumps(installed_iso), now_iso),
+        )
+
+    def get_installed_at(self) -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = 'installed_at'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    val = json.loads(row["value_json"])
+                    if isinstance(val, str) and _parse_iso_dt(val) is not None:
+                        return val
+                except json.JSONDecodeError:
+                    pass
+            self._ensure_installed_at()
+            row = self._conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = 'installed_at'"
+            ).fetchone()
+            if row is not None:
+                try:
+                    val = json.loads(row["value_json"])
+                    if isinstance(val, str):
+                        return val
+                except json.JSONDecodeError:
+                    pass
+            return utc_now_iso()
+
+    def set_installed_at(self, ts_iso: str) -> str:
+        dt = _parse_iso_dt(ts_iso)
+        if dt is None:
+            raise ValueError(f"Invalid ISO timestamp for installed_at: {ts_iso}")
+        norm = dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+        now_iso = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES ('installed_at', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (json.dumps(norm), now_iso),
+            )
+        return norm
+
+    def get_learning_mode_status(
+        self,
+        *,
+        now: datetime | str | None = None,
+        settings: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        cfg = settings if settings is not None else self.get_settings()
+        try:
+            hours = max(
+                0,
+                int(
+                    cfg.get(
+                        "learning_mode_hours",
+                        DEFAULT_APP_SETTINGS["learning_mode_hours"],
+                    )
+                ),
+            )
+        except (TypeError, ValueError):
+            hours = int(DEFAULT_APP_SETTINGS["learning_mode_hours"])
+        installed_at = self.get_installed_at()
+        installed_dt = _parse_iso_dt(installed_at)
+        if hours <= 0 or installed_dt is None:
+            return {
+                "learning_mode_active": False,
+                "learning_mode_until": None,
+                "installed_at": installed_at,
+                "learning_mode_hours": hours,
+            }
+        until_dt = (
+            (installed_dt + timedelta(hours=hours))
+            .astimezone(timezone.utc)
+            .replace(microsecond=0)
+        )
+        if isinstance(now, datetime):
+            now_dt = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+        elif isinstance(now, str):
+            now_dt = _parse_iso_dt(now) or utc_now()
+        else:
+            now_dt = utc_now()
+        active = now_dt < until_dt
+        return {
+            "learning_mode_active": active,
+            "learning_mode_until": until_dt.isoformat() if active else None,
+            "installed_at": installed_at,
+            "learning_mode_hours": hours,
+        }
+
+    def is_learning_mode_active(
+        self,
+        *,
+        now: datetime | str | None = None,
+        settings: dict[str, Any] | None = None,
+    ) -> bool:
+        return bool(
+            self.get_learning_mode_status(now=now, settings=settings)[
+                "learning_mode_active"
+            ]
         )
 
     def close(self) -> None:
@@ -1241,6 +1414,20 @@ class WatchdogDB:
             return False
 
     # --- Alerts (with Roll-up) ---
+    def _configured_rollup_window_minutes(self) -> int:
+        """Read configured ``alert_rollup_window_hours`` while holding ``self._lock``."""
+        row = self._conn.execute(
+            "SELECT value_json FROM app_settings WHERE key = 'alert_rollup_window_hours'"
+        ).fetchone()
+        if row is not None:
+            try:
+                hours = int(json.loads(row["value_json"]))
+                if hours >= 1:
+                    return hours * 60
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+        return DEFAULT_ALERT_ROLLUP_WINDOW_MINUTES
+
     def create_or_rollup_alert(
         self,
         *,
@@ -1252,7 +1439,8 @@ class WatchdogDB:
         client_ip: str | None = None,
         evidence: dict[str, Any] | None = None,
         created_at: str | None = None,
-        rollup_window_minutes: int = 30,
+        rollup_window_minutes: int | None = None,
+        window_minutes: int | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """Creates a new alert or rolls up into an existing open alert within the window.
         Returns (alert_dict, is_new).
@@ -1262,10 +1450,17 @@ class WatchdogDB:
             dt = datetime.fromisoformat(ts)
         except ValueError:
             dt = utc_now()
-        window_since = (dt - timedelta(minutes=rollup_window_minutes)).isoformat()
         evidence_str = json.dumps(evidence or {}, sort_keys=True)
 
         with self._lock:
+            if rollup_window_minutes is not None:
+                eff_window_minutes = max(0, int(rollup_window_minutes))
+            elif window_minutes is not None:
+                eff_window_minutes = max(0, int(window_minutes))
+            else:
+                eff_window_minutes = self._configured_rollup_window_minutes()
+            window_since = (dt - timedelta(minutes=eff_window_minutes)).isoformat()
+
             if client_mac:
                 existing = self._conn.execute(
                     """
@@ -1413,7 +1608,9 @@ class WatchdogDB:
         client_mac: str | None = None,
         client_ip: str | None = None,
         since_iso: str | None = None,
+        time_column: str = "created_at",
     ) -> dict[str, Any] | None:
+        col = "last_seen_at" if time_column == "last_seen_at" else "created_at"
         clauses = ["rule_id = ?"]
         params: list[Any] = [rule_id]
         if client_mac:
@@ -1423,12 +1620,12 @@ class WatchdogDB:
             clauses.append("client_ip = ?")
             params.append(client_ip)
         if since_iso:
-            clauses.append("created_at >= ?")
+            clauses.append(f"{col} >= ?")
             params.append(since_iso)
         where = " AND ".join(clauses)
         with self._lock:
             row = self._conn.execute(
-                f"SELECT * FROM alerts WHERE {where} ORDER BY created_at DESC, id DESC LIMIT 1",
+                f"SELECT * FROM alerts WHERE {where} ORDER BY {col} DESC, id DESC LIMIT 1",
                 params,
             ).fetchone()
             return self._hydrate_alert(row) if row else None
@@ -4585,6 +4782,8 @@ class WatchdogDB:
                 continue
             if isinstance(DEFAULT_APP_SETTINGS[key], dict) and not isinstance(val, dict):
                 continue
+            if isinstance(DEFAULT_APP_SETTINGS[key], bool):
+                val = bool(val)
             merged[key] = val
         return merged
 
@@ -4735,6 +4934,58 @@ class WatchdogDB:
                 continue
         return total
 
+    def auto_expire_stale_alerts(
+        self,
+        *,
+        max_age_hours: int | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Auto-acknowledge open ``normal`` and ``worth_a_look`` alerts older than ``max_age_hours``.
+
+        Leaves ``suspicious`` alerts open for explicit review. ``max_age_hours <= 0`` disables expiry.
+        """
+        if max_age_hours is None:
+            cfg = self.get_settings()
+            try:
+                hours = max(
+                    0,
+                    int(
+                        cfg.get(
+                            "alert_auto_expire_hours",
+                            DEFAULT_APP_SETTINGS["alert_auto_expire_hours"],
+                        )
+                    ),
+                )
+            except (TypeError, ValueError):
+                hours = int(DEFAULT_APP_SETTINGS["alert_auto_expire_hours"])
+        else:
+            hours = max(0, int(max_age_hours))
+
+        if hours <= 0:
+            return 0
+
+        now_dt = now if now is not None else utc_now()
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        cutoff = (now_dt - timedelta(hours=hours)).replace(microsecond=0).isoformat()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE alerts
+                SET status = 'acknowledged'
+                WHERE status = 'open'
+                  AND severity IN ('normal', 'worth_a_look')
+                  AND last_seen_at < ?
+                """,
+                (cutoff,),
+            )
+            expired = cur.rowcount
+        if expired > 0:
+            logger.info(
+                "Auto-expired %d stale open alerts older than %dh", expired, hours
+            )
+        return expired
+
     def prune_old_records(
         self,
         retention_days: int,
@@ -4745,6 +4996,7 @@ class WatchdogDB:
         if retention_days <= 0:
             return 0
         now = utc_now()
+        self.auto_expire_stale_alerts(now=now)
         cutoff = (now - timedelta(days=retention_days)).isoformat()
         wg_raw_cutoff = (now - timedelta(days=max(1, wg_raw_retention_days))).isoformat()
         wg_daily_days = max(retention_days, max(30, wg_daily_retention_days))
