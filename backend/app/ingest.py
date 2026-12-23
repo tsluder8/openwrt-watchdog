@@ -20,7 +20,12 @@ from app.rules import (
     evaluate_weak_wifi_signals,
     evaluate_wifi_event,
 )
-from app.security import IPNetwork, is_ip_allowed
+from app.security import (
+    DEFAULT_SYSLOG_MAX_PER_SEC,
+    IPNetwork,
+    SyslogRateLimiter,
+    is_ip_allowed,
+)
 
 if TYPE_CHECKING:
     from app.cache import SingleFlightTTLCache
@@ -1944,21 +1949,42 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
         syslog_tz: str = "",
         sse_hub: SSEHub | None = None,
         read_cache: SingleFlightTTLCache | None = None,
+        require_allowlist: bool = False,
+        max_per_sec: int = DEFAULT_SYSLOG_MAX_PER_SEC,
     ) -> None:
         self.db = db
         self.webhook_url = webhook_url
         self.webhook_format = webhook_format
         self.allowed_networks = tuple(allowed_networks)
+        self.require_allowlist = require_allowlist
         self.queue = queue
         self.stats = stats
         self.syslog_tz = syslog_tz
         self.sse_hub = sse_hub
         self.read_cache = read_cache
+        self._rate_limiter = SyslogRateLimiter(max_per_sec=max_per_sec)
         self._dropped_count = 0
+        self._rate_limited_count = 0
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        if self.allowed_networks and not is_ip_allowed(addr[0], self.allowed_networks):
-            logger.debug("Dropped unauthorized syslog UDP datagram from %s", addr[0])
+        source_ip = addr[0] if addr else ""
+        if (self.allowed_networks or self.require_allowlist) and not is_ip_allowed(
+            source_ip,
+            self.allowed_networks,
+            require_allowlist=self.require_allowlist,
+        ):
+            logger.debug("Dropped unauthorized syslog UDP datagram from %s", source_ip)
+            return
+        if not self._rate_limiter.allow(source_ip):
+            self._rate_limited_count += 1
+            if self.stats is not None:
+                self.stats.record_dropped(1)
+            if self._rate_limited_count == 1 or self._rate_limited_count % 100 == 0:
+                logger.warning(
+                    "Syslog UDP rate limit exceeded for %s; dropped %d datagrams",
+                    source_ip,
+                    self._rate_limited_count,
+                )
             return
         try:
             text = data[:MAX_SYSLOG_DATAGRAM_BYTES].decode("utf-8", errors="replace")

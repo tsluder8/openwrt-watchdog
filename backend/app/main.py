@@ -361,6 +361,7 @@ def create_ingest_app(
             allowed_networks=allowed_networks,
             require_token=True,
             allow_unauthenticated=cfg.allow_unauthenticated_ingest,
+            require_allowlist=cfg.require_ingest_allowlist,
         )
 
     @ingest_app.get("/api/health")
@@ -415,12 +416,13 @@ def create_ingest_app(
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or Settings.from_env()
     allowed_networks = parse_allowed_networks(cfg.allowed_ingest_ips)
+    trusted_proxy_networks = parse_allowed_networks(cfg.trusted_proxies)
     db = WatchdogDB(cfg.db_path)
     explain_nonces = ExplainNonceStore()
     collector_stats = CollectorStats()
     collector_stats.seed_from_db(db)
     admin_sessions = AdminSessionStore()
-    login_limiter = LoginRateLimiter()
+    login_limiter = LoginRateLimiter(trusted_proxies=trusted_proxy_networks)
     release_checker = OpenWrtReleaseChecker(
         enabled=cfg.enable_release_check,
         cache_ttl_seconds=cfg.release_check_cache_ttl_seconds,
@@ -445,6 +447,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allowed_networks=allowed_networks,
             require_token=False,
             allow_unauthenticated=cfg.allow_unauthenticated_ingest,
+            require_allowlist=cfg.require_ingest_allowlist,
         )
 
     def _with_nonce(payload: dict[str, Any]) -> dict[str, Any]:
@@ -539,6 +542,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         syslog_tz=cfg.syslog_tz,
                         sse_hub=_app.state.sse_hub,
                         read_cache=_app.state.read_cache,
+                        require_allowlist=cfg.require_ingest_allowlist,
+                        max_per_sec=cfg.syslog_max_per_sec,
                     ),
                     local_addr=(cfg.syslog_host, cfg.syslog_port),
                 )
@@ -770,7 +775,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not cfg.admin_token:
             return {"admin_auth_enabled": False, "authenticated": True}
 
-        client_key = request.client.host if request.client else "unknown"
+        client_key = login_limiter.client_key_for_request(request)
         if login_limiter.is_limited(client_key):
             raise HTTPException(
                 status_code=429,
@@ -798,7 +803,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             path="/api",
             httponly=True,
             samesite="strict",
-            secure=is_https_request(request),
+            secure=is_https_request(request, trusted_proxies=trusted_proxy_networks),
         )
         return {"admin_auth_enabled": True, "authenticated": True}
 
@@ -820,7 +825,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             path="/api",
             httponly=True,
             samesite="strict",
-            secure=is_https_request(request),
+            secure=is_https_request(request, trusted_proxies=trusted_proxy_networks),
         )
         return {
             "admin_auth_enabled": bool(cfg.admin_token),

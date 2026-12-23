@@ -226,9 +226,10 @@ def test_flock_end_to_end_push_telemetry_skips_overlap(tmp_path: Path) -> None:
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    fake_wget = bin_dir / "wget"
-    fake_wget.write_text(
-        f"""#!/bin/sh
+    for tool_name in ("curl", "wget"):
+        fake_tool = bin_dir / tool_name
+        fake_tool.write_text(
+            f"""#!/bin/sh
 case "$*" in
   *--help*)
     echo "--tries"
@@ -241,9 +242,9 @@ read _unused < '{fifo_path}' || true
 printf '{{"ok":true}}\\n'
 exit 0
 """,
-        encoding="utf-8",
-    )
-    fake_wget.chmod(fake_wget.stat().st_mode | stat.S_IXUSR)
+            encoding="utf-8",
+        )
+        fake_tool.chmod(fake_tool.stat().st_mode | stat.S_IXUSR)
 
     env = os.environ.copy()
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
