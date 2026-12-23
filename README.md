@@ -2,9 +2,9 @@
 
 Local-first OpenWrt network health, topology, DNS, Wi-Fi, and WireGuard watchdog running in hardened rootless **Podman** on Linux — built with **Python 3.12 (FastAPI + SQLite WAL)** and **React (Vite + TypeScript + PWA)**.
 
-Instead of bolting on a heavy local LLM or slowing down your router, Watchdog pairs **true zero-impact OpenWrt telemetry** and **13 quiet-by-default deterministic rules** with a **one-click AI-agent handoff** (`openwrt-explain://`) backed by [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) so your default local coding agent or any frontier model can investigate anomalies read-only in seconds.
+Instead of bolting on a heavy local LLM or slowing down your router, Watchdog pairs **true zero-impact OpenWrt telemetry** and **13 quiet-by-default deterministic rules** with **agent-ready Markdown prompts** backed by [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) — copy/paste them into **any AI agent anywhere**, or launch your default local CLI agent in one click (`openwrt-explain://`).
 
-[Why Watchdog?](#why-watchdog) · [Screenshots](#screenshots) · [How It Works](#how-it-works) · [Run in Podman](#run-in-podman-recommended) · [Connect OpenWrt](#connect-your-openwrt-router) · [Mobile & Tailscale](#mobile--pwa-access-via-tailscale-serve) · [AI Explain & MCP](#ai-agent-investigation-local-handler--mcp) · [Local Dev](#local-development)
+[Why Watchdog?](#why-watchdog) · [Screenshots](#screenshots) · [How It Works](#how-it-works) · [Run in Podman](#run-in-podman-recommended) · [Connect OpenWrt](#connect-your-openwrt-router) · [Mobile & Tailscale](#mobile--pwa-access-via-tailscale-serve) · [AI Explain & MCP](#ai-agent-investigation-copy-anywhere-local-cli-launch--mcp) · [Local Dev](#local-development)
 
 ![OpenWrt Network Watchdog — Network-First Overview with Health Score, 24h WAN Throughput, Physical Ethernet Ports & Wi-Fi Radios](./docs/screenshots/overview-hero.png)
 
@@ -16,7 +16,7 @@ Most home-network dashboards either burn router CPU with packet inspection or dr
 
 ### 1. Built for AI Agents — Zero Local LLM Required
 - **Living Agent Context Guide ([`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md)):** Ships a structured Markdown architecture guide, complete **20-table SQLite schema**, **13-rule reference**, and copy-paste `sqlite3 -readonly` query playbook right alongside `data/watchdog.db` — and viewable directly inside the dashboard's **Agent Context** tab. Point any coding agent or frontier model straight at your network data without guessing table names, sleep-gap semantics, or rule logic.
-- **One-Click `⚡ Explain` & `⚡ Explain All` → Default Local Agent (`openwrt-explain://`):** Click **⚡ Launch in Omarchy Agent** on any alert, device profile, DNS query, filtered log slice, or grouped alert batch (**⚡ Explain All**) to mint a **5-minute one-time nonce**, isolate untrusted LAN strings inside `<untrusted_network_data>` prompt-injection boundaries, launch your default local agent (`agy`, `omarchy-agent`, `claude`, `codex`, etc.) in a terminal right inside this repo, and generate **user-confirmed OpenWrt `dnsmasq` domain-block + undo commands**.
+- **One-Click `⚡ Explain` & `⚡ Explain All` → Any AI Agent (`Copy / Download` or Local CLI Launch):** Every alert, device profile, DNS query, filtered log slice, and grouped alert batch (**⚡ Explain All**) generates a hardened Markdown investigation brief with `<untrusted_network_data>` prompt-injection boundaries and **user-confirmed OpenWrt `dnsmasq` domain-block + undo commands**. Use **Copy Markdown Prompt** or **Download `.md`** to paste directly into **any AI agent anywhere** (ChatGPT, Claude, Gemini, Cursor, Codex, mobile chat apps, etc. — zero setup), or install the optional desktop URI handler (`openwrt-explain://`) so **⚡ Launch in Omarchy Agent** mints a **5-minute one-time nonce** and launches your default local CLI agent (`agy`, `omarchy-agent`, `claude`, `codex`, or any `WATCHDOG_AGENT_CMD`) in a terminal inside this repo.
 - **Opt-In Read-Only MCP Endpoint (`/mcp`):** Disabled by default; when enabled over your private Tailscale tailnet, remote AI assistants can call **8 read-only forensic tools** protected by a dedicated bearer token (strictly rejecting browser cookies), per-IP rate limiting, and structured audit logs.
 
 ### 2. True Zero-Impact OpenWrt Collection
@@ -41,9 +41,9 @@ Most home-network dashboards either burn router CPU with packet inspection or dr
 > All screenshots below were captured against an isolated, purely synthetic demo database (RFC 1918 `192.168.1.x` LAN addresses, RFC 5737 `203.0.113.x` / `198.51.100.x` documentation IPs, and generated traffic).
 
 ### One-Click AI Explain & Batch Triage Handoff
-Click **⚡ Explain** on any alert, device, or DNS slice — or **⚡ Explain All** to triage every open alert in one prompt — with one-time `openwrt-explain://` launch nonces, `<untrusted_network_data>` prompt-injection isolation, `NETWORK_CONTEXT.md` pointers, and copyable single/batch OpenWrt `dnsmasq` block commands.
+Click **⚡ Explain** on any alert, device, or DNS slice — or **⚡ Explain All** to triage every open alert in one prompt. Copy or download the hardened Markdown prompt to paste into **any AI agent anywhere**, or launch your default local CLI agent in one click (`openwrt-explain://` one-time nonce) with `<untrusted_network_data>` prompt-injection isolation, `NETWORK_CONTEXT.md` pointers, and copyable single/batch OpenWrt `dnsmasq` block commands.
 
-![One-Click AI Explain All Modal with Launch in Omarchy Agent, Batch dnsmasq Block Commands, and Untrusted Telemetry Isolation](./docs/screenshots/explain-modal.png)
+![One-Click AI Explain All Modal with Copy Prompt, Default Agent Launch, Batch dnsmasq Block Commands, and Untrusted Telemetry Isolation](./docs/screenshots/explain-modal.png)
 
 ### Interactive Network Topology
 Live gateway view connecting WAN (`Public` / `CGNAT` / `Double-NAT`) and WireGuard VPN peers through OpenWrt into Wi-Fi radios, physical Ethernet ports, **inferred unmanaged switches** (`lan2`), and **degraded-link alerts** (`lan3` dropped from `1000M` to `100M`).
@@ -176,30 +176,35 @@ Access Watchdog from your phone over your private Tailscale tailnet — without 
    ```
 3. **Install as a PWA & enable Native Web Push:** Open `https://<node>.<tailnet>.ts.net` on your phone, tap **Add to Home Screen**, then open **⚙ Settings → Mobile Web Push (Native PWA Alerts)** and click **Enable Push on This Device**. Watchdog auto-generates a persistent VAPID keypair (`data/.vapid_keys.json`, mode `0600`) and delivers encrypted `aes128gcm` push notifications directly to your phone with per-alert `tag` deduplication and automatic `404`/`410` cleanup.
 
-> **Tip:** If you share your tailnet, also set `WATCHDOG_ADMIN_TOKEN` so the UI requires sign-in (`HttpOnly` cookie). On mobile, **Copy Markdown Prompt** and **Download .md** work over HTTPS; **⚡ Launch in Omarchy Agent** (`openwrt-explain://`) is desktop-only.
+> **Tip:** If you share your tailnet, also set `WATCHDOG_ADMIN_TOKEN` so the UI requires sign-in (`HttpOnly` cookie). **Copy Markdown Prompt** and **Download .md** work everywhere (mobile or desktop) so you can paste into any AI app or browser chat; optional one-click local CLI launch (`openwrt-explain://`) is desktop-only.
 
 ---
 
-## AI-Agent Investigation: Local Handler & MCP
+## AI-Agent Investigation: Copy Anywhere, Local CLI Launch & MCP
 
-### 1. One-Click Desktop Agent Handoff (`openwrt-explain://`)
-Install the local URI handler once so **⚡ Launch in Omarchy Agent** works straight from any Explain or **⚡ Explain All** modal:
+Watchdog works with **any AI model or coding agent**, whether you want zero-setup copy/paste, one-click local terminal launch, or remote MCP access:
+
+### 1. Copy / Download Prompt — Works With Any Agent Anywhere (Zero Setup)
+Every **Explain** and **⚡ Explain All** modal includes **Copy Markdown Prompt** and **Download `.md`**. Paste the prompt directly into any AI chat, IDE, or coding agent (Claude, ChatGPT, Gemini, Cursor, Codex, etc. — on desktop or mobile). Every prompt already includes the relevant evidence wrapped in `<untrusted_network_data>` tags, pointers to [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md), and user-confirmed OpenWrt `dnsmasq` block/undo commands.
+
+### 2. Optional One-Click Default Local Agent Launch (`openwrt-explain://`)
+On Linux desktops, install the optional URI handler once so the **⚡ Launch in Omarchy Agent** button automatically opens your default local CLI agent (`WATCHDOG_AGENT_CMD` — works with `claude`, `codex`, `agy`, `omarchy-agent`, or any terminal coding agent) straight from any Explain or **⚡ Explain All** modal:
 
 ```bash
 ./scripts/omarchy-explain-handler.sh --install
 ```
 
 **How the hardened handoff works:**
-1. Clicking **⚡ Launch in Omarchy Agent** mints a **5-minute one-time launch nonce** embedded in `openwrt-explain://investigate?type=...&id=...&nonce=...`.
+1. Clicking the launch button mints a **5-minute one-time launch nonce** embedded in `openwrt-explain://investigate?type=...&id=...&nonce=...`.
 2. [`scripts/omarchy-explain-handler.sh`](./scripts/omarchy-explain-handler.sh) validates URI parameters, enforces loopback-only `WATCHDOG_API_BASE_URL`, and consumes the nonce once via `POST /api/explain/consume`.
-3. The handler rewrites container paths (`/app/...`) to your local checkout, passes the sanitized prompt (with untrusted LAN telemetry isolated inside `<untrusted_network_data>` tags and [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) referenced first) to your agent in a terminal (`xdg-terminal-exec`, `ghostty`, or `alacritty`), and instructs it to inspect `data/watchdog.db` strictly via `sqlite3 -readonly` and ask for your confirmation before executing any OpenWrt `dnsmasq` block/undo command.
+3. The handler rewrites container paths (`/app/...`) to your local checkout, passes the sanitized prompt (with untrusted LAN telemetry isolated inside `<untrusted_network_data>` tags and [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) referenced first) to your configured default agent in a terminal (`xdg-terminal-exec`, `ghostty`, or `alacritty`), and instructs it to inspect `data/watchdog.db` strictly via `sqlite3 -readonly` and ask for your confirmation before executing any OpenWrt `dnsmasq` block/undo command.
 
-**Customizing your default local agent:**
-- `WATCHDOG_AGENT_CMD` — Defaults to `agy -i` (falling back to `omarchy-agent --inline --prompt` if `agy` is absent). Override for any local CLI agent (for example `WATCHDOG_AGENT_CMD="claude"` or `WATCHDOG_AGENT_CMD="codex"`).
+**Choosing your default local agent:**
+- `WATCHDOG_AGENT_CMD` — Defaults to `agy -i` (falling back to `omarchy-agent --inline --prompt` if `agy` is absent). Set it to any local CLI agent you prefer (for example `WATCHDOG_AGENT_CMD="claude"` or `WATCHDOG_AGENT_CMD="codex"`).
 - `WATCHDOG_API_BASE_URL` — Defaults to `http://127.0.0.1:8080` (must remain loopback).
 - `WATCHDOG_ADMIN_TOKEN` — Optional; set when admin authentication is enabled.
 
-### 2. Opt-In Read-Only MCP Endpoint (`/mcp`)
+### 3. Opt-In Read-Only MCP Endpoint (`/mcp`)
 For remote AI assistants without local `sqlite3` access (e.g., over your private Tailscale tailnet), Watchdog ships a **disabled-by-default**, strictly read-only MCP JSON-RPC 2.0 / Streamable HTTP endpoint at `POST /mcp`:
 
 - **Fail-closed & dedicated bearer auth:** Returns `404` unless both `WATCHDOG_ENABLE_MCP=1` and a distinct `WATCHDOG_MCP_TOKEN` are set. Rejects browser session cookies and admin/ingest tokens.
