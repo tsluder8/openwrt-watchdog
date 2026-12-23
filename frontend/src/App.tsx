@@ -844,9 +844,6 @@ export default function App() {
                 >
                   <span className={`w-1.5 h-1.5 rounded-full ${collectorDotClass}`} />
                   <span className="capitalize text-[var(--fg)]">{collectorStatus}</span>
-                  {sseState === "open" && (
-                    <span className="text-[var(--success)] font-medium">• Live</span>
-                  )}
                 </span>
               </div>
               <p className="text-xs text-[var(--muted)] truncate">
