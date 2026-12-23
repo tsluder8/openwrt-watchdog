@@ -12,6 +12,14 @@ DEFAULT_WAN_PROBE_TARGETS: tuple[str, ...] = (
     "151.101.1.69:443",
 )
 
+# ``Name=hostname`` pairs, checked over HTTPS only when service checks are enabled.
+DEFAULT_SERVICE_CHECKS: tuple[str, ...] = (
+    "Netflix=www.netflix.com",
+    "YouTube=www.youtube.com",
+    "Facebook=www.facebook.com",
+    "Instagram=www.instagram.com",
+)
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -41,6 +49,9 @@ class Settings:
     enable_wan_probe: bool = False
     wan_probe_interval_seconds: int = 60
     wan_probe_targets: tuple[str, ...] = DEFAULT_WAN_PROBE_TARGETS
+    enable_service_checks: bool = False
+    service_checks: tuple[str, ...] = DEFAULT_SERVICE_CHECKS
+    service_check_interval_seconds: int = 300
     syslog_tz: str = ""
     enable_release_check: bool = False
     release_check_cache_ttl_seconds: int = 24 * 3600
@@ -102,6 +113,16 @@ class Settings:
         ) or DEFAULT_WAN_PROBE_TARGETS
         wan_probe_interval = max(
             10, int(os.environ.get("WATCHDOG_WAN_PROBE_INTERVAL_SECONDS", "60"))
+        )
+        enable_service_checks = os.environ.get(
+            "WATCHDOG_ENABLE_SERVICE_CHECKS", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        raw_service_checks = os.environ.get("WATCHDOG_SERVICE_CHECKS", "")
+        service_checks = tuple(
+            item.strip() for item in raw_service_checks.split(",") if item.strip()
+        ) or DEFAULT_SERVICE_CHECKS
+        service_check_interval = max(
+            60, int(os.environ.get("WATCHDOG_SERVICE_CHECK_INTERVAL_SECONDS") or "300")
         )
         release_check_cache_ttl = max(
             60,
@@ -172,6 +193,9 @@ class Settings:
             enable_wan_probe=os.environ.get("WATCHDOG_ENABLE_WAN_PROBE", "1") == "1",
             wan_probe_interval_seconds=wan_probe_interval,
             wan_probe_targets=wan_probe_targets,
+            enable_service_checks=enable_service_checks,
+            service_checks=service_checks,
+            service_check_interval_seconds=service_check_interval,
             syslog_tz=os.environ.get("WATCHDOG_SYSLOG_TZ", "").strip(),
             enable_release_check=enable_release_check,
             release_check_cache_ttl_seconds=release_check_cache_ttl,

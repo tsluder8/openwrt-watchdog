@@ -557,7 +557,7 @@ class TelemetryMixin:
 
         outage_summary = self.get_wan_outage_summary(hours=24, limit=20)
         wifi_radios = self.list_wifi_radios()
-        return {
+        status = {
             "has_telemetry": latest is not None,
             "latest": latest,
             "eth_ports": eth_ports_out,
@@ -574,6 +574,16 @@ class TelemetryMixin:
             "wan_outages": outage_summary["recent"],
             "wan_outages_24h_count": outage_summary["count_24h"],
         }
+        if self.active_service_checks:
+            router_wan_down = (
+                latest is not None
+                and not telemetry_stale
+                and latest.get("wan_up") is False
+            )
+            status["service_checks"] = self.get_service_check_summary(
+                hours=24, router_wan_down=router_wan_down
+            )
+        return status
 
     def _record_wifi_roaming_locked(
         self,
@@ -1969,6 +1979,119 @@ class TelemetryMixin:
             else None,
             "targets": targets_summary,
             "recent": recent,
+        }
+
+    def insert_service_checks(self, results: Sequence[dict[str, Any]]) -> int:
+        with self._lock:
+            for r in results:
+                self._conn.execute(
+                    """
+                    INSERT INTO service_checks (
+                        timestamp, name, hostname, success, step, reason,
+                        status_code, response_ms, error
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        r["timestamp"],
+                        r["name"],
+                        r["hostname"],
+                        1 if r["success"] else 0,
+                        r["step"],
+                        r["reason"],
+                        r["status_code"],
+                        r["response_ms"],
+                        r["error"],
+                    ),
+                )
+        return len(results)
+
+    def get_service_check_summary(
+        self, hours: int = 24, *, router_wan_down: bool = False
+    ) -> dict[str, Any]:
+        """Summarize the window for the services configured now.
+
+        ``internet_down`` marks a failed latest check that a WAN outage explains.
+        WAN state is only read here.
+        """
+        services = self.active_service_checks
+        rows: dict[str, sqlite3.Row] = {}
+        internet_down: dict[str, bool] = {}
+        # An outage left open while probing is disabled never closes, so ignore it.
+        probing = 1 if self.active_wan_probe_targets else 0
+        with self._read_connection() as conn:
+            if services:
+                # With a single MAX(), SQLite takes the bare columns from that row,
+                # so they describe each service's newest check.
+                for r in conn.execute(
+                    f"""
+                    SELECT hostname, MAX(id) AS latest_id, timestamp, success, step,
+                           reason, status_code, response_ms,
+                           COUNT(*) AS samples,
+                           SUM(success != 0) AS ok_count,
+                           AVG(CASE WHEN success THEN response_ms END) AS avg_ms,
+                           (SELECT MIN(f.timestamp) FROM service_checks f
+                            WHERE f.hostname = service_checks.hostname
+                              AND f.timestamp >= ?) AS first_timestamp
+                    FROM service_checks
+                    WHERE timestamp >= ?
+                      AND hostname IN ({', '.join('?' * len(services))})
+                    GROUP BY hostname
+                    """,
+                    (
+                        *[(utc_now() - timedelta(hours=hours)).isoformat()] * 2,
+                        *(host for _, host in services),
+                    ),
+                ):
+                    rows[r["hostname"]] = r
+            for host, r in rows.items():
+                if r["success"]:
+                    continue
+                checked = _parse_iso_dt(str(r["timestamp"])) or utc_now()
+                # A check can fail shortly before the next WAN probe sweep
+                # notices the same outage.
+                noticed_by = (checked + timedelta(seconds=90)).isoformat()
+                internet_down[host] = (
+                    router_wan_down
+                    or conn.execute(
+                        """
+                        SELECT 1 FROM wan_outages
+                        WHERE (ended_at IS NULL AND ? = 1)
+                           OR (started_at <= ? AND ended_at >= ?)
+                        LIMIT 1
+                        """,
+                        (probing, noticed_by, r["timestamp"]),
+                    ).fetchone()
+                    is not None
+                )
+
+        def _describe(name: str, host: str) -> dict[str, Any]:
+            r = rows.get(host)
+            base = {"name": name, "hostname": host}
+            if r is None:
+                return {**base, "latest": None, "uptime_pct": None, "sample_count": 0}
+            return {
+                **base,
+                "latest": {
+                    "timestamp": r["timestamp"],
+                    "success": bool(r["success"]),
+                    "step": r["step"],
+                    "reason": r["reason"],
+                    "status_code": r["status_code"],
+                    "response_ms": r["response_ms"],
+                    "internet_down": internet_down.get(host, False),
+                },
+                "uptime_pct": round(r["ok_count"] / r["samples"] * 100.0, 2),
+                "sample_count": int(r["samples"]),
+                "first_timestamp": r["first_timestamp"],
+                "avg_response_ms": round(r["avg_ms"], 1)
+                if r["avg_ms"] is not None
+                else None,
+            }
+
+        return {
+            "window_hours": hours,
+            "interval_seconds": self.service_check_interval_seconds,
+            "services": [_describe(name, host) for name, host in services],
         }
 
     @staticmethod

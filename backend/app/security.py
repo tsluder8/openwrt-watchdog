@@ -521,6 +521,26 @@ def _validate_webhook_ip(
         )
 
 
+def is_public_ip(raw: str) -> bool:
+    """Return True only for a globally routable unicast address.
+
+    Applies the webhook SSRF blocks plus the remaining special-purpose ranges
+    (documentation, benchmarking, site-local, 6to4), which have no real host.
+    """
+    addr = _parse_ip(raw)
+    if addr is None:
+        return False
+    try:
+        _validate_webhook_ip(addr, allow_private=False)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and (
+        addr.is_site_local or addr.sixtofour is not None
+    ):
+        return False
+    return addr.is_global
+
+
 def validate_webhook_url(url: str, *, allow_private: bool = False) -> str:
     """Validate a webhook URL against SSRF targets and unsafe URL syntax.
 

@@ -76,7 +76,7 @@ Live gateway view connecting WAN (`Public` / `CGNAT` / `Double-NAT`) and WireGua
 | `POST /mcp` *(opt-in)* | Localhost / Tailnet | Dedicated `WATCHDOG_MCP_TOKEN` Bearer auth (cookies rejected), per-IP rate limit, audit log | 8 strictly read-only forensic MCP tools with `<untrusted_network_data>` isolation |
 | `0.0.0.0:8081/tcp` | LAN | Constant-time Bearer token (`data/.ingest_token`) + optional IP/CIDR allowlist | Dedicated router ingest API (`/api/ingest/leases`, `/api/ingest/telemetry`, `/api/ingest/syslog`, `/api/health`) |
 | `0.0.0.0:5514/udp` | LAN | Optional IP/CIDR allowlist (`WATCHDOG_ALLOWED_INGEST_IPS`) | Fire-and-forget OpenWrt `dnsmasq` (`log-queries=extra`) & `hostapd` remote syslog stream |
-| `./data/` (`0700`) | Host bind mount | `watchdog.db`, `.ingest_token`, `.vapid_keys.json` locked to `0600` | Persistent SQLite WAL storage (**20 tables**, 14d raw / 90d WG daily retention) & safe `sqlite3 -readonly` agent access |
+| `./data/` (`0700`) | Host bind mount | `watchdog.db`, `.ingest_token`, `.vapid_keys.json` locked to `0600` | Persistent SQLite WAL storage (**21 tables**, 14d raw / 90d WG daily retention) & safe `sqlite3 -readonly` agent access |
 
 ---
 
@@ -111,7 +111,7 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_USE_SYSTEMD` | `auto` | `auto`/`1` start the container via `systemd-run --user`; `0` falls back to plain `podman start`. |
 | `WATCHDOG_SYSTEMD_UNIT` | `openwrt-watchdog-container` | Transient `systemd --user` unit name used when `WATCHDOG_USE_SYSTEMD` is enabled. |
 | `WATCHDOG_ENABLE_SIMULATOR` | `0` (`1` in local dev) | Disables `POST /api/simulate` in Podman so live data cannot be polluted; set `1` to re-enable. |
-| `WATCHDOG_RETENTION_DAYS` | `14` | Days to retain raw `dns_queries`, `router_snapshots`, `wifi_events`, `wifi_roaming_events`, `wifi_signal_history`, `wan_probes`, closed `wan_outages`, and acknowledged alerts (WG daily rollups retain ≥90 days; baselines persist across pruning). |
+| `WATCHDOG_RETENTION_DAYS` | `14` | Days to retain raw `dns_queries`, `router_snapshots`, `wifi_events`, `wifi_roaming_events`, `wifi_signal_history`, `wan_probes`, `service_checks`, closed `wan_outages`, and acknowledged alerts (WG daily rollups retain ≥90 days; baselines persist across pruning). |
 | `WATCHDOG_WEBHOOK_URL` | *(empty)* | Optional `http://` or `https://` webhook for alert dispatch (redirects blocked, SSRF-validated against loopback/link-local/metadata and private ranges by default; also configurable in Settings UI). |
 | `WATCHDOG_WEBHOOK_FORMAT` | `generic` | Webhook payload format: `generic` (JSON), `ntfy`, `discord`, or `slack` (also configurable in Settings UI). |
 | `WATCHDOG_ALLOW_PRIVATE_WEBHOOKS` | `0` | Set `1` to allow webhooks resolving to RFC 1918 LAN, RFC 6598 CGNAT/Tailscale, or IPv6 ULA addresses (e.g., self-hosted LAN `ntfy`). Loopback (`127.0.0.0/8`, `::1`), link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified, multicast, and reserved ranges remain blocked. |
@@ -119,6 +119,9 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_ENABLE_WAN_PROBE` | `1` | Enables the host-side TCP connect WAN latency and discrete outage probe (`0` to disable). |
 | `WATCHDOG_WAN_PROBE_INTERVAL_SECONDS` | `60` | Interval in seconds between host-side WAN probe sweeps (minimum `10`). |
 | `WATCHDOG_WAN_PROBE_TARGETS` | `104.16.132.229:443,151.101.1.69:443` | Comma-separated `host:port` TCP targets probed from the Watchdog host (port `443` when omitted). The defaults are anycast CDN addresses on two independent networks. Avoid port `53`/`853` and public DNS resolver IPs: a router that enforces its own DNS answers or rejects those itself, so latency looks like ~1 ms and a WAN outage can go unnoticed. Watchdog logs a startup warning for port `53` or `853` but still uses the target. |
+| `WATCHDOG_ENABLE_SERVICE_CHECKS` | `0` | Set `1` to show a **Popular services** panel on Overview with the HTTPS reachability of each service. See [Popular services checks](#popular-services-checks) before enabling it. |
+| `WATCHDOG_SERVICE_CHECKS` | `Netflix=www.netflix.com,YouTube=www.youtube.com,Facebook=www.facebook.com,Instagram=www.instagram.com` | Comma-separated `Name=hostname` pairs, up to `8`, always checked on port `443`. URLs, ports, paths, and IP addresses are not accepted; invalid entries are skipped with a startup warning. |
+| `WATCHDOG_SERVICE_CHECK_INTERVAL_SECONDS` | `300` | Interval in seconds between service checks (minimum `60`). |
 | `WATCHDOG_ENABLE_RELEASE_CHECK` | `0` | Opt-in host-side OpenWrt release / EOL support check against `downloads.openwrt.org` (cached 24h in memory; zero external calls when disabled). |
 | `WATCHDOG_ENABLE_MCP` | `0` | Opt-in read-only MCP endpoint at `POST /mcp` (`1` to enable; fails closed with `404` unless a distinct `WATCHDOG_MCP_TOKEN` is also set). |
 | `WATCHDOG_MCP_TOKEN` | *(empty)* | Dedicated bearer secret for `/mcp`. Must differ from `WATCHDOG_ADMIN_TOKEN` and `WATCHDOG_INGEST_TOKEN`; cookies are rejected. |
@@ -128,6 +131,16 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_SSE_HEARTBEAT_SECONDS` | `30.0` | Keep-alive `:hb` heartbeat interval on `/api/stream` (helps prevent proxy/tailnet idle drops). |
 | `WATCHDOG_SYSLOG_TZ` | *(empty)* | Optional IANA timezone (e.g. `America/Denver`) for RFC 3164 syslog timestamps; RFC 5424 ISO timestamps always parse directly to UTC. |
 | `WATCHDOG_HTTP_PORT` / `WATCHDOG_INGEST_PORT` / `WATCHDOG_SYSLOG_PORT` | `8080` / `8081` / `5514` | Override host port mappings in `scripts/run-podman.sh`. |
+
+### Popular Services Checks
+
+With `WATCHDOG_ENABLE_SERVICE_CHECKS=1`, the Watchdog host looks up each configured service, connects over HTTPS, and sends one `HEAD /` request. The panel shows the current state, the step that failed (DNS, connection, TLS, or HTTP), the response time, and 24h reachability. Know this before enabling it:
+
+- **It contacts these companies from your public IP address** at every interval. Requests carry no cookies, credentials, or Watchdog details, redirects are not followed, and page content is not read.
+- **It adds lookups to your DNS log**, listed under the Watchdog host. They go through the normal DNS alert rules, so if your DNS answers three or more of the services with `NXDOMAIN`, the host can trigger an `nxdomain_burst` alert. Remove those services or mute the rule for that device.
+- **Reachable does not mean the app works.** Any HTTP answer below `500` counts, including "access denied". Sign-in, apps, and streaming use other servers.
+- **"Possibly blocked"** means DNS gave no address, a null address, or a non-public one. Ad blockers answer this way, but a name that does not exist can look the same. Watchdog never connects to a non-public address.
+- **It is display only.** Results never affect the health score, alerts, WAN outages, WAN uptime, or latency. The response time covers DNS, connection, TLS, and the first reply, so do not compare it with WAN latency. The 24h figure includes checks that failed because the internet connection was down.
 
 ---
 

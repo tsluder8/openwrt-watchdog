@@ -292,6 +292,35 @@ export interface WanOutage {
   targets_down: string[];
 }
 
+export interface ServiceCheckLatest {
+  timestamp: string;
+  success: boolean;
+  /** The step that failed; empty on success. */
+  step: "" | "dns" | "connect" | "tls" | "http";
+  reason: string;
+  status_code: number | null;
+  /** DNS + connect + TLS + first response, so not comparable with WAN latency. */
+  response_ms: number | null;
+  /** The check failed, but a WAN outage explains it. */
+  internet_down: boolean;
+}
+
+export interface ServiceCheck {
+  name: string;
+  hostname: string;
+  latest: ServiceCheckLatest | null;
+  uptime_pct: number | null;
+  sample_count: number;
+  first_timestamp?: string;
+  avg_response_ms?: number | null;
+}
+
+export interface ServiceCheckSummary {
+  window_hours: number;
+  interval_seconds: number;
+  services: ServiceCheck[];
+}
+
 export type OpenWrtReleaseSupportStatus = "supported" | "eol" | "unknown";
 
 export interface RouterReleaseStatus {
@@ -321,6 +350,8 @@ export interface RouterStatusPayload {
   wan_probes: WanProbeSummary;
   wan_outages?: WanOutage[];
   wan_outages_24h_count?: number;
+  /** Absent when service checks are disabled. */
+  service_checks?: ServiceCheckSummary;
   release_status?: RouterReleaseStatus;
 }
 

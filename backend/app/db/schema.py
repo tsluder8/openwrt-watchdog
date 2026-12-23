@@ -280,6 +280,19 @@ CREATE TABLE IF NOT EXISTS wan_outages (
     targets_down TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS service_checks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    name TEXT NOT NULL,
+    hostname TEXT NOT NULL,
+    success INTEGER NOT NULL DEFAULT 0,
+    step TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    status_code INTEGER,
+    response_ms REAL,
+    error TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
@@ -326,6 +339,7 @@ CREATE INDEX IF NOT EXISTS idx_wifi_signal_history_mac_ts ON wifi_signal_history
 CREATE INDEX IF NOT EXISTS idx_wan_probes_ts ON wan_probes(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wan_outages_started ON wan_outages(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_wan_outages_open ON wan_outages(ended_at);
+CREATE INDEX IF NOT EXISTS idx_service_checks_ts ON service_checks(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wg_raw_ts ON wireguard_series_raw(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wg_raw_peer_ts ON wireguard_series_raw(iface, peer_key, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wg_daily_peer_day ON wireguard_series_daily(iface, peer_key, day DESC);

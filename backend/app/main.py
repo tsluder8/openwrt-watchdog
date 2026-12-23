@@ -60,6 +60,11 @@ from app.security import (
     validate_webhook_url,
     verify_secret,
 )
+from app.service_checks import (
+    MIN_INTERVAL_SECONDS,
+    parse_service_checks,
+    run_service_check_loop,
+)
 from app.simulator import run_simulation
 from app.sse import (
     EVENT_ALERT,
@@ -429,6 +434,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"{host}:{port}"
             for host, port in _parse_probe_targets(cfg.wan_probe_targets)
         )
+    if cfg.enable_service_checks:
+        db.active_service_checks = parse_service_checks(cfg.service_checks)
+        db.service_check_interval_seconds = max(
+            MIN_INTERVAL_SECONDS, int(cfg.service_check_interval_seconds)
+        )
+        if not db.active_service_checks:
+            logger.warning(
+                "Service checks are enabled, but WATCHDOG_SERVICE_CHECKS has no "
+                "valid entry; nothing will be checked."
+            )
     explain_nonces = ExplainNonceStore()
     collector_stats = CollectorStats()
     collector_stats.seed_from_db(db)
@@ -483,6 +498,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         prune_task: asyncio.Task[None] | None = None
         syslog_worker_task: asyncio.Task[None] | None = None
         wan_probe_task: asyncio.Task[None] | None = None
+        service_check_task: asyncio.Task[None] | None = None
         ingest_server: uvicorn.Server | None = None
         ingest_task: asyncio.Task[None] | None = None
 
@@ -668,6 +684,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ", ".join(f"{h}:{p}" for h, p in probe_targets),
             )
 
+        if db.active_service_checks:
+            service_check_task = asyncio.create_task(
+                run_service_check_loop(
+                    db,
+                    db.active_service_checks,
+                    db.service_check_interval_seconds,
+                    on_saved=lambda: _app.state.sse_hub.publish(
+                        "telemetry", reason="service_checks"
+                    ),
+                )
+            )
+            logger.info(
+                "Started service checks every %ds against %s",
+                db.service_check_interval_seconds,
+                ", ".join(host for _, host in db.active_service_checks),
+            )
+
         if cfg.ingest_port > 0:
             ingest_subapp = create_ingest_app(
                 db,
@@ -699,6 +732,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wan_probe_task.cancel()
             try:
                 await wan_probe_task
+            except asyncio.CancelledError:
+                pass
+        if service_check_task is not None:
+            service_check_task.cancel()
+            try:
+                await service_check_task
             except asyncio.CancelledError:
                 pass
         if ingest_server is not None:
