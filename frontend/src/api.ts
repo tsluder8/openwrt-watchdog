@@ -544,6 +544,8 @@ export interface ExplainPayload {
   filename: string;
   uri: string;
   markdown: string;
+  severity?: string;
+  candidate_domains?: string[];
 }
 
 export interface LogFilters {

@@ -6,8 +6,21 @@ interface Props {
   onNotify: (msg: string) => void;
 }
 
+const VALID_DOMAIN_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+function buildOpenWrtBlockCmd(domain: string): string {
+  const clean = domain.trim().toLowerCase().replace(/\.+$/, "");
+  return `ssh root@192.168.1.1 "uci del_list dhcp.@dnsmasq[0].address='/${clean}/' 2>/dev/null; uci add_list dhcp.@dnsmasq[0].address='/${clean}/' && uci commit dhcp && /etc/init.d/dnsmasq restart"`;
+}
+
 export function ExplainModal({ payload, onClose, onNotify }: Props) {
   if (!payload) return null;
+
+  const candidateDomains = (payload.candidate_domains ?? []).filter((d) =>
+    VALID_DOMAIN_RE.test(d)
+  );
+  const isSuspicious = payload.severity === "suspicious";
 
   const copyPrompt = async () => {
     try {
@@ -15,6 +28,15 @@ export function ExplainModal({ payload, onClose, onNotify }: Props) {
       onNotify("Copied investigation prompt to clipboard");
     } catch {
       onNotify("Clipboard unavailable — select and copy below");
+    }
+  };
+
+  const copyBlockCmd = async (domain: string) => {
+    try {
+      await navigator.clipboard.writeText(buildOpenWrtBlockCmd(domain));
+      onNotify(`Copied OpenWrt dnsmasq block command for ${domain}`);
+    } catch {
+      onNotify("Clipboard unavailable — check prompt below");
     }
   };
 
@@ -83,6 +105,41 @@ export function ExplainModal({ payload, onClose, onNotify }: Props) {
               Download .md
             </button>
           </div>
+
+          {candidateDomains.length > 0 && (
+            <div
+              className={`rounded-lg border p-3 space-y-2 ${
+                isSuspicious
+                  ? "border-[var(--error)]/40 bg-[var(--error)]/8"
+                  : "border-[var(--border)] bg-[var(--bg)]/80"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-[var(--fg)]">
+                  {isSuspicious
+                    ? "Suspicious domain block option included"
+                    : "OpenWrt dnsmasq block option included"}
+                </span>
+                <span className="text-[11px] text-[var(--muted)]">
+                  Agent will ask for confirmation before blocking
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {candidateDomains.map((domain) => (
+                  <button
+                    key={domain}
+                    type="button"
+                    onClick={() => copyBlockCmd(domain)}
+                    title={`Copy idempotent OpenWrt dnsmasq block command for ${domain}`}
+                    className="inline-flex items-center gap-1.5 text-[11px] mono px-2 py-1 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--fg)] transition cursor-pointer"
+                  >
+                    <span>{domain}</span>
+                    <span className="text-[var(--primary)]">Copy block cmd</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="text-xs text-[var(--muted)] flex items-center gap-2">
             <span>URI:</span>
