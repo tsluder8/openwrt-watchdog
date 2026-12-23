@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**New**
+
+- **Add a device:** sign in a phone without the admin token. In a signed-in browser, open **Settings → Add a device**, scan the QR code with the phone, and confirm. For an app on the home screen, or if you cannot scan, choose **Use a code** on the sign-in page and type the short code. A code works once, for 5 minutes. Needs [sign-in](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/remote-access.md#sign-in) and an address the phone can open. See [Add a phone or another device](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/remote-access.md#add-a-phone-or-another-device).
+
 ## 0.6.0 - 2026-12-23
 
 The router can now send everything to Watchdog encrypted, so other devices on your network cannot read it. You can then close the unencrypted ports, so they cannot send forged log lines either.

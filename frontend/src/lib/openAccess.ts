@@ -7,6 +7,7 @@ export function isLocalHostname(hostname: string): boolean {
     host === "localhost" ||
     host.endsWith(".localhost") ||
     host === "::1" ||
+    host === "0.0.0.0" ||
     /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
   );
 }

@@ -153,7 +153,7 @@ Each can be changed in the [configuration](./docs/configuration.md). Building th
 |---|---|
 | [Configuration](./docs/configuration.md) | All settings, start at boot, container hardening, Popular services |
 | [Router setup](./docs/router-setup.md) | What changes on the router, undo, updates, ad blocking and encrypted DNS badges |
-| [Remote access](./docs/remote-access.md) | Phone access with Tailscale, installing the app, notifications |
+| [Remote access](./docs/remote-access.md) | Phone access with Tailscale, adding a phone with a QR code, installing the app, notifications |
 | [Setup guide for AI agents](./docs/agent-setup.md) | Guided install and troubleshooting, with errors and fixes |
 | [AI agents](./docs/ai-agents.md) | Explain prompts, one-click launch, MCP |
 | [Network context](./NETWORK_CONTEXT.md) | Database tables, alert rules, sample queries |

@@ -41,6 +41,12 @@ from app.ingest import (
 from app.ingest_http import ingest_router
 from app.log_batches import MAX_ENTRIES, TooManyEntriesError, ingest_log_batch
 from app.mcp import create_mcp_router, is_mcp_enabled
+from app.pairing import (
+    InvalidPairingCode,
+    PairingCodeStore,
+    TooManyPairingAttempts,
+    phone_addresses,
+)
 from app.rules import (
     RULE_CATEGORIES,
     VALID_NOTIFY_CATEGORIES,
@@ -295,6 +301,11 @@ class ExplainConsumePayload(BaseModel):
 
 class AdminLoginPayload(BaseModel):
     token: str = Field(..., min_length=1, max_length=512)
+    stay_signed_in: bool = False
+
+
+class PairingRedeemPayload(BaseModel):
+    code: str = Field(..., min_length=1, max_length=64)
     stay_signed_in: bool = False
 
 
@@ -562,6 +573,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     collector_stats.seed_from_db(db)
     admin_sessions = AdminSessionStore(db=db, admin_token=cfg.admin_token)
     login_limiter = LoginRateLimiter(trusted_proxies=trusted_proxy_networks)
+    pairing_codes = PairingCodeStore(admin_sessions)
     release_checker = OpenWrtReleaseChecker(
         enabled=cfg.enable_release_check,
         cache_ttl_seconds=cfg.release_check_cache_ttl_seconds,
@@ -585,6 +597,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         enforce_admin_access(
             request, admin_token=cfg.admin_token, session_store=admin_sessions
         )
+
+    def _guard_browser_session(request: Request) -> str:
+        """Return the session ID of a signed-in browser. Refuses API clients.
+
+        A device code ends with the session that made it. A bearer token has no
+        session, and whoever holds it can sign in without a code.
+        """
+        _guard_admin(request)
+        if not cfg.admin_token:
+            raise HTTPException(
+                status_code=403,
+                detail="Adding a device is only possible when sign-in is on.",
+            )
+        if extract_auth_token(request):
+            raise HTTPException(
+                status_code=403,
+                detail="Adding a device needs a signed-in browser, not an API token.",
+            )
+        return request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
 
     def _set_session_cookie(
         request: Request, response: Response, session_id: str, max_age: int
@@ -1078,6 +1109,83 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "admin_auth_enabled": bool(cfg.admin_token),
             "authenticated": not bool(cfg.admin_token),
         }
+
+    @app.get("/api/auth/pairing")
+    def pairing_options(
+        response: Response, _session_id: str = Depends(_guard_browser_session)
+    ) -> dict[str, list[str]]:
+        response.headers["Cache-Control"] = "no-store"
+        return {"addresses": phone_addresses(cfg.cors_origins)}
+
+    @app.post("/api/auth/pairing")
+    def pairing_create(
+        response: Response, session_id: str = Depends(_guard_browser_session)
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        code_id, code, expires_in = pairing_codes.create(session_id)
+        return {"id": code_id, "code": code, "expires_in": expires_in}
+
+    @app.post("/api/auth/pairing/redeem")
+    def pairing_redeem(
+        body: PairingRedeemPayload, request: Request, response: Response
+    ) -> dict[str, bool]:
+        response.headers["Cache-Control"] = "no-store"
+        enforce_csrf_protection(request, allowed_origins=cfg.cors_origins)
+        if not request.headers.get("x-requested-with", "").strip():
+            raise HTTPException(
+                status_code=403,
+                detail="Missing X-Requested-With header for sign-in request",
+            )
+        if not cfg.admin_token:
+            return {"admin_auth_enabled": False, "authenticated": True}
+        # Never replace a working sign-in, whoever sent the link.
+        if admin_sessions.is_active(
+            request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
+        ):
+            raise HTTPException(
+                status_code=409, detail="This browser is already signed in."
+            )
+        try:
+            session_id, max_age = pairing_codes.redeem(
+                body.code,
+                client=login_limiter.client_key_for_request(request),
+                persistent=body.stay_signed_in,
+            )
+        except TooManyPairingAttempts:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many wrong codes. Make a new code on the signed-in device.",
+            ) from None
+        except InvalidPairingCode:
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "This code does not work. It may be mistyped, expired, or "
+                    "already used."
+                ),
+            ) from None
+        _set_session_cookie(request, response, session_id, max_age)
+        return {"admin_auth_enabled": True, "authenticated": True}
+
+    @app.get("/api/auth/pairing/{code_id}")
+    def pairing_status(
+        code_id: str,
+        response: Response,
+        session_id: str = Depends(_guard_browser_session),
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        state, expires_in = pairing_codes.status(code_id, session_id)
+        return {"state": state, "expires_in": expires_in}
+
+    @app.delete("/api/auth/pairing/{code_id}")
+    def pairing_cancel(
+        code_id: str,
+        response: Response,
+        session_id: str = Depends(_guard_browser_session),
+    ) -> dict[str, bool]:
+        response.headers["Cache-Control"] = "no-store"
+        pairing_codes.cancel(code_id, session_id)
+        return {"cancelled": True}
 
     @app.get("/api/stream", dependencies=[Depends(_guard_admin)])
     async def event_stream(request: Request) -> StreamingResponse:

@@ -20,6 +20,7 @@ import {
   type WebPushEnvironment,
 } from "../lib/webpush";
 import { savePushMarker } from "../lib/pushRenewal";
+import { AddDevice } from "./AddDevice";
 import { SignOutEverywhere } from "./SignOutEverywhere";
 
 interface Props {
@@ -980,10 +981,13 @@ export function SettingsModal({
             </>
           )}
           {!loading && (
-            <SignOutEverywhere
-              adminAuthEnabled={adminAuthEnabled}
-              onSignedOut={onSignedOutEverywhere}
-            />
+            <>
+              <AddDevice adminAuthEnabled={adminAuthEnabled} />
+              <SignOutEverywhere
+                adminAuthEnabled={adminAuthEnabled}
+                onSignedOut={onSignedOutEverywhere}
+              />
+            </>
           )}
         </div>
 
