@@ -42,7 +42,7 @@ Known LAN devices keyed by normalized lowercase MAC address (`aa:bb:cc:dd:ee:ff`
 | Column | Type | Description |
 |---|---|---|
 | `mac` | TEXT PK | Normalized MAC address |
-| `ip` | TEXT | Most recently seen IPv4 address (or empty if released/IPv6-only) |
+| `ip` | TEXT | Primary IPv4 address for display: the leased one while the lease is valid (or empty if released/IPv6-only). See `device_addresses` for all of them |
 | `hostname` | TEXT | DHCP / `odhcpd` hostname (or empty) |
 | `custom_name` | TEXT | Optional user-assigned friendly name |
 | `vendor` | TEXT | OUI vendor (`oui_data.py`) or `Randomized / Private MAC` |
@@ -52,13 +52,27 @@ Known LAN devices keyed by normalized lowercase MAC address (`aa:bb:cc:dd:ee:ff`
 | `first_seen` / `last_seen` | TEXT | ISO-8601 UTC timestamps |
 | `trusted` | INTEGER | `0` = unverified, `1` = trusted |
 | `lease_expires_at` | TEXT | ISO-8601 UTC DHCP lease expiry, `infinite`, or empty |
-| `ipv6` | TEXT | Most recently observed IPv6 address (prefers global/ULA over `fe80::`) |
+| `ipv6` | TEXT | One current IPv6 address for display (prefers global/ULA over `fe80::`). Devices use many at once; never match on this column alone, use `device_addresses` |
 | `wifi_iface` | TEXT | Associated OpenWrt wireless interface (e.g., `phy0-ap0`, `wlan0`) |
 | `wifi_ssid` | TEXT | Connected Wi-Fi SSID |
 | `wifi_signal` | INTEGER | Latest Wi-Fi signal strength in dBm (nullable) |
 | `wired_port` | TEXT | Physical wired bridge port learned passively from `bridge fdb show` / `brctl showmacs` (e.g., `lan1`, `lan2`, `eth0`); empty when associated via Wi-Fi or unobserved. API responses (`/api/devices`, `/api/devices/{mac}`) also compute `wired_port_device_count` and `wired_port_is_switch` (`true` when > 1 known non-Wi-Fi MAC shares one physical wired port, indicating an unmanaged switch) |
 | `last_neighbor_at` | TEXT | ISO-8601 UTC timestamp when last seen in ARP/NDP (`ip neigh`) |
 | `discovery_source` | TEXT | Primary discovery source (`dhcp`, `arp`, `ndp`, `odhcpd`, `wifi`) |
+
+### `device_addresses`
+Every IPv4/IPv6 address a device has been seen using, from DHCP leases, `ip neigh`, and `odhcpd` (pruned by `WATCHDOG_RETENTION_DAYS`). Used to resolve `client_ip` to `client_mac` at ingest, because devices hold several addresses at once and rotate IPv6 privacy addresses.
+| Column | Type | Description |
+|---|---|---|
+| `address` | TEXT PK | Address in canonical form (lowercase, compressed IPv6) |
+| `mac` | TEXT | Device holding the address |
+| `first_seen` / `last_seen` | TEXT | ISO-8601 UTC; `first_seen` restarts when the address moves to another device |
+| `backfilled` | INTEGER | `1` once activity logged before the address was learned has been handled |
+
+- When an address is first learned, unattributed `dns_queries`, `device_domains`, and `alerts` under it move to the device (IPv4: last 24 hours only, since DHCP reuses addresses). Open alerts the device's own mute rules cover are acknowledged. If the history moved is over an hour old, the device's query baseline is rebuilt.
+- An address that moves to another device takes no history with it. A `STALE` neighbor entry cannot take an address its current holder used in the last 15 minutes.
+- IPv4 addresses not seen for 24 hours stop resolving through this table (`devices.ip` still applies).
+- The router's own lookups (`127.0.0.1`, `::1`) stay unattributed.
 
 ### `device_events`
 Lifecycle & presence history (`joined`, `ip_changed`, `ip_released`, `hostname_changed`).
@@ -77,7 +91,7 @@ Parsed `dnsmasq` transactions (`log-queries=extra` attributes `client_ip`/`clien
 | `id` | INTEGER PK | Auto-increment ID |
 | `timestamp` | TEXT | ISO-8601 UTC timestamp |
 | `query_id` | TEXT | `dnsmasq` transaction ID (`log-queries=extra`) |
-| `client_ip` / `client_mac` | TEXT | Source LAN IP and resolved MAC |
+| `client_ip` / `client_mac` | TEXT | Source LAN IP and MAC resolved through `device_addresses` (NULL if unknown) |
 | `query_type` | TEXT | DNS record type (`A`, `AAAA`, `HTTPS`, `TXT`, `SRV`, etc.) |
 | `domain` | TEXT | Lowercased FQDN |
 | `action` | TEXT | `query`, `forwarded`, `cached`, `reply`, `blocked` |

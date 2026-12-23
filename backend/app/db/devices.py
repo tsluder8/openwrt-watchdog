@@ -2,11 +2,32 @@
 
 from __future__ import annotations
 
+import ipaddress
+import json
 import sqlite3
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
 from app.db.schema import _parse_iso_dt, utc_now, utc_now_iso
+
+# A weak claim (e.g. a STALE neighbor entry) cannot take an address from another
+# device that was seen holding it this recently.
+ADDRESS_HOLD_MINUTES = 15
+# DHCP reuses IPv4 addresses, so older sightings and history prove little. IPv6
+# addresses are effectively unique to one device and have no such limit.
+IPV4_ADDRESS_MAX_AGE_HOURS = 24
+ADDRESS_BACKFILL_BATCH = 20_000
+# Backfilling more history than this shifts the device's normal query volume.
+BASELINE_REBUILD_AGE_MINUTES = 60
+
+
+def normalize_address(address: str | None) -> str:
+    """Return the canonical text form of an IP address, or ``""`` if invalid."""
+    try:
+        return str(ipaddress.ip_address((address or "").split("%", 1)[0].strip()))
+    except ValueError:
+        return ""
 
 
 def _is_device_online(
@@ -68,6 +89,44 @@ class DevicesMixin:
         ipv6: str | None = None,
         discovery_source: str | None = None,
         last_neighbor_at: str | None = None,
+        address_confirmed: bool = True,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert or update a device and remember its addresses.
+
+        Pass ``address_confirmed=False`` when the address evidence may be outdated.
+        """
+        result = self._upsert_device_row(
+            mac,
+            ip,
+            hostname,
+            vendor,
+            category=category,
+            seen_at=seen_at,
+            lease_expires_at=lease_expires_at,
+            ipv6=ipv6,
+            discovery_source=discovery_source,
+            last_neighbor_at=last_neighbor_at,
+        )
+        self.record_device_addresses(
+            mac,
+            [(ip or "", address_confirmed), (ipv6 or "", address_confirmed)],
+            seen_at=seen_at,
+        )
+        return result
+
+    def _upsert_device_row(
+        self,
+        mac: str,
+        ip: str,
+        hostname: str,
+        vendor: str,
+        *,
+        category: str,
+        seen_at: str | None,
+        lease_expires_at: str | None,
+        ipv6: str | None,
+        discovery_source: str | None,
+        last_neighbor_at: str | None,
     ) -> tuple[dict[str, Any], bool]:
         mac_norm = mac.strip().lower()
         ts = seen_at or utc_now_iso()
@@ -189,13 +248,225 @@ class DevicesMixin:
     def resolve_mac_for_ip(self, ip: str) -> str | None:
         if not ip:
             return None
-        clean = ip.strip()
+        clean = normalize_address(ip) or ip.strip()
+        min_last_seen = (
+            ""
+            if ":" in clean
+            else (utc_now() - timedelta(hours=IPV4_ADDRESS_MAX_AGE_HOURS)).isoformat()
+        )
         with self._read_connection() as conn:
+            row = conn.execute(
+                "SELECT mac FROM device_addresses WHERE address = ? AND last_seen >= ?",
+                (clean, min_last_seen),
+            ).fetchone()
+            if row:
+                return str(row["mac"])
             row = conn.execute(
                 "SELECT mac FROM devices WHERE ip = ? OR ipv6 = ? ORDER BY last_seen DESC LIMIT 1",
                 (clean, clean),
             ).fetchone()
             return str(row["mac"]) if row else None
+
+    def choose_primary_address(
+        self,
+        device: dict[str, Any] | None,
+        field: str,
+        candidates: list[tuple[str, bool]],
+        *,
+        now: datetime,
+    ) -> str:
+        """Pick the ``ip`` or ``ipv6`` to display from a device's current addresses.
+
+        Keeps the stored one while it is still valid, so a device with several
+        addresses does not appear to change address on every sync.
+        """
+        current = str((device or {}).get(field) or "")
+        if current and field == "ip":
+            lease = str((device or {}).get("lease_expires_at") or "")
+            lease_dt = _parse_iso_dt(lease)
+            if lease == "infinite" or (lease_dt is not None and lease_dt > now):
+                return current
+
+        def rank(item: tuple[str, bool]) -> tuple[bool, bool, bool]:
+            address, confirmed = item
+            parsed = ipaddress.ip_address(address)
+            # is_private excludes the carrier-grade NAT range that Tailscale uses.
+            local = parsed.version == 6 or parsed.is_private
+            return (not parsed.is_link_local and local, confirmed, address == current)
+
+        return max(candidates, key=rank)[0] if candidates else ""
+
+    def record_device_addresses(
+        self,
+        mac: str,
+        addresses: Iterable[tuple[str, bool]],
+        *,
+        seen_at: str | None = None,
+    ) -> list[str]:
+        """Remember ``(address, confirmed)`` sightings and return those ``mac`` holds.
+
+        A device has many addresses at once, notably rotating IPv6 privacy ones.
+        The first time an address is learned, activity already logged under the
+        bare address is handed to the device.
+        """
+        mac_norm = mac.strip().lower()
+        ts = seen_at or utc_now_iso()
+        ts_dt = _parse_iso_dt(ts) or utc_now()
+        hold_since = (ts_dt - timedelta(minutes=ADDRESS_HOLD_MINUTES)).isoformat()
+        held: list[str] = []
+        to_backfill: list[str] = []
+        with self._lock:
+            for raw, confirmed in addresses:
+                address = normalize_address(raw)
+                if not address or address in held:
+                    continue
+                row = self._conn.execute(
+                    "SELECT mac, last_seen, backfilled FROM device_addresses WHERE address = ?",
+                    (address,),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO device_addresses (address, mac, first_seen, last_seen)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (address, mac_norm, ts, ts),
+                    )
+                    to_backfill.append(address)
+                elif row["mac"] == mac_norm:
+                    self._conn.execute(
+                        "UPDATE device_addresses SET last_seen = MAX(last_seen, ?) WHERE address = ?",
+                        (ts, address),
+                    )
+                    if not row["backfilled"]:
+                        to_backfill.append(address)
+                elif confirmed or str(row["last_seen"]) < hold_since:
+                    # Unattributed history could belong to either holder: leave it.
+                    self._conn.execute(
+                        """
+                        UPDATE device_addresses
+                        SET mac = ?, first_seen = ?, last_seen = ?, backfilled = 1
+                        WHERE address = ?
+                        """,
+                        (mac_norm, ts, ts, address),
+                    )
+                else:
+                    continue
+                held.append(address)
+        for address in to_backfill:
+            self._backfill_address(mac_norm, address)
+        return held
+
+    def _backfill_address(self, mac: str, address: str) -> None:
+        """Attribute activity logged before ``address`` was learned to ``mac``."""
+        now = utc_now()
+        since = (
+            ""
+            if ":" in address
+            else (now - timedelta(hours=IPV4_ADDRESS_MAX_AGE_HOURS)).isoformat()
+        )
+        oldest = self._oldest_unattributed_query(address, since)
+        # Release the lock between batches so a large first backfill does not
+        # stall other writers.
+        while oldest is not None:
+            with self._lock:
+                moved = self._conn.execute(
+                    """
+                    UPDATE dns_queries SET client_mac = ?
+                    WHERE id IN (
+                        SELECT id FROM dns_queries
+                        WHERE client_ip = ? AND client_mac IS NULL AND timestamp >= ?
+                        LIMIT ?
+                    )
+                    """,
+                    (mac, address, since, ADDRESS_BACKFILL_BATCH),
+                ).rowcount
+            if moved < ADDRESS_BACKFILL_BATCH:
+                break
+
+        rebuild_before = (
+            now - timedelta(minutes=BASELINE_REBUILD_AGE_MINUTES)
+        ).isoformat()
+        rebuild_baseline = oldest is not None and oldest < rebuild_before
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO device_domains (client_key, domain, first_seen, last_seen, query_count)
+                    SELECT ?, domain, first_seen, last_seen, query_count
+                    FROM device_domains WHERE client_key = ? AND last_seen >= ?
+                    ON CONFLICT(client_key, domain) DO UPDATE SET
+                        first_seen = MIN(first_seen, excluded.first_seen),
+                        last_seen = MAX(last_seen, excluded.last_seen),
+                        query_count = query_count + excluded.query_count
+                    """,
+                    (mac, address, since),
+                )
+                self._conn.execute(
+                    "DELETE FROM device_domains WHERE client_key = ?", (address,)
+                )
+                alerts = self._conn.execute(
+                    """
+                    SELECT id, rule_id, status, evidence_json FROM alerts
+                    WHERE client_ip = ? AND client_mac IS NULL AND last_seen_at >= ?
+                    """,
+                    (address, since),
+                ).fetchall()
+                for alert in alerts:
+                    self._conn.execute(
+                        "UPDATE alerts SET client_mac = ? WHERE id = ?",
+                        (mac, alert["id"]),
+                    )
+                # Baselines reload from dns_queries when absent, now including
+                # the rows moved above.
+                self._conn.execute(
+                    "DELETE FROM query_spike_baselines WHERE client_key IN (?, ?)",
+                    (address, mac if rebuild_baseline else address),
+                )
+                self._conn.execute(
+                    "UPDATE device_addresses SET backfilled = 1 WHERE address = ? AND mac = ?",
+                    (address, mac),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        self.query_baselines.evict(address)
+        if rebuild_baseline:
+            self.query_baselines.evict(mac)
+
+        # These alerts were raised before the device's own mutes could match.
+        for alert in alerts:
+            if alert["status"] == "open" and self._is_alert_muted(mac, alert):
+                self.set_alert_status(int(alert["id"]), "acknowledged")
+
+    def _oldest_unattributed_query(self, address: str, since: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT timestamp FROM dns_queries
+                WHERE client_ip = ? AND client_mac IS NULL AND timestamp >= ?
+                ORDER BY timestamp ASC LIMIT 1
+                """,
+                (address, since),
+            ).fetchone()
+        return str(row["timestamp"]) if row else None
+
+    def _is_alert_muted(self, mac: str, alert: sqlite3.Row) -> bool:
+        try:
+            evidence = json.loads(alert["evidence_json"] or "{}")
+        except json.JSONDecodeError:
+            evidence = {}
+        if not isinstance(evidence, dict):
+            evidence = {}
+        domains = evidence.get("seen_domains") or [
+            evidence.get("domain") or evidence.get("latest_domain")
+        ]
+        return all(
+            self.is_muted(rule_id=alert["rule_id"], client_mac=mac, domain=domain)
+            for domain in domains
+        )
 
     def resolve_mac_for_hostname(self, hostname: str) -> str | None:
         if not hostname:
@@ -217,6 +488,9 @@ class DevicesMixin:
         mac_norm = mac.strip().lower()
         with self._lock:
             self._conn.execute("DELETE FROM wifi_clients WHERE mac = ?", (mac_norm,))
+            self._conn.execute(
+                "DELETE FROM device_addresses WHERE mac = ?", (mac_norm,)
+            )
             self._conn.execute(
                 "DELETE FROM query_spike_baselines WHERE client_key = ?", (mac_norm,)
             )
