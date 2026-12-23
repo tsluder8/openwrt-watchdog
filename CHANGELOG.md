@@ -4,6 +4,17 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**New**
+
+- The router script and its settings now survive an OpenWrt upgrade that keeps settings. Before, the upgrade removed them without a warning: DNS logs kept arriving, but devices and router status stopped updating. New installs get this from `--setup`.
+- The health card now says when logs still arrive but router status has stopped, and what to check.
+
+**If you already run Watchdog**
+
+- Run the [short command in the router guide](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#add-the-files-without-running---setup-again) on the router once, before your next OpenWrt upgrade. It restarts nothing.
+- [Copy the script to the router again](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#update-the-script), so that later `--setup` runs do this too.
+- Router backups will then contain your ingest token, so keep them private.
+
 ## 0.4.0 - 2026-12-23
 
 The first published release of OpenWrt Watchdog, a private dashboard for your OpenWrt router. To install it, follow the [quick start](https://github.com/tsluder8/openwrt-watchdog#quick-start).

@@ -250,12 +250,25 @@ export function computeNetworkHealthScore(
 
   if (telemetryStale) {
     const ageLabel = formatAgeBrief(telemetryAgeSeconds);
+    // Logs without router status means the router is up but its script is not running.
+    const lastSyslogMs = Date.parse(
+      health?.last_syslog_at ?? overview?.last_syslog_at ?? ""
+    );
+    const logsArriving =
+      referenceNowMs - lastSyslogMs <=
+      HEALTH_SCORE_THRESHOLDS.telemetryStaleSeconds * 1000;
+    const label = logsArriving
+      ? "Router status stopped, logs OK"
+      : "Telemetry stale";
+    const detail = ageLabel
+      ? `Last router telemetry snapshot was ${ageLabel} ago (> 10m threshold).`
+      : "Router telemetry snapshot is older than 10 minutes.";
     reasons.push({
       id: "telemetry_stale",
-      label: ageLabel ? `Telemetry stale · ${ageLabel}` : "Telemetry stale",
-      detail: ageLabel
-        ? `Last router telemetry snapshot was ${ageLabel} ago (> 10m threshold).`
-        : "Router telemetry snapshot is older than 10 minutes.",
+      label: ageLabel ? `${label} · ${ageLabel}` : label,
+      detail: logsArriving
+        ? `${detail} If this lasts, check that the script, its settings file, and its cron job are still on the router. An OpenWrt upgrade can remove them.`
+        : detail,
       penalty: HEALTH_SCORE_WEIGHTS.telemetryStale,
       tone: "warn",
       target: { tab: "router", section: "vitals" },

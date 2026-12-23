@@ -65,7 +65,7 @@ echo '*/2 * * * * sh /root/openwrt-shipper.sh --push-all >/dev/null 2>&1' >> /et
 /etc/init.d/cron restart
 ```
 
-`--setup` turns on DNS query logging, points the router's remote log at your host, and restarts the log and DNS services, so expect a brief DNS interruption. If you already send logs to another server, it replaces that setting. See [exactly what changes and how to undo it](./docs/router-setup.md#what---setup-changes).
+`--setup` turns on DNS query logging, points the router's remote log at your host, and restarts the log and DNS services, so expect a brief DNS interruption. If you already send logs to another server, it replaces that setting. It also keeps the script and token across OpenWrt upgrades that keep settings, so router backups will contain the token. See [exactly what changes and how to undo it](./docs/router-setup.md#what---setup-changes).
 
 **4. Open <http://127.0.0.1:8080> on the host.** Devices and router status appear straight away, and DNS lookups as they happen.
 
