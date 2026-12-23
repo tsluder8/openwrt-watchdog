@@ -37,8 +37,8 @@ export function SignOutEverywhere({ adminAuthEnabled, onSignedOut }: Props) {
           Sign-in
         </h4>
         <p className="text-[11px] text-[var(--muted)]">
-          Sign out every browser and phone, including this one. You need the admin
-          token to sign in again. Notifications keep working.
+          Sign out every browser and phone, including this one, and cancel open
+          device codes. You need the admin token to sign in again. Notifications keep working.
         </p>
       </div>
       {error && (

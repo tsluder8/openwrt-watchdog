@@ -32,6 +32,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/mcp.py` — Opt-in, disabled-by-default read-only MCP JSON-RPC 2.0 / Streamable HTTP endpoint (`/mcp`) with dedicated `WATCHDOG_MCP_TOKEN` bearer auth (rejecting cookies and admin/ingest tokens), per-IP rate limiting, structured audit logging (`app.mcp.audit`), and `<untrusted_network_data>` sanitization across 8 read-only tools (`overview`, `list_alerts`, `list_devices`, `get_device_detail`, `dns_analytics`, `query_dns_logs`, `router_status`, `wan_probes`).
 - `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP + router/Wi-Fi telemetry simulator (`POST /api/simulate`, disabled by default in Podman via `WATCHDOG_ENABLE_SIMULATOR=0`).
 - `backend/app/security.py` — Constant-time bearer token verification, dashboard sessions (`AdminSessionStore`), Origin/Fetch Metadata CSRF checks, one-time Explain nonces, and IP/CIDR allowlist enforcement.
+- `backend/app/pairing.py` — One-time codes that sign in another device (`/api/auth/pairing`). In memory only, as hashes, so no table holds them.
 - `backend/app/sse.py` — Thread-safe bounded Server-Sent Events hub (`SSEHub`, `GET /api/stream`, default `WATCHDOG_MAX_SSE_CLIENTS=16`, HTTP `503` when full, 30s `:hb` heartbeats, HTTP/2-safe `Cache-Control: no-cache` + `X-Accel-Buffering: no`) emitting coarse, coalesced invalidation events (`alert`, `telemetry`, `leases`) so the React dashboard refreshes only affected slices without polling or streaming raw DNS lines.
 - `backend/app/main.py` — Localhost-bound FastAPI REST API + SSE stream (`/api/stream`) + static React frontend hosting (`127.0.0.1:8080`) and dedicated token-authenticated LAN ingest server (`:8081`, and over HTTPS on `:8443`).
 - `backend/app/ingest_http.py` — Shared router for `/api/ingest/*`: checks source IP and token before reading the body, then limits its size and read time.
@@ -318,7 +319,7 @@ Opt-in mobile/desktop PWA Web Push subscriptions (RFC 8291 `aes128gcm` + RFC 829
 | `last_error` | TEXT | Most recent delivery error string (empty on success) |
 
 ### `admin_sessions`
-Dashboard sign-ins that chose **Stay signed in on this device**. **Agents do not need this table:** it says nothing about the network, so do not query it or include it in answers. It holds no session IDs or tokens, and no API or MCP tool returns it. Rows end 30 days after last use or 180 days after sign-in, are limited to 100, and are deleted on sign-out, when sign-in is turned off, and when a browser presents one from before a token change. Deleting rows while Watchdog runs has no effect until it restarts; use **Settings → Sign out everywhere**.
+Dashboard sign-ins that chose **Stay signed in on this device**, with the admin token or a one-time code. **Agents do not need this table:** it says nothing about the network, so do not query it or include it in answers. It holds no session IDs or tokens, and no API or MCP tool returns it. Rows end 30 days after last use or 180 days after sign-in, are limited to 100, and are deleted on sign-out, when sign-in is turned off, and when a browser presents one from before a token change. Deleting rows while Watchdog runs has no effect until it restarts; use **Settings → Sign out everywhere**.
 | Column | Type | Description |
 |---|---|---|
 | `id_hash` | TEXT PK | SHA-256 of the random session ID |

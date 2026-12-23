@@ -691,6 +691,20 @@ export interface AuthSession {
   authenticated: boolean;
 }
 
+export interface PairingCode {
+  id: string;
+  code: string;
+  expires_in: number;
+}
+
+export type PairingState =
+  | "open"
+  | "used"
+  | "expired"
+  | "cancelled"
+  | "replaced"
+  | "blocked";
+
 export class ApiError extends Error {
   status: number;
   detail: string;
@@ -817,6 +831,29 @@ export const api = {
     ),
   logoutEverywhere: () =>
     fetchJson<AuthSession>("/api/auth/logout-all", { method: "POST" }),
+  getPairingAddresses: () =>
+    fetchJson<{ addresses: string[] }>("/api/auth/pairing"),
+  createPairingCode: () =>
+    fetchJson<PairingCode>("/api/auth/pairing", { method: "POST" }),
+  getPairingState: (id: string) =>
+    fetchJson<{ state: PairingState; expires_in: number }>(
+      `/api/auth/pairing/${encodeURIComponent(id)}`
+    ),
+  cancelPairingCode: (id: string) =>
+    fetchJson<{ cancelled: boolean }>(
+      `/api/auth/pairing/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      { notifyOnUnauthorized: false }
+    ),
+  redeemPairingCode: (code: string, staySignedIn: boolean) =>
+    fetchJson<AuthSession>(
+      "/api/auth/pairing/redeem",
+      {
+        method: "POST",
+        body: JSON.stringify({ code, stay_signed_in: staySignedIn }),
+      },
+      { notifyOnUnauthorized: false }
+    ),
   getOverview: () => fetchJson<Overview>("/api/overview"),
   getTimeline: (range: "1h" | "24h" | "7d") =>
     fetchJson<TimelineBucket[]>(`/api/timeline?range=${range}`),

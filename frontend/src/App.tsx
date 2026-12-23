@@ -27,6 +27,7 @@ import {
   type WifiStatusPayload,
 } from "./api";
 import { AdminLoginScreen } from "./components/AdminLoginScreen";
+import { AlreadySignedIn, PairDeviceScreen } from "./components/PairDeviceScreen";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { NetworkHealthCard } from "./components/NetworkHealthCard";
@@ -38,6 +39,7 @@ import {
   computeNetworkHealthScore,
   type HealthReason,
 } from "./lib/healthScore";
+import { takePairingCode } from "./lib/pairing";
 import { startPollLoop } from "./lib/pollLoop";
 import {
   startSseClient,
@@ -141,12 +143,21 @@ function formatDbSize(bytes: number | undefined): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export default function App() {
+interface Props {
+  /** From the link in a QR code. */
+  initialPairingCode?: string | null;
+}
+
+export default function App({ initialPairingCode = null }: Props) {
   const [authState, setAuthState] = useState<AuthState>("checking");
   const [adminAuthEnabled, setAdminAuthEnabled] = useState(false);
   const signedOutRef = useRef(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
+  // Signing in with a one-time code: from a link, or typed when `code` is null.
+  const [pairing, setPairing] = useState<{ code: string | null } | null>(
+    initialPairingCode ? { code: initialPairingCode } : null
+  );
 
   const [tab, setTab] = useState<TabKey>("overview");
   const [dnsSubTab, setDnsSubTab] = useState<DnsSubTab>("stream");
@@ -242,6 +253,7 @@ export default function App() {
     try {
       const session = await api.getAuthSession();
       setAdminAuthEnabled(session.admin_auth_enabled);
+      if (session.authenticated) signedOutRef.current = false;
       setAuthState(session.authenticated ? "authenticated" : "unauthenticated");
     } catch (e) {
       setSessionError(
@@ -253,6 +265,16 @@ export default function App() {
   useEffect(() => {
     checkSession();
   }, [checkSession]);
+
+  // A link opened in a tab that already shows Watchdog does not reload the page.
+  useEffect(() => {
+    const onHashChange = () => {
+      const code = takePairingCode();
+      if (code) setPairing({ code });
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -793,16 +815,32 @@ export default function App() {
   }
 
   if (authState === "unauthenticated") {
-    return (
+    const handleAuthenticated = () => {
+      signedOutRef.current = false;
+      setAuthNotice(null);
+      setPairing(null);
+      setAuthState("authenticated");
+    };
+    return pairing ? (
+      <PairDeviceScreen
+        key={pairing.code}
+        linkCode={pairing.code}
+        host={window.location.host}
+        onAuthenticated={handleAuthenticated}
+        onAlreadySignedIn={checkSession}
+        onBack={() => setPairing(null)}
+      />
+    ) : (
       <AdminLoginScreen
         notice={authNotice}
-        onAuthenticated={() => {
-          signedOutRef.current = false;
-          setAuthNotice(null);
-          setAuthState("authenticated");
-        }}
+        onAuthenticated={handleAuthenticated}
+        onUseCode={() => setPairing({ code: null })}
       />
     );
+  }
+
+  if (pairing?.code && adminAuthEnabled) {
+    return <AlreadySignedIn onContinue={() => setPairing(null)} />;
   }
 
   const collectorStatus = health?.collector_status ?? overview?.collector_status ?? "idle";

@@ -96,7 +96,7 @@ Before `--setup`, run this on the router. If it prints an address, the user alre
 uci -q get system.@system[0].log_ip
 ```
 
-Afterwards, offer [starting at boot](./configuration.md#start-at-boot) and [phone access](./remote-access.md). Neither is on by default.
+Afterwards, offer [starting at boot](./configuration.md#start-at-boot) and [phone access](./remote-access.md). Neither is on by default. For a phone, the user [adds it with a one-time code](./remote-access.md#add-a-phone-or-another-device) in **Settings → Add a device**. Let the user do this: the code signs in whoever has it, so do not ask for it.
 
 ## 3. Find the broken step
 
@@ -205,7 +205,9 @@ Never turn off certificate checks or try these uploads with `curl -k`: that woul
 | `WARNING: No systemd --user session` | The container may stop when the terminal closes. Run the script from a normal login of that user, not through `su` or `sudo`. |
 | The container is gone after a reboot | [Start at boot](./configuration.md#start-at-boot) is not turned on. |
 | A setting was lost after running `run-podman.sh` again | The script remembers only `WATCHDOG_PLAIN_INGEST`. Pass all the others each time; see [below](#restart-without-losing-settings). |
-| The dashboard asks for a token | That is the admin token, not the router's. The user runs `./scripts/show-admin-token.sh`. |
+| The dashboard asks for a token | That is the admin token, not the router's. The user runs `./scripts/show-admin-token.sh`. For a phone, use **Settings → Add a device** in a signed-in browser instead. |
+| **Add a device** is missing in Settings | Sign-in is off, so other devices need no code. [How sign-in turns on](./remote-access.md#sign-in) |
+| **Add a device** says other devices cannot open this address | `WATCHDOG_CORS_ORIGINS` has no HTTPS address. [Set up remote access](./remote-access.md#set-it-up). |
 | The dashboard does not open from another device | On purpose: it listens on the host only. Use [remote access](./remote-access.md). |
 
 ### On the router
