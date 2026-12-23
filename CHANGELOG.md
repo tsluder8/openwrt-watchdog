@@ -6,6 +6,7 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 **New**
 
+- **Setup help from your AI agent:** point it at [`docs/agent-setup.md`](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/agent-setup.md). It covers the install, how to find the broken step, and what each error means.
 - Watchdog now also accepts router uploads over HTTPS, on port `8443`. **The router does not use this port yet:** the script and the steps for it come in a later release, and until then nothing changes on the router. On first start, Watchdog creates `ingest-tls.key` and `ingest-tls.crt` in the data folder. If port `8443` is already in use, the start script prints a warning and starts without it. Set `WATCHDOG_INGEST_TLS_PORT` to use another port, or `0` to turn it off. See [Encrypted upload port](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/configuration.md#encrypted-upload-port).
 
 **Changed**

@@ -2,6 +2,8 @@
 
 Project-specific guide for coding agents working in `openwrt-watchdog` (public repository).
 
+Helping someone install Watchdog or fix their setup, rather than changing the code? Follow [`docs/agent-setup.md`](docs/agent-setup.md) instead.
+
 ## Stack
 - **Backend:** Python 3.12+ managed with `uv` (`backend/pyproject.toml`), FastAPI, SQLite (WAL mode).
 - **Frontend:** React + TypeScript + Vite (`frontend/`).
