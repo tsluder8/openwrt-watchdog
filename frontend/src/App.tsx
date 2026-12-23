@@ -995,13 +995,40 @@ export default function App() {
                 handleApiError(e, "Failed to acknowledge alert");
               }
             }}
-            onAckAll={async (severity) => {
+            onAckAll={async (ackFilter) => {
               try {
-                const res = await api.ackAllAlerts(severity);
+                const res = await api.ackAllAlerts(ackFilter);
                 await refreshCore();
                 notify(`Acknowledged ${res.acknowledged} alert(s)`);
               } catch (e) {
                 handleApiError(e, "Failed to acknowledge alerts");
+              }
+            }}
+            onAckAndMuteRule={async (ruleId, expiresHours) => {
+              try {
+                await api.createMute({
+                  rule_id: ruleId,
+                  client_mac: "*",
+                  domain_suffix: "*",
+                  expires_hours: expiresHours,
+                  reason:
+                    expiresHours != null
+                      ? `Bulk muted from Alerts (${expiresHours}h)`
+                      : "Bulk muted from Alerts (permanent)",
+                });
+                const res = await api.ackAllAlerts({ rule_id: ruleId });
+                await refreshCore();
+                const durLabel =
+                  expiresHours === 168
+                    ? "for 7d"
+                    : expiresHours != null
+                    ? `for ${expiresHours}h`
+                    : "forever";
+                notify(
+                  `Muted ${ruleId} ${durLabel} and acknowledged ${res.acknowledged} alert(s)`
+                );
+              } catch (e) {
+                handleApiError(e, "Failed to mute and acknowledge rule");
               }
             }}
             onReopen={async (id) => {
