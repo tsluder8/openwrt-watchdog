@@ -1,11 +1,12 @@
 import type { AlertItem, DeviceSummary } from "../api";
 
 export type PaletteTabKey =
-  | "alerts"
+  | "overview"
+  | "topology"
   | "router"
-  | "analytics"
   | "devices"
-  | "logs"
+  | "dns"
+  | "alerts"
   | "context";
 
 export type PaletteAlertFilter =
@@ -75,25 +76,25 @@ interface NavDefinition {
 
 const NAV_ITEMS: readonly NavDefinition[] = [
   {
-    id: "nav:alerts",
-    title: "Alerts",
-    subtitle: "Open security & network anomaly alerts",
-    keywords: "alerts feed security incidents suspicious worth a look mutes",
-    action: { kind: "tab", tab: "alerts" },
+    id: "nav:overview",
+    title: "Overview",
+    subtitle: "WAN throughput, router vitals, ports, Wi-Fi & live network summary",
+    keywords: "overview home dashboard wan throughput latency vitals ports summary",
+    action: { kind: "tab", tab: "overview" },
+  },
+  {
+    id: "nav:topology",
+    title: "Topology",
+    subtitle: "Interactive map of WAN, router, switches, Wi-Fi radios & clients",
+    keywords: "topology map graph network tree switch ports radios wifi clients",
+    action: { kind: "tab", tab: "topology" },
   },
   {
     id: "nav:router",
     title: "Router & Wi-Fi",
-    subtitle: "Telemetry, WAN probes, Ethernet ports & Wi-Fi radios",
-    keywords: "router wifi wan telemetry eth ports wireguard uptime cpu temp signal",
+    subtitle: "Telemetry, WAN probes, Ethernet ports, Wi-Fi radios & WireGuard",
+    keywords: "router wifi wan telemetry eth ports wireguard uptime cpu temp signal roaming",
     action: { kind: "tab", tab: "router" },
-  },
-  {
-    id: "nav:analytics",
-    title: "Analytics",
-    subtitle: "Top domains, talkers, blocked & NXDOMAIN stats",
-    keywords: "analytics top domains talkers blocked nxdomain upstream stats charts",
-    action: { kind: "tab", tab: "analytics" },
   },
   {
     id: "nav:devices",
@@ -103,11 +104,18 @@ const NAV_ITEMS: readonly NavDefinition[] = [
     action: { kind: "tab", tab: "devices" },
   },
   {
-    id: "nav:logs",
-    title: "DNS Stream",
-    subtitle: "Live & grouped dnsmasq query logs",
-    keywords: "dns stream logs queries domains filter export nxdomain",
-    action: { kind: "tab", tab: "logs" },
+    id: "nav:dns",
+    title: "DNS",
+    subtitle: "DNS query timeline, analytics, top domains & live dnsmasq stream",
+    keywords: "dns stream logs analytics top domains talkers blocked nxdomain queries",
+    action: { kind: "tab", tab: "dns" },
+  },
+  {
+    id: "nav:alerts",
+    title: "Alerts",
+    subtitle: "Open security & network anomaly alerts and mute rules",
+    keywords: "alerts feed security incidents suspicious worth a look mutes",
+    action: { kind: "tab", tab: "alerts" },
   },
   {
     id: "nav:context",

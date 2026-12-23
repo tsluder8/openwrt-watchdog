@@ -166,9 +166,12 @@ describe("buildPaletteSearch", () => {
     assert.equal(res.dnsFilterPromoted, false);
     const navGroup = res.groups.find((g) => g.group === "Navigation");
     assert.ok(navGroup);
-    assert.equal(navGroup.items.length, 7);
+    assert.equal(navGroup.items.length, 8);
     const routerItem = navGroup.items.find((i) => i.id === "nav:router");
     assert.equal(routerItem?.badge, "current");
+    assert.ok(navGroup.items.some((i) => i.id === "nav:overview"));
+    assert.ok(navGroup.items.some((i) => i.id === "nav:topology"));
+    assert.ok(navGroup.items.some((i) => i.id === "nav:dns"));
 
     const alertGroup = res.groups.find((g) => g.group === "Open Alerts");
     assert.ok(alertGroup);

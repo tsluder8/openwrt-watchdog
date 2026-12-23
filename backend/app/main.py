@@ -24,6 +24,7 @@ from app.enrichment import OpenWrtReleaseChecker
 from app.explain import (
     attach_uri_nonce,
     build_alert_prompt,
+    build_alerts_batch_prompt,
     build_device_prompt,
     build_log_prompt,
     build_slice_prompt,
@@ -240,6 +241,15 @@ class WebhookTestPayload(BaseModel):
     webhook_format: str | None = Field(
         default=None, pattern="^(|generic|ntfy|discord|slack)$"
     )
+
+
+class AlertsExplainPayload(BaseModel):
+    status: str = Field(default="open", pattern="^(open|acknowledged|all)$")
+    severity: str = Field(
+        default="all", pattern="^(all|normal|worth_a_look|suspicious)$"
+    )
+    rule_id: str | None = Field(default=None, max_length=64)
+    limit: int = Field(default=200, ge=1, le=500)
 
 
 class SliceExplainPayload(BaseModel):
@@ -917,6 +927,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.read_cache.invalidate(CACHE_KEY_OVERVIEW)
         app.state.sse_hub.publish(EVENT_ALERT, reason="reopen")
         return alert
+
+    @app.post("/api/alerts/explain", dependencies=[Depends(_guard_admin)])
+    def explain_alerts_batch(
+        body: AlertsExplainPayload | None = None,
+    ) -> dict[str, Any]:
+        req = body or AlertsExplainPayload()
+        payload = build_alerts_batch_prompt(
+            db,
+            cfg,
+            status=req.status,
+            severity=req.severity,
+            rule_id=req.rule_id,
+            limit=req.limit,
+        )
+        return _with_nonce(payload)
 
     @app.get("/api/alerts/{alert_id}/explain", dependencies=[Depends(_guard_admin)])
     def explain_alert(alert_id: int) -> dict[str, Any]:
