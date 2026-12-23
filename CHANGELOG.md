@@ -21,6 +21,8 @@ If you only use the dashboard on the host itself, nothing changes.
 
 - The router script and its settings now survive an OpenWrt upgrade that keeps settings. Before, the upgrade removed them without a warning: DNS logs kept arriving, but devices and router status stopped updating. New installs get this from `--setup`.
 - The health card now says when logs still arrive but router status has stopped, and what to check.
+- **Stay signed in on this device**, on the sign-in page, keeps you signed in for 30 days after you last use it, up to 180 days, even when Watchdog restarts. Without it, sign-in still lasts 12 hours.
+- **Sign out everywhere**, in Settings, ends the sign-in on every browser and phone. Changing the admin token does too.
 
 **Changed**
 
@@ -31,6 +33,8 @@ If you only use the dashboard on the host itself, nothing changes.
 **Fixed**
 
 - One-click agent launch works when sign-in is on.
+- Phone notifications no longer stop without a message when the browser renews them while you are signed out. The phone tells you, and opening the dashboard repairs them. If a phone already stopped getting them, use **Re-sync Push Subscription** in Settings once.
+- If signing out fails, for example because Watchdog is unreachable, the dashboard says so instead of showing you as signed out.
 - The admin token no longer appears in the process list while the container is created or an agent is launched.
 
 ## 0.4.0 - 2026-12-23

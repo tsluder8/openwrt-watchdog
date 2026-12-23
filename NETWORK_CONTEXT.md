@@ -15,6 +15,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
   - `backend/app/db/dns.py` — DNS query inserts, correlated/paged logs, timeline, overview, analytics, and `query_spike_baselines` persistence.
   - `backend/app/db/alerts.py` — Alert roll-up/triage, mute rules, `app_settings`, learning mode, and Web Push subscriptions.
   - `backend/app/db/telemetry.py` — Router snapshots, Ethernet ports, Wi-Fi clients/radios/RSSI/roaming, WireGuard delta/daily history, and WAN probes/outages.
+  - `backend/app/db/sessions.py` — Stored "stay signed in" dashboard sessions (hashes only).
   - `backend/app/db/maintenance.py` — Retention pruning, stale alert auto-expiry, WAL `TRUNCATE` checkpoint, and conditional `VACUUM`.
 - `backend/app/baselines.py` — Pure-Python `math` 168 hour-of-week `log1p(x)` baseline engine (`SlotStats`, `ClientBaseline`, `QuerySpikeBaselineStore`) with exact Welford warmup transitioning to slow EWMA, collector-offline gap immunity, and periodic/batched SQLite flushing.
 - `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `bridge fdb` / `brctl showmacs`, `/tmp/hosts/odhcpd`, `wg`).
@@ -29,7 +30,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/explain.py` — Generates Markdown investigation prompts & `openwrt-explain://` URIs (alerts, devices, logs, filtered slices).
 - `backend/app/mcp.py` — Opt-in, disabled-by-default read-only MCP JSON-RPC 2.0 / Streamable HTTP endpoint (`/mcp`) with dedicated `WATCHDOG_MCP_TOKEN` bearer auth (rejecting cookies and admin/ingest tokens), per-IP rate limiting, structured audit logging (`app.mcp.audit`), and `<untrusted_network_data>` sanitization across 8 read-only tools (`overview`, `list_alerts`, `list_devices`, `get_device_detail`, `dns_analytics`, `query_dns_logs`, `router_status`, `wan_probes`).
 - `backend/app/simulator.py` — Realistic `log-queries=extra` + DHCP + router/Wi-Fi telemetry simulator (`POST /api/simulate`, disabled by default in Podman via `WATCHDOG_ENABLE_SIMULATOR=0`).
-- `backend/app/security.py` — Constant-time bearer token verification, Origin/Fetch Metadata CSRF checks, one-time Explain nonces, and IP/CIDR allowlist enforcement.
+- `backend/app/security.py` — Constant-time bearer token verification, dashboard sessions (`AdminSessionStore`), Origin/Fetch Metadata CSRF checks, one-time Explain nonces, and IP/CIDR allowlist enforcement.
 - `backend/app/sse.py` — Thread-safe bounded Server-Sent Events hub (`SSEHub`, `GET /api/stream`, default `WATCHDOG_MAX_SSE_CLIENTS=16`, HTTP `503` when full, 30s `:hb` heartbeats, HTTP/2-safe `Cache-Control: no-cache` + `X-Accel-Buffering: no`) emitting coarse, coalesced invalidation events (`alert`, `telemetry`, `leases`) so the React dashboard refreshes only affected slices without polling or streaming raw DNS lines.
 - `backend/app/main.py` — Localhost-bound FastAPI REST API + SSE stream (`/api/stream`) + static React frontend hosting (`127.0.0.1:8080`) and dedicated token-authenticated LAN ingest server (`:8081`).
 
@@ -310,6 +311,15 @@ Opt-in mobile/desktop PWA Web Push subscriptions (RFC 8291 `aes128gcm` + RFC 829
 | `created_at` / `updated_at` | TEXT | ISO-8601 UTC creation and update timestamps |
 | `last_success_at` | TEXT | ISO-8601 UTC timestamp of latest successful push delivery (nullable) |
 | `last_error` | TEXT | Most recent delivery error string (empty on success) |
+
+### `admin_sessions`
+Dashboard sign-ins that chose **Stay signed in on this device**. **Agents do not need this table:** it says nothing about the network, so do not query it or include it in answers. It holds no session IDs or tokens, and no API or MCP tool returns it. Rows end 30 days after last use or 180 days after sign-in, are limited to 100, and are deleted on sign-out, when sign-in is turned off, and when a browser presents one from before a token change. Deleting rows while Watchdog runs has no effect until it restarts; use **Settings → Sign out everywhere**.
+| Column | Type | Description |
+|---|---|---|
+| `id_hash` | TEXT PK | SHA-256 of the random session ID |
+| `token_binding` | TEXT | HMAC-SHA256 of the admin token, keyed with the session ID, so the session ends when the token changes |
+| `created_at` | TEXT | ISO-8601 UTC timestamp of sign-in |
+| `last_used_at` | TEXT | ISO-8601 UTC timestamp of last use, updated at most hourly |
 
 ---
 

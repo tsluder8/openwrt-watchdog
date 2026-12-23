@@ -54,6 +54,7 @@ from app.security import (
     enforce_admin_access,
     enforce_csrf_protection,
     enforce_ingest_access,
+    extract_auth_token,
     is_admin_authenticated,
     is_https_request,
     parse_allowed_networks,
@@ -283,6 +284,7 @@ class ExplainConsumePayload(BaseModel):
 
 class AdminLoginPayload(BaseModel):
     token: str = Field(..., min_length=1, max_length=512)
+    stay_signed_in: bool = False
 
 
 def _parse_probe_targets(raw_targets: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
@@ -448,7 +450,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     explain_nonces = ExplainNonceStore()
     collector_stats = CollectorStats()
     collector_stats.seed_from_db(db)
-    admin_sessions = AdminSessionStore()
+    admin_sessions = AdminSessionStore(db=db, admin_token=cfg.admin_token)
     login_limiter = LoginRateLimiter(trusted_proxies=trusted_proxy_networks)
     release_checker = OpenWrtReleaseChecker(
         enabled=cfg.enable_release_check,
@@ -466,6 +468,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         enforce_admin_access(
             request, admin_token=cfg.admin_token, session_store=admin_sessions
         )
+
+    def _set_session_cookie(
+        request: Request, response: Response, session_id: str, max_age: int
+    ) -> None:
+        response.set_cookie(
+            key=ADMIN_SESSION_COOKIE,
+            value=session_id,
+            max_age=max_age,
+            path="/api",
+            httponly=True,
+            samesite="strict",
+            secure=is_https_request(request, trusted_proxies=trusted_proxy_networks),
+        )
+
+    def _delete_session_cookie(request: Request, response: Response) -> None:
+        response.delete_cookie(
+            key=ADMIN_SESSION_COOKIE,
+            path="/api",
+            httponly=True,
+            samesite="strict",
+            secure=is_https_request(request, trusted_proxies=trusted_proxy_networks),
+        )
+
+    def _end_session(session_id: str) -> None:
+        admin_sessions.revoke(session_id)
+        app.state.sse_hub.disconnect_session(session_id)
 
     def _guard_ingest(request: Request) -> None:
         enforce_ingest_access(
@@ -503,6 +531,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ingest_server: uvicorn.Server | None = None
         ingest_task: asyncio.Task[None] | None = None
 
+        async def _cleanup_sessions() -> None:
+            try:
+                if cfg.admin_token:
+                    await asyncio.to_thread(admin_sessions.cleanup)
+                else:
+                    # Turning sign-in off ends every session, so turning it on
+                    # again always starts with none.
+                    await asyncio.to_thread(admin_sessions.revoke_all)
+            except Exception:
+                logger.exception("Failed to clean up dashboard sessions")
+
         async def _prune_once() -> None:
             try:
                 deleted = await asyncio.to_thread(
@@ -524,7 +563,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             while True:
                 await asyncio.sleep(cfg.prune_interval_seconds)
                 await _prune_once()
+                await _cleanup_sessions()
 
+        await _cleanup_sessions()
         if cfg.retention_days > 0:
             await _prune_once()
             if cfg.prune_interval_seconds > 0:
@@ -777,6 +818,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response = await call_next(request)
         for header_name, header_val in _SECURITY_HEADERS.items():
             response.headers.setdefault(header_name, header_val)
+        renewal = getattr(request.state, "renew_admin_session", None)
+        if renewal is not None:
+            _set_session_cookie(request, response, *renewal)
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     if cfg.cors_origins:
@@ -856,18 +901,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         login_limiter.reset(client_key)
         existing_session = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
         if existing_session:
-            admin_sessions.revoke(existing_session)
-            app.state.sse_hub.disconnect_session(existing_session)
-        session_id = admin_sessions.issue()
-        response.set_cookie(
-            key=ADMIN_SESSION_COOKIE,
-            value=session_id,
-            max_age=admin_sessions.ttl_seconds,
-            path="/api",
-            httponly=True,
-            samesite="strict",
-            secure=is_https_request(request, trusted_proxies=trusted_proxy_networks),
-        )
+            _end_session(existing_session)
+        session_id, max_age = admin_sessions.issue(persistent=body.stay_signed_in)
+        _set_session_cookie(request, response, session_id, max_age)
         return {"admin_auth_enabled": True, "authenticated": True}
 
     @app.post("/api/auth/logout")
@@ -881,15 +917,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         existing_session = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
         if existing_session:
-            admin_sessions.revoke(existing_session)
-            app.state.sse_hub.disconnect_session(existing_session)
-        response.delete_cookie(
-            key=ADMIN_SESSION_COOKIE,
-            path="/api",
-            httponly=True,
-            samesite="strict",
-            secure=is_https_request(request, trusted_proxies=trusted_proxy_networks),
-        )
+            _end_session(existing_session)
+        _delete_session_cookie(request, response)
+        return {
+            "admin_auth_enabled": bool(cfg.admin_token),
+            "authenticated": not bool(cfg.admin_token),
+        }
+
+    @app.post("/api/auth/logout-all", dependencies=[Depends(_guard_admin)])
+    def auth_logout_all(request: Request, response: Response) -> dict[str, bool]:
+        response.headers["Cache-Control"] = "no-store"
+        admin_sessions.revoke_all()
+        app.state.sse_hub.disconnect_all_sessions()
+        # The access check may have just extended the session that ends here.
+        request.state.renew_admin_session = None
+        _delete_session_cookie(request, response)
+        logger.info("Signed out all dashboard sessions")
         return {
             "admin_auth_enabled": bool(cfg.admin_token),
             "authenticated": not bool(cfg.admin_token),
@@ -897,9 +940,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/stream", dependencies=[Depends(_guard_admin)])
     async def event_stream(request: Request) -> StreamingResponse:
-        session_id = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip() or None
+        # Bind the stream to the cookie only when the cookie is what granted access.
+        session_id: str | None = None
+        if cfg.admin_token and not extract_auth_token(request):
+            session_id = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
         try:
-            subscriber = app.state.sse_hub.subscribe(session_id=session_id)
+            subscriber = app.state.sse_hub.subscribe(
+                session_id=session_id,
+                is_session_active=(
+                    None
+                    if session_id is None
+                    else lambda: admin_sessions.is_active(session_id)
+                ),
+            )
         except SSECapacityError as exc:
             raise HTTPException(
                 status_code=503,

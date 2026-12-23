@@ -27,6 +27,7 @@ from app.db.schema import (
     utc_now,
     utc_now_iso,
 )
+from app.db.sessions import SessionsMixin
 from app.db.telemetry import (
     TelemetryMixin,
     _format_roaming_detail,
@@ -41,6 +42,7 @@ class WatchdogDB(
     DnsMixin,
     AlertsMixin,
     TelemetryMixin,
+    SessionsMixin,
     MaintenanceMixin,
 ):
     """Unified SQLite repository combining connection pooling and domain mixins."""
@@ -54,6 +56,7 @@ __all__ = [
     "DnsMixin",
     "AlertsMixin",
     "TelemetryMixin",
+    "SessionsMixin",
     "MaintenanceMixin",
     "DEFAULT_APP_SETTINGS",
     "SCHEMA_SQL",

@@ -41,7 +41,13 @@ Anyone who can open the dashboard can read your DNS history and change settings.
 2. The file `.admin_token` in your data folder, normally `data/.admin_token`.
 3. A new random token, saved in that file. The script prints where it is, but not the token.
 
-Sign-in then applies on the host too, and lasts 12 hours or until Watchdog restarts. Save the token in your phone's password manager. To change it, delete the file and run the start script again.
+Sign-in then applies on the host too. Save the token in your phone's password manager.
+
+**How long it lasts:** 12 hours, or until Watchdog restarts. If you check **Stay signed in on this device**, it lasts 30 days after you last use it, up to 180 days after you signed in, and survives restarts. Use this only on your own devices. Watchdog remembers at most 100 of these sign-ins and drops the least recently used.
+
+**Signing out:** **Sign Out** ends the sign-in on that device only. **Settings → Sign out everywhere** ends it on every browser and phone, for example after you lose one. Notifications and scripts that send the token keep working. To stop a lost phone's notifications, remove it under **Settings → Mobile Web Push**.
+
+**Changing the token:** delete the file, or change `WATCHDOG_ADMIN_TOKEN`, and run the start script again. Every device then has to sign in with the new token. If someone else may know the old token, change it instead of only signing out everywhere, and do not reuse an old one.
 
 **Updating a setup that had no token:** the first restart creates one, and every browser and phone has to sign in. Phones that already get notifications keep getting them. Scripts that call the API must send the token as `Authorization: Bearer <token>`. MCP clients keep using their own token.
 
@@ -57,6 +63,8 @@ If your proxy runs without `WATCHDOG_CORS_ORIGINS`, the start script cannot know
 By default only `suspicious` alerts are pushed. You can change this in Settings.
 
 Notifications are encrypted for your device and delivered through your browser vendor's push service, so the Watchdog host needs internet access. The signing keys are created on first use in `data/.vapid_keys.json`. Devices that the push service reports as gone are removed automatically.
+
+Now and then a browser renews its notification address in the background. If you are signed out at that moment, or Watchdog is unreachable, the phone shows **Watchdog alerts are paused**. Open the dashboard and sign in, and it repairs itself.
 
 ## Without Tailscale
 

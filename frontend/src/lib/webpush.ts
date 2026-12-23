@@ -1,3 +1,6 @@
+import { api } from "../api";
+import { repairPushSubscription } from "./pushRenewal";
+
 export interface WebPushEnvironment {
   supported: boolean;
   isSecureContext: boolean;
@@ -199,6 +202,31 @@ export async function subscribeBrowserPush(
     endpoint,
     keys: { p256dh, auth },
   };
+}
+
+/** Re-register this browser if its subscription changed in the background. */
+export async function repairBrowserPush(): Promise<void> {
+  const env = detectWebPushEnvironment();
+  let publicKey = "";
+  await repairPushSubscription({
+    allowed: env.supported && env.permission === "granted",
+    currentEndpoint: async () =>
+      (await getCurrentPushSubscription())?.endpoint ?? null,
+    hashEndpoint: (endpoint) => sha256HexPrefix(endpoint),
+    registered: async () => {
+      const status = await api.getPushStatus();
+      publicKey = status.public_key;
+      return status.subscriptions;
+    },
+    register: async (label) => {
+      const sub = await subscribeBrowserPush(publicKey);
+      await api.subscribePush({
+        ...sub,
+        label: label || defaultDeviceLabel(),
+      });
+      return sub.endpoint;
+    },
+  });
 }
 
 export async function unsubscribeBrowserPush(): Promise<string | null> {

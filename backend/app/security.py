@@ -1,19 +1,34 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
+import logging
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 import urllib.parse
-from typing import Any, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Sequence
 
 from fastapi import HTTPException, Request
+
+from app.db import WatchdogDB, _parse_iso_dt, utc_now
+
+logger = logging.getLogger(__name__)
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 ADMIN_SESSION_COOKIE = "watchdog_session"
 DEFAULT_ADMIN_SESSION_TTL_SECONDS = 12 * 3600
+PERSISTENT_IDLE = timedelta(days=30)
+PERSISTENT_MAX_AGE = timedelta(days=180)
+MAX_PERSISTENT_SESSIONS = 100
+TOUCH_INTERVAL = timedelta(hours=1)
+CLOCK_SKEW_TOLERANCE = timedelta(days=1)
+_NEVER = datetime(1970, 1, 1, tzinfo=timezone.utc)
 DEFAULT_TRUSTED_PROXIES: tuple[str, ...] = ("127.0.0.1", "::1")
 DEFAULT_SYSLOG_MAX_PER_SEC = 250
 
@@ -38,19 +53,91 @@ _WEBHOOK_PRIVATE_NETS: tuple[IPNetwork, ...] = (
 )
 
 
+@dataclass(slots=True)
+class _PersistentSession:
+    token_binding: str
+    created_at: datetime
+    last_used_at: datetime
+
+
 class AdminSessionStore:
-    """In-memory store for HttpOnly admin dashboard session cookies."""
+    """HttpOnly admin dashboard session cookies.
+
+    Normal sessions live only in memory and end ``ttl_seconds`` after sign-in or
+    on restart. Persistent ones ("stay signed in") are also stored in SQLite and
+    end ``PERSISTENT_IDLE`` after last use, at most ``PERSISTENT_MAX_AGE`` after
+    sign-in.
+
+    Persistent rows are loaded once and then served from memory, so validation
+    never touches the database. SQLite receives only:
+
+    - ``id_hash``: SHA-256 of the random 256-bit session ID.
+    - ``token_binding``: HMAC of the admin token, keyed with the session ID. It
+      stops matching when the token changes. Testing a guessed token against it
+      needs the session ID, which only the browser has, so a copy of the database
+      does not help to guess a weak token.
+    """
 
     def __init__(
         self,
         *,
+        db: WatchdogDB | None = None,
+        admin_token: str = "",
         ttl_seconds: int = DEFAULT_ADMIN_SESSION_TTL_SECONDS,
         max_entries: int = 256,
+        max_persistent: int = MAX_PERSISTENT_SESSIONS,
+        clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self.ttl_seconds = ttl_seconds
+        self._db = db
+        self._admin_token = admin_token
         self._max_entries = max_entries
+        self._max_persistent = max(1, max_persistent)
+        self._clock = clock
+        # Serializes changes, including their database writes. Always taken before
+        # ``_lock``, which is held only briefly: validation runs on every API call
+        # and on the event loop, and must not wait for SQLite.
+        self._write_lock = threading.Lock()
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
+        self._persistent: dict[str, _PersistentSession] = {}
+        if db is not None:
+            for row in db.list_admin_sessions():
+                self._persistent[row["id_hash"]] = _PersistentSession(
+                    token_binding=row["token_binding"],
+                    created_at=_parse_iso_dt(row["created_at"]) or _NEVER,
+                    last_used_at=_parse_iso_dt(row["last_used_at"]) or _NEVER,
+                )
+
+    @staticmethod
+    def _hash_id(session_id: str) -> str:
+        return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+
+    def _bind_token(self, session_id: str) -> str:
+        return hmac.new(
+            session_id.encode("utf-8"),
+            b"watchdog-admin-session\0" + self._admin_token.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+
+    @staticmethod
+    def _is_from_future(entry: _PersistentSession, now: datetime) -> bool:
+        """True when the clock is well behind the one that wrote ``entry``.
+
+        Either clock may be the wrong one, so such a session is refused but kept:
+        it works again once the clock is right.
+        """
+        return max(entry.created_at, entry.last_used_at) > now + CLOCK_SKEW_TOLERANCE
+
+    @staticmethod
+    def _expires_at(entry: _PersistentSession) -> datetime:
+        return min(
+            entry.last_used_at + PERSISTENT_IDLE,
+            entry.created_at + PERSISTENT_MAX_AGE,
+        )
+
+    def _is_usable(self, entry: _PersistentSession, now: datetime) -> bool:
+        return not self._is_from_future(entry, now) and now < self._expires_at(entry)
 
     def _prune_locked(self, now: float) -> None:
         expired = [sid for sid, exp in self._sessions.items() if exp <= now]
@@ -60,32 +147,151 @@ class AdminSessionStore:
             oldest = next(iter(self._sessions))
             del self._sessions[oldest]
 
-    def issue(self) -> str:
-        now = time.monotonic()
+    def issue(self, *, persistent: bool = False) -> tuple[str, int]:
+        """Create a session and return its ID and cookie lifetime in seconds."""
         session_id = secrets.token_urlsafe(32)
+        if persistent and self._db is not None:
+            self._issue_persistent(self._db, session_id)
+            return session_id, int(PERSISTENT_IDLE.total_seconds())
+        now = time.monotonic()
         with self._lock:
             self._prune_locked(now)
             self._sessions[session_id] = now + self.ttl_seconds
-        return session_id
+        return session_id, self.ttl_seconds
 
-    def validate(self, session_id: str) -> bool:
+    def _issue_persistent(self, db: WatchdogDB, session_id: str) -> None:
+        self.cleanup()
+        now = self._clock()
+        id_hash = self._hash_id(session_id)
+        entry = _PersistentSession(self._bind_token(session_id), now, now)
+        with self._write_lock:
+            with self._lock:
+                # Make room: sessions from the future first, then least recently used.
+                by_age = sorted(
+                    self._persistent,
+                    key=lambda h: (
+                        not self._is_from_future(self._persistent[h], now),
+                        self._persistent[h].last_used_at,
+                    ),
+                )
+            excess = len(by_age) - self._max_persistent + 1
+            self._drop_persistent(by_age[: max(0, excess)])
+            db.insert_admin_session(
+                id_hash=id_hash,
+                token_binding=entry.token_binding,
+                created_at=now.isoformat(),
+            )
+            with self._lock:
+                self._persistent[id_hash] = entry
+
+    def _drop_persistent(self, id_hashes: list[str]) -> None:
+        """Forget sessions. Caller holds ``_write_lock``.
+
+        Deletes from the database first: if that fails, the caller sees the error
+        and can retry, instead of the session coming back after a restart.
+        """
+        with self._lock:
+            known = [h for h in id_hashes if h in self._persistent]
+        if known and self._db is not None:
+            self._db.delete_admin_sessions(known)
+        with self._lock:
+            for id_hash in known:
+                self._persistent.pop(id_hash, None)
+
+    def is_active(self, session_id: str) -> bool:
+        """Check a session without counting it as use. Never touches the database."""
         if not session_id:
             return False
-        now = time.monotonic()
         with self._lock:
             expires_at = self._sessions.get(session_id)
-            if expires_at is None:
+            if expires_at is not None:
+                if expires_at > time.monotonic():
+                    return True
+                del self._sessions[session_id]
                 return False
-            if expires_at <= now:
-                self._sessions.pop(session_id, None)
+            entry = self._persistent.get(self._hash_id(session_id))
+            if entry is None or not self._is_usable(entry, self._clock()):
                 return False
+            return hmac.compare_digest(
+                entry.token_binding, self._bind_token(session_id)
+            )
+
+    def validate(self, session_id: str) -> bool:
+        if self.is_active(session_id):
             return True
+        if session_id:
+            id_hash = self._hash_id(session_id)
+            with self._lock:
+                entry = self._persistent.get(id_hash)
+            if entry is not None and not hmac.compare_digest(
+                entry.token_binding, self._bind_token(session_id)
+            ):
+                # Issued for an earlier admin token: gone for good, even if that
+                # token is ever configured again.
+                with self._write_lock:
+                    self._drop_persistent([id_hash])
+        return False
+
+    def touch(self, session_id: str) -> int | None:
+        """Record use of a valid persistent session, at most once per hour.
+
+        Returns the new cookie lifetime in seconds when it was recorded, else None.
+        """
+        id_hash = self._hash_id(session_id)
+
+        def _due(now: datetime) -> _PersistentSession | None:
+            entry = self._persistent.get(id_hash)
+            if entry is None or now - entry.last_used_at < TOUCH_INTERVAL:
+                return None
+            return entry
+
+        with self._lock:
+            if _due(self._clock()) is None:
+                return None
+        with self._write_lock:
+            now = self._clock()
+            with self._lock:
+                entry = _due(now)
+                if entry is None:
+                    return None
+                entry.last_used_at = now
+                max_age = int((self._expires_at(entry) - now).total_seconds())
+            if self._db is not None:
+                try:
+                    self._db.touch_admin_session(id_hash, now.isoformat())
+                except sqlite3.Error:
+                    # The session still works; only its stored last use is stale.
+                    logger.warning("Could not store last use of a session", exc_info=True)
+        return max(0, max_age)
+
+    def cleanup(self) -> None:
+        """Delete expired persistent sessions."""
+        now = self._clock()
+        with self._write_lock:
+            with self._lock:
+                expired = [
+                    h
+                    for h, entry in self._persistent.items()
+                    if not self._is_from_future(entry, now)
+                    and now >= self._expires_at(entry)
+                ]
+            self._drop_persistent(expired)
 
     def revoke(self, session_id: str) -> None:
         if not session_id:
             return
-        with self._lock:
-            self._sessions.pop(session_id, None)
+        with self._write_lock:
+            with self._lock:
+                self._sessions.pop(session_id, None)
+            self._drop_persistent([self._hash_id(session_id)])
+
+    def revoke_all(self) -> None:
+        with self._write_lock:
+            if self._db is not None:
+                self._db.delete_all_admin_sessions()
+            with self._lock:
+                self._sessions.clear()
+                self._persistent.clear()
 
 
 class LoginRateLimiter:
@@ -398,8 +604,18 @@ def is_admin_authenticated(
     if session_store is not None:
         session_id = request.cookies.get(ADMIN_SESSION_COOKIE, "").strip()
         if session_id and session_store.validate(session_id):
+            _record_session_use(request, session_store, session_id)
             return True
     return False
+
+
+def _record_session_use(
+    request: Request, session_store: AdminSessionStore, session_id: str
+) -> None:
+    """Ask the response middleware to renew the cookie when the session was extended."""
+    max_age = session_store.touch(session_id)
+    if max_age is not None:
+        request.state.renew_admin_session = (session_id, max_age)
 
 
 def enforce_admin_access(
@@ -428,6 +644,7 @@ def enforce_admin_access(
                         status_code=403,
                         detail="Missing X-Requested-With header for cookie-authenticated request",
                     )
+            _record_session_use(request, session_store, session_id)
             return
     raise HTTPException(
         status_code=401,
