@@ -9,6 +9,10 @@
 #   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --push-telemetry
 #   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --push-all
 #
+# Encrypted mode (WATCHDOG_INGEST_MODE=encrypted in /root/.watchdog-env): everything goes
+# over HTTPS, and --push-logs, started by cron every minute, replaces UDP syslog. See
+# docs/router-setup.md.
+#
 # Tip: store secrets in /root/.watchdog-env (chmod 600) so cron does not expose
 # WATCHDOG_INGEST_TOKEN in crontab or process lists.
 
@@ -25,8 +29,33 @@ WATCHDOG_INGEST_PORT="${WATCHDOG_INGEST_PORT:-8081}"
 WATCHDOG_SYSLOG_PORT="${WATCHDOG_SYSLOG_PORT:-5514}"
 WATCHDOG_INGEST_TOKEN="${WATCHDOG_INGEST_TOKEN:-}"
 WATCHDOG_LOG_SIZE_KB="${WATCHDOG_LOG_SIZE_KB:-}"
+WATCHDOG_INGEST_MODE="${WATCHDOG_INGEST_MODE:-plain}"
+WATCHDOG_INGEST_TLS_PORT="${WATCHDOG_INGEST_TLS_PORT:-8443}"
 
 INGEST_BASE_URL="${WATCHDOG_INGEST_SCHEME}://${WATCHDOG_HOST}:${WATCHDOG_INGEST_PORT}"
+
+# Encrypted mode. The certificate is a copy of data/ingest-tls.crt from the host, and is
+# only valid for this name.
+TLS_NAME="openwrt-watchdog.internal"
+TLS_CERT="/root/ingest-tls.crt"
+TLS_TIMEOUT=10
+if [ "${WATCHDOG_INGEST_MODE}" = "encrypted" ]; then
+  INGEST_BASE_URL="https://${TLS_NAME}:${WATCHDOG_INGEST_TLS_PORT}"
+fi
+# In RAM. Unlike /tmp, only root can create files in /var/run.
+RUN_DIR="/var/run/watchdog"
+LOG_POLL_SECONDS=5
+LOG_RUN_SECONDS=56  # Less than a minute, so that the next cron run finds the lock free
+LOG_FEW_LINES=100
+LOG_MAX_LINES=4000
+LOG_PART_LINES=1000
+HTTPS_CLIENT=""
+HOSTS_BACKUP=""
+LOG_TMP=""
+LOGD_PID=""
+LOGD_ID=""
+SYNCED_LOGD_ID=""
+LAST_ID=""
 
 TMP_PAYLOAD=""
 LOCK_FILE="${WATCHDOG_LOCK_FILE:-/tmp/watchdog-shipper.lock}"
@@ -58,8 +87,22 @@ release_lock() {
   fi
 }
 
+# Undo the change to /etc/hosts, unless --setup got far enough to keep it.
+restore_hosts() {
+  if [ -n "${HOSTS_BACKUP}" ]; then
+    cat "${HOSTS_BACKUP}" > /etc/hosts
+    rm -f "${HOSTS_BACKUP}"
+    HOSTS_BACKUP=""
+  fi
+}
+
 cleanup_all() {
   cleanup_tmp
+  if [ -n "${LOG_TMP}" ]; then
+    rm -f "${LOG_TMP}.raw" "${LOG_TMP}.part" "${LOG_TMP}.pid"
+    LOG_TMP=""
+  fi
+  restore_hosts
   release_lock
 }
 
@@ -173,7 +216,112 @@ write_json_field() {
   printf '"'
 }
 
+fail() {
+  echo "ERROR: $*" >&2
+  return 1
+}
+
+make_run_dir() {
+  # no-ca stays empty; see https_post.
+  [ -d "${RUN_DIR}/no-ca" ] || ( umask 077 && mkdir -p "${RUN_DIR}/no-ca" )
+}
+
+# Encrypted mode never uses `wget`: GNU wget also trusts the system's certificates, and
+# BusyBox wget does not check any.
+find_https_client() {
+  [ -z "${HTTPS_CLIENT}" ] || return 0
+  if command -v curl >/dev/null 2>&1; then
+    HTTPS_CLIENT="curl"
+  elif command -v uclient-fetch >/dev/null 2>&1 \
+    && uclient-fetch --help 2>&1 | grep -q -- '--header'; then
+    HTTPS_CLIENT="uclient-fetch"
+  else
+    fail "encrypted mode needs curl on this OpenWrt version, because its wget cannot send the token. Run: opkg update && opkg install curl"
+  fi
+}
+
+check_hosts_entry() {
+  while read -r _address _name _; do
+    if [ "${_name}" = "${TLS_NAME}" ] && [ "${_address}" = "${WATCHDOG_HOST}" ]; then
+      return 0
+    fi
+  done < /etc/hosts
+  fail "/etc/hosts does not map ${TLS_NAME} to ${WATCHDOG_HOST}. Run --setup again"
+}
+
+# POST a file over HTTPS and print the reply. Only ${TLS_CERT} is trusted, not the system's
+# certificates. That matters for the token: uclient-fetch on OpenWrt 24.10 sends it before
+# it rejects a wrong name, but sends nothing to a server without this certificate's key.
+https_post() {
+  _url="$1"
+  _file="$2"
+  # curl and uclient-fetch may ignore a missing certificate file.
+  [ -s "${TLS_CERT}" ] || { missing_certificate; return 1; }
+  # Without the entry, the name would be looked up in DNS.
+  check_hosts_entry && find_https_client && make_run_dir || return 1
+  _rc=0
+  # The command's stdout goes to fd 3, this function's stdout. Its errors are captured.
+  if [ "${HTTPS_CLIENT}" = "curl" ]; then
+    _escaped_tok="$(printf '%s' "${WATCHDOG_INGEST_TOKEN}" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    # -q ignores ~/.curlrc. --capath replaces a certificate folder built into curl.
+    { _error="$(printf 'header = "Authorization: Bearer %s"\n' "${_escaped_tok}" \
+      | curl -q -fsS --connect-timeout 5 --max-time "${TLS_TIMEOUT}" \
+        --proto =https --noproxy '*' \
+        --cacert "${TLS_CERT}" --capath "${RUN_DIR}/no-ca" \
+        -K - \
+        -H "Content-Type: application/json" \
+        --data-binary "@${_file}" \
+        "${_url}" 2>&1 >&3)" || _rc=$?; } 3>&1
+  else
+    { _error="$(uclient-fetch -O - --no-proxy --timeout="${TLS_TIMEOUT}" \
+        --ca-certificate="${TLS_CERT}" \
+        --header="Content-Type: application/json" \
+        --header="Authorization: Bearer ${WATCHDOG_INGEST_TOKEN}" \
+        --post-file="${_file}" \
+        "${_url}" 2>&1 >&3)" || _rc=$?; } 3>&1
+  fi
+  [ "${_rc}" = "0" ] || explain_https_error "${_error}" || true
+  return "${_rc}"
+}
+
+missing_certificate() {
+  fail "${TLS_CERT} is missing or empty. From the Watchdog folder on the host, run: scp -O data/ingest-tls.crt root@<router>:${TLS_CERT}"
+}
+
+# Turn the output of a failed curl or uclient-fetch into one clear message.
+explain_https_error() {
+  _where="${WATCHDOG_HOST} port ${WATCHDOG_INGEST_TLS_PORT}"
+  case "$1" in
+    *'rror: 401'*|*'rror 401'*)
+      fail "wrong token. WATCHDOG_INGEST_TOKEN must match data/.ingest_token on the host" ;;
+    *'rror: 403'*|*'rror 403'*)
+      fail "Watchdog does not allow this router's address. Check WATCHDOG_ALLOWED_INGEST_IPS on the host" ;;
+    *'rror: 404'*|*'rror 404'*)
+      fail "this Watchdog is too old for encrypted logs. Update it on the host first" ;;
+    *'rror: 503'*|*'rror 503'*)
+      fail "Watchdog is busy, out of disk space, or has no ingest token. Try again, then check its log" ;;
+    *'rror: '[45][0-9][0-9]*|*'HTTP error '*)
+      fail "Watchdog refused the upload: $(printf '%s' "$1" | grep -i 'error' | head -n 1)" ;;
+    *'does not match'*|*'subject name matches'*)
+      fail "the certificate is for another name than ${TLS_NAME}. Copy data/ingest-tls.crt from the host again" ;;
+    *'certificate'*|*'verif'*)
+      if [ "$(date +%Y)" -lt 2020 ]; then
+        fail "the router's clock is wrong ($(date)), so it cannot check the certificate"
+      else
+        fail "${TLS_CERT} is not the certificate that ${_where} uses. Copy data/ingest-tls.crt from the host again. Also check the router's clock: $(date)"
+      fi ;;
+    *'imed out'*)
+      fail "no answer from ${_where}. Usually the host's firewall blocks TCP ${WATCHDOG_INGEST_TLS_PORT}, or the host is off" ;;
+    *)
+      fail "cannot connect to ${_where}. Check that Watchdog runs with its encrypted port on, and that the host's firewall allows it ($(printf '%s' "$1" | tail -n 1))" ;;
+  esac
+}
+
 http_post_file() {
+  if [ "${WATCHDOG_INGEST_MODE}" = "encrypted" ]; then
+    https_post "$1" "$2"
+    return $?
+  fi
   _url="$1"
   _file="$2"
   if command -v curl >/dev/null 2>&1; then
@@ -550,6 +698,398 @@ push_all() {
   push_telemetry
 }
 
+# --- Encrypted mode: logs ---
+#
+# logd numbers its entries. Watchdog replies with the last number it has, so nothing needs
+# to be remembered here between runs. backend/app/log_batches.py describes the format.
+
+# Set DISTANCE to $1 - $2. The numbers are 32 bits and wrap from 2147483647 to -2147483648.
+id_distance() {
+  DISTANCE=$(($1 - $2))
+  if [ "${DISTANCE}" -gt 2147483647 ]; then
+    DISTANCE=$((DISTANCE - 4294967296))
+  elif [ "${DISTANCE}" -lt -2147483648 ]; then
+    DISTANCE=$((DISTANCE + 4294967296))
+  fi
+}
+
+# Set LOGD_ID to logd's process ID and start time, which change when its numbers restart.
+read_logd_id() {
+  [ -n "${LOGD_PID}" ] || return 1
+  { read -r _stat < "/proc/${LOGD_PID}/stat"; } 2>/dev/null || return 1
+  case "${_stat}" in *'(logd) '*) ;; *) return 1 ;; esac
+  # shellcheck disable=SC2086
+  set -- ${_stat##*) }  # Starts at field 3
+  LOGD_ID="${LOGD_PID}-${20}"
+}
+
+find_logd() {
+  read_logd_id && return 0
+  LOGD_PID="$(pidof logd 2>/dev/null || true)"
+  LOGD_PID="${LOGD_PID%% *}"
+  read_logd_id || fail "logd, OpenWrt's log service, is not running"
+}
+
+seconds_up() {
+  read -r _uptime _ < /proc/uptime
+  SECONDS_UP="${_uptime%%.*}"
+}
+
+# Upload part of the log and set REPLY_ID to the last entry Watchdog has, or to nothing.
+upload_logs() {
+  read -r _boot < /proc/sys/kernel/random/boot_id || return 1
+  _now="$(date +%s)"
+  seconds_up
+  _reply="$(https_post "${INGEST_BASE_URL}/api/ingest/logs?boot=${_boot}&logd=${LOGD_ID}&now=${_now}&uptime=${_uptime}" "$1")" || return 1
+  case "${_reply}" in
+    *'"last_id":'*) ;;
+    *) fail "unexpected reply from Watchdog"; return 1 ;;
+  esac
+  REPLY_ID="${_reply#*\"last_id\":}"
+  REPLY_ID="${REPLY_ID%%[,\}]*}"
+  REPLY_ID="${REPLY_ID# }"
+  case "${REPLY_ID#-}" in
+    null) REPLY_ID="" ;;
+    ''|*[!0-9]*) fail "unexpected reply from Watchdog"; return 1 ;;
+  esac
+}
+
+# Write the newest log entries to ${LOG_TMP}.raw, starting at or before the first one
+# after LAST_ID if logd still has it. Sets FIRST_ID, COUNT, and SKIP, the number of entries
+# at the start that Watchdog already has.
+read_log() {
+  _max="${LOG_MAX_LINES}"
+  _lines="${LOG_FEW_LINES}"
+  while :; do
+    [ -n "${LAST_ID}" ] || _lines="${_max}"
+    if ! ubus -t 5 call log read "{\"lines\":${_lines},\"stream\":false}" > "${LOG_TMP}.raw" 2>/dev/null; then
+      # logd does not answer if the reply would be over 1 MB. That is about 4,000 normal
+      # lines, but fewer long ones.
+      if [ "${_lines}" -gt 1000 ]; then
+        _max=$((_lines - 1000))
+      else
+        _max=$((_lines / 2))
+      fi
+      if [ "${_max}" -lt 50 ]; then
+        fail "could not read the router's log"
+        return 1
+      fi
+      _lines="${_max}"
+      continue
+    fi
+    # Each entry is 7 lines, from line 3. The last line shows that nothing is cut off.
+    # shellcheck disable=SC2046
+    set -- $(awk '
+      /^\t\t\t"id": / { sub(/,$/, "", $2); if (!n++) first = $2; last = $2 }
+      END { if ($0 == "}") print n + 0, first, last }
+    ' "${LOG_TMP}.raw")
+    COUNT="${1:-}"
+    FIRST_ID="${2:-}"
+    if [ -z "${COUNT}" ]; then
+      fail "the router's log could not be read completely. Is /tmp full?"
+      return 1
+    fi
+    SKIP=0
+    [ "${COUNT}" -gt 0 ] && [ -n "${LAST_ID}" ] || return 0
+    id_distance "$3" "${LAST_ID}"
+    if [ "${DISTANCE}" -lt 0 ]; then
+      # Watchdog's number is not in this log, so send all of it.
+      LAST_ID=""
+      continue
+    fi
+    _behind="${DISTANCE}"
+    id_distance "$3" "${FIRST_ID}"
+    if [ "${DISTANCE}" -ne $((COUNT - 1)) ]; then
+      return 0  # Numbers are missing in between. Send it all; Watchdog skips repeats.
+    fi
+    if [ "${_behind}" -le "${COUNT}" ]; then
+      SKIP=$((COUNT - _behind))
+      return 0
+    fi
+    # Entries are missing before the first one. Read again with more lines, and with some
+    # to spare for new ones, unless this was already everything there is.
+    if [ "${COUNT}" -lt "${_lines}" ] || [ "${_lines}" -ge "${_max}" ]; then
+      return 0
+    fi
+    _lines=$((_behind + _behind / 4 + LOG_FEW_LINES))
+    [ "${_lines}" -le "${_max}" ] || _lines="${_max}"
+  done
+}
+
+# Send all log entries that Watchdog does not have yet.
+poll_logs() {
+  find_logd || return 1
+  if [ "${SYNCED_LOGD_ID}" != "${LOGD_ID}" ]; then
+    # An empty upload returns the last number. It also avoids reading a large log again
+    # and again while the host is off.
+    : > "${LOG_TMP}.part" || return 1
+    upload_logs "${LOG_TMP}.part" || return 1
+    LAST_ID="${REPLY_ID}"
+    SYNCED_LOGD_ID="${LOGD_ID}"
+  fi
+  read_log || return 1
+  if ! read_logd_id || [ "${LOGD_ID}" != "${SYNCED_LOGD_ID}" ]; then
+    return 0  # logd just restarted: this may be the new log. The next poll sorts it out.
+  fi
+  while [ "${SKIP}" -lt "${COUNT}" ]; do
+    _sent=$((SKIP + LOG_PART_LINES))
+    [ "${_sent}" -le "${COUNT}" ] || _sent="${COUNT}"
+    _end=$((2 + 7 * _sent))
+    if ! sed -n "$((3 + 7 * SKIP)),${_end}p;${_end}q" "${LOG_TMP}.raw" > "${LOG_TMP}.part" \
+      || ! upload_logs "${LOG_TMP}.part"; then
+      SYNCED_LOGD_ID=""
+      return 1
+    fi
+    # Accepted, so continue after it, even if Watchdog's last number did not change.
+    id_distance "$((FIRST_ID + _sent - 1))" 0
+    LAST_ID="${DISTANCE}"
+    SKIP="${_sent}"
+    seconds_up
+    [ "${SECONDS_UP}" -lt "${LOG_STOP_AT}" ] || return 0
+  done
+}
+
+push_logs() {
+  if [ "${WATCHDOG_INGEST_MODE}" != "encrypted" ]; then
+    fail "--push-logs needs WATCHDOG_INGEST_MODE=encrypted in /root/.watchdog-env"
+    exit 1
+  fi
+  require_token
+  find_https_client || exit 1
+  umask 077
+  make_run_dir
+  # Not the lock of --push-all, so that neither can hold up the other.
+  LOCK_FILE="${RUN_DIR}/logs.lock"
+  acquire_lock
+  trap 'exit 143' INT TERM
+  # Fixed names, so a killed run leaves at most one copy, which the next run replaces.
+  LOG_TMP="${RUN_DIR}/logs"
+  echo "$$" > "${LOG_TMP}.pid"
+  seconds_up
+  LOG_STOP_AT=$((SECONDS_UP + LOG_RUN_SECONDS))
+  while :; do
+    _status=0
+    poll_logs || _status=1
+    : > "${LOG_TMP}.raw"  # Free the memory while waiting
+    : > "${LOG_TMP}.part"
+    seconds_up
+    [ $((SECONDS_UP + LOG_POLL_SECONDS)) -lt "${LOG_STOP_AT}" ] || break
+    sleep "${LOG_POLL_SECONDS}"
+  done
+  exit "${_status}"
+}
+
+# Stop a running --push-logs, which may still use old settings.
+stop_log_push() {
+  { read -r _pid < "${RUN_DIR}/logs.pid"; } 2>/dev/null || return 0
+  case "${_pid}" in ''|*[!0-9]*) return 0 ;; esac
+  grep -q -- '--push-logs' "/proc/${_pid}/cmdline" 2>/dev/null || return 0
+  kill "${_pid}" 2>/dev/null || return 0
+  _tries=0
+  while [ -d "/proc/${_pid}" ] && [ "${_tries}" -lt 15 ]; do
+    sleep 1
+    _tries=$((_tries + 1))
+  done
+}
+
+# --- Encrypted mode: setup ---
+
+# Set the address of ${TLS_NAME} in /etc/hosts, or remove it if $1 is empty. Only touches
+# lines with this one name. Keeps a backup until the caller clears HOSTS_BACKUP.
+set_hosts_entry() {
+  make_run_dir
+  if ! awk -v name="${TLS_NAME}" -v address="$1" '
+    {
+      line = $0
+      sub(/#.*/, "", line)
+      n = split(line, field, /[ \t\r]+/)
+      if (n && field[n] == "") n--
+      first = (field[1] == "") ? 2 : 1
+      for (i = first + 1; i <= n; i++) {
+        if (field[i] != name) continue
+        if (n - first == 1) next
+        exit 1
+      }
+      print
+    }
+    END { if (address != "") print address " " name " # added by openwrt-shipper.sh" }
+  ' /etc/hosts > "${RUN_DIR}/hosts.new"; then
+    rm -f "${RUN_DIR}/hosts.new"
+    fail "a line in /etc/hosts lists ${TLS_NAME} together with other names. Remove it from that line, then run --setup again"
+    return 1
+  fi
+  if ! cmp -s /etc/hosts "${RUN_DIR}/hosts.new"; then
+    cat /etc/hosts > "${RUN_DIR}/hosts.old"
+    HOSTS_BACKUP="${RUN_DIR}/hosts.old"
+    cat "${RUN_DIR}/hosts.new" > /etc/hosts
+  fi
+  rm -f "${RUN_DIR}/hosts.new"
+}
+
+keep_hosts_entry() {
+  HOSTS_BACKUP=""
+  rm -f "${RUN_DIR}/hosts.old"
+}
+
+# Make the crontab hold exactly one --push-logs job for this script, or none if $1 is
+# empty. Restarts cron only after a change.
+set_log_cron_job() {
+  _crontab=/etc/crontabs/root
+  _script_name="${0##*/}"
+  if [ -n "$1" ] && [ -f "${_crontab}" ] && awk -v job="$1 --push-logs" '
+      !/^[ \t]*#/ && index($0, " " job) { found = 1 }
+      END { exit !found }
+    ' "${_crontab}"; then
+    return 0
+  fi
+  make_run_dir
+  {
+    [ ! -f "${_crontab}" ] || awk -v job="${_script_name} --push-logs" '
+      /^[ \t]*#/ || !index($0, job)
+    ' "${_crontab}"
+    [ -z "$1" ] || echo "* * * * * sh $1 --push-logs >/dev/null 2>&1"
+  } > "${RUN_DIR}/crontab.new" || return 1
+  if [ -f "${_crontab}" ] && cmp -s "${_crontab}" "${RUN_DIR}/crontab.new"; then
+    rm -f "${RUN_DIR}/crontab.new"
+    return 0
+  fi
+  ( umask 077 && cat "${RUN_DIR}/crontab.new" > "${_crontab}" ) || return 1
+  rm -f "${RUN_DIR}/crontab.new"
+  CRON_CHANGED=1
+}
+
+restart_cron() {
+  [ -x /etc/init.d/cron ] || return 1
+  /etc/init.d/cron enable && /etc/init.d/cron restart || return 1
+  _tries=0
+  while ! pidof crond >/dev/null 2>&1; do
+    _tries=$((_tries + 1))
+    [ "${_tries}" -lt 10 ] || return 1
+    sleep 1
+  done
+}
+
+check_certificate_file() {
+  [ -s "${TLS_CERT}" ] || { missing_certificate; return 1; }
+  if grep -q 'PRIVATE KEY' "${TLS_CERT}"; then
+    fail "${TLS_CERT} holds a private key, which must stay on the host. Delete it here and copy data/ingest-tls.crt instead"
+    return 1
+  fi
+  if [ "$(grep -c '^-----BEGIN CERTIFICATE-----' "${TLS_CERT}")" != "1" ] \
+    || ! grep -q '^-----END CERTIFICATE-----' "${TLS_CERT}"; then
+    fail "${TLS_CERT} is not exactly one complete certificate. Copy data/ingest-tls.crt from the host again"
+  fi
+}
+
+check_encrypted_settings() {
+  if ! printf '%s\n' "${WATCHDOG_HOST}" | grep -Eq '^([0-9]{1,3}(\.[0-9]{1,3}){3}|[0-9A-Fa-f:]*:[0-9A-Fa-f:.]*)$'; then
+    fail "encrypted mode needs an IP address in WATCHDOG_HOST, not a name"
+    return 1
+  fi
+  # Cron only knows what is in the file.
+  if ! (
+    unset WATCHDOG_INGEST_MODE WATCHDOG_INGEST_TOKEN WATCHDOG_INGEST_TLS_PORT _host
+    _host="${WATCHDOG_HOST}"
+    unset WATCHDOG_HOST
+    # shellcheck disable=SC1091
+    . /root/.watchdog-env
+    [ "${WATCHDOG_INGEST_MODE:-}" = "encrypted" ] \
+      && [ -n "${WATCHDOG_INGEST_TOKEN:-}" ] \
+      && [ "${WATCHDOG_HOST:-192.168.1.20}" = "${_host}" ] \
+      && [ "${WATCHDOG_INGEST_TLS_PORT:-8443}" = "${1}" ]
+  ) 2>/dev/null; then
+    fail "save WATCHDOG_INGEST_MODE=encrypted, WATCHDOG_HOST and WATCHDOG_INGEST_TOKEN in /root/.watchdog-env, because cron only reads that file"
+    return 1
+  fi
+  _script="$(readlink -f "$0" 2>/dev/null || true)"
+  case "${_script}" in
+    ''|/tmp/*|/var/*)
+      fail "copy this script to /root first, because cron must find it after a reboot"
+      return 1
+      ;;
+  esac
+}
+
+# Everything that can go wrong, checked before any log setting changes. If this fails, the
+# router keeps sending what it sent before.
+prepare_encrypted() {
+  trap 'exit 130' INT TERM
+  check_encrypted_settings "${WATCHDOG_INGEST_TLS_PORT}" \
+    && check_certificate_file \
+    && find_https_client \
+    && make_run_dir \
+    && set_hosts_entry "${WATCHDOG_HOST}" || return 1
+
+  echo "==> Testing an encrypted upload to ${WATCHDOG_HOST}:${WATCHDOG_INGEST_TLS_PORT}"
+  LOG_TMP="${RUN_DIR}/setup"
+  seconds_up
+  LOG_STOP_AT=$((SECONDS_UP + 120))
+  # Sends the current log, so it also shows that reading the log works. Watchdog drops
+  # lines that it already has from UDP.
+  poll_logs || return 1
+
+  CRON_CHANGED=0
+  _quiet_cron=0
+  # By default, cron logs each job it starts, which would be another line every minute.
+  # From level 9 it only logs problems.
+  if [ -z "$(uci -q get system.@system[0].cronloglevel 2>/dev/null || true)" ]; then
+    uci set system.@system[0].cronloglevel='9' && uci commit system || return 1
+    _quiet_cron=1
+    CRON_CHANGED=1
+  fi
+  if ! set_log_cron_job "${_script}"; then
+    fail "could not add the log job to /etc/crontabs/root"
+    return 1
+  fi
+  if [ "${CRON_CHANGED}" = "1" ] || ! pidof crond >/dev/null 2>&1; then
+    if ! restart_cron; then
+      set_log_cron_job "" || true
+      if [ "${_quiet_cron}" = "1" ]; then
+        uci -q delete system.@system[0].cronloglevel && uci commit system || true
+      fi
+      fail "cron is not running, so nothing would send the logs"
+      return 1
+    fi
+  fi
+  stop_log_push
+  keep_hosts_entry
+}
+
+# Back to plain: remove what encrypted mode added. Does nothing on other routers.
+leave_encrypted() {
+  CRON_CHANGED=0
+  if grep -q -- '--push-logs' /etc/crontabs/root 2>/dev/null; then
+    set_log_cron_job "" || true
+  fi
+  if [ "${CRON_CHANGED}" = "1" ]; then
+    restart_cron || true
+    echo "==> Removed the cron job for encrypted logs"
+  fi
+  stop_log_push
+  if grep -Eq "^[^#]*${TLS_NAME}" /etc/hosts 2>/dev/null; then
+    set_hosts_entry "" || true
+    keep_hosts_entry
+  fi
+}
+
+# Turn off the UDP log, but only if it goes to Watchdog.
+remove_udp_log() {
+  _log_ip="$(uci -q get system.@system[0].log_ip 2>/dev/null || true)"
+  [ -n "${_log_ip}" ] || return 0
+  _log_port="$(uci -q get system.@system[0].log_port 2>/dev/null || true)"
+  _log_port="${_log_port:-514}"
+  if [ "${_log_ip}" = "${WATCHDOG_HOST}" ] && [ "${_log_port}" = "${WATCHDOG_SYSLOG_PORT}" ]; then
+    uci delete system.@system[0].log_ip
+    uci -q delete system.@system[0].log_port || true
+    uci -q delete system.@system[0].log_proto || true
+    _sys_changed=1
+  else
+    echo "==> Kept your other log server: the router still sends its log unencrypted to ${_log_ip}:${_log_port}."
+    echo "    If that is an old address of Watchdog, remove it:"
+    echo "    uci delete system.@system[0].log_ip; uci commit system; /etc/init.d/log restart"
+  fi
+}
+
 recommend_log_size_kb() {
   if [ -n "${WATCHDOG_LOG_SIZE_KB}" ]; then
     case "${WATCHDOG_LOG_SIZE_KB}" in
@@ -593,13 +1133,18 @@ keep_files_on_upgrade() {
   esac
 
   _missing=""
-  for _file in "${_script}" /root/.watchdog-env; do
+  _certificate=""
+  if [ "${WATCHDOG_INGEST_MODE}" = "encrypted" ]; then
+    _certificate="${TLS_CERT}"
+  fi
+  # shellcheck disable=SC2086
+  for _file in "${_script}" /root/.watchdog-env ${_certificate}; do
     if ! grep -qxF -- "${_file}" "${_conf}" 2>/dev/null; then
       _missing="${_missing}${_file}
 "
     fi
   done
-  # Skip the flash write when both files are already listed.
+  # Skip the flash write when all files are already listed.
   [ -n "${_missing}" ] || return 0
 
   # Do not join the first new line onto a last line that has no newline.
@@ -608,7 +1153,7 @@ keep_files_on_upgrade() {
 ${_missing}"
   fi
   printf '%s' "${_missing}" >> "${_conf}" || return 1
-  echo "==> Added this script and /root/.watchdog-env to ${_conf}, so they survive upgrades that keep settings"
+  echo "==> Added this script and /root/.watchdog-env${_certificate:+ and ${_certificate}} to ${_conf}, so they survive upgrades that keep settings"
 }
 
 setup_openwrt() {
@@ -618,7 +1163,15 @@ setup_openwrt() {
     exit 1
   fi
 
-  echo "==> Configuring OpenWrt dnsmasq query logging (extra) + remote UDP syslog -> ${WATCHDOG_HOST}:${WATCHDOG_SYSLOG_PORT}"
+  if [ "${WATCHDOG_INGEST_MODE}" = "encrypted" ]; then
+    if ! prepare_encrypted; then
+      echo "Encrypted mode is not on. The log settings did not change." >&2
+      exit 1
+    fi
+    echo "==> It works. Turning on dnsmasq query logging (extra) and encrypted logs"
+  else
+    echo "==> Configuring OpenWrt dnsmasq query logging (extra) + remote UDP syslog -> ${WATCHDOG_HOST}:${WATCHDOG_SYSLOG_PORT}"
+  fi
 
   _dhcp_changed=0
   if [ "$(uci -q get dhcp.@dnsmasq[0].logqueries 2>/dev/null || true)" != "1" ]; then
@@ -636,18 +1189,22 @@ setup_openwrt() {
   fi
 
   _sys_changed=0
-  if [ "$(uci -q get system.@system[0].log_ip 2>/dev/null || true)" != "${WATCHDOG_HOST}" ]; then
-    uci set system.@system[0].log_ip="${WATCHDOG_HOST}"
-    _sys_changed=1
-  fi
-  if [ "$(uci -q get system.@system[0].log_port 2>/dev/null || true)" != "${WATCHDOG_SYSLOG_PORT}" ]; then
-    uci set system.@system[0].log_port="${WATCHDOG_SYSLOG_PORT}"
-    _sys_changed=1
-  fi
-  # Keep UDP (fire-and-forget) so logd/dnsmasq never block if the Watchdog host is asleep.
-  if [ "$(uci -q get system.@system[0].log_proto 2>/dev/null || true)" != "udp" ]; then
-    uci set system.@system[0].log_proto='udp'
-    _sys_changed=1
+  if [ "${WATCHDOG_INGEST_MODE}" = "encrypted" ]; then
+    remove_udp_log
+  else
+    if [ "$(uci -q get system.@system[0].log_ip 2>/dev/null || true)" != "${WATCHDOG_HOST}" ]; then
+      uci set system.@system[0].log_ip="${WATCHDOG_HOST}"
+      _sys_changed=1
+    fi
+    if [ "$(uci -q get system.@system[0].log_port 2>/dev/null || true)" != "${WATCHDOG_SYSLOG_PORT}" ]; then
+      uci set system.@system[0].log_port="${WATCHDOG_SYSLOG_PORT}"
+      _sys_changed=1
+    fi
+    # Keep UDP (fire-and-forget) so logd/dnsmasq never block if the Watchdog host is asleep.
+    if [ "$(uci -q get system.@system[0].log_proto 2>/dev/null || true)" != "udp" ]; then
+      uci set system.@system[0].log_proto='udp'
+      _sys_changed=1
+    fi
   fi
   # Size the in-memory logd ring buffer for log-queries=extra so DNS traffic does not
   # evict kernel/firewall/Wi-Fi logs every minute while the Watchdog host is offline.
@@ -673,6 +1230,10 @@ setup_openwrt() {
     echo "WARNING: /etc/sysupgrade.conf was not updated, so an OpenWrt upgrade may remove this script and /root/.watchdog-env" >&2
   fi
 
+  if [ "${WATCHDOG_INGEST_MODE}" != "encrypted" ]; then
+    leave_encrypted
+  fi
+
   # Restart logd before dnsmasq so dnsmasq's ujail bind-mounts the fresh /dev/log socket.
   if [ -x /etc/init.d/log ]; then
     /etc/init.d/log restart
@@ -691,6 +1252,16 @@ setup_openwrt() {
   echo "==> Pushing initial passive router telemetry..."
   push_telemetry
 
+  if [ "${WATCHDOG_INGEST_MODE}" = "encrypted" ]; then
+    echo "==> Done! Logs, leases and router status now go to Watchdog encrypted."
+    if ! grep -Eq '^[^#]*--push-all' /etc/crontabs/root 2>/dev/null; then
+      echo "==> Add the cron job for leases and status, then restart cron:"
+      echo "    */2 * * * * sh ${_script} --push-all >/dev/null 2>&1"
+    fi
+    echo "==> If this router used plain mode before, replace the ingest token: the old one crossed your network unencrypted. See docs/router-setup.md"
+    return 0
+  fi
+
   echo "==> Done! Save credentials in /root/.watchdog-env (chmod 600):"
   echo "    WATCHDOG_HOST=${WATCHDOG_HOST}"
   echo "    WATCHDOG_INGEST_SCHEME=${WATCHDOG_INGEST_SCHEME}"
@@ -701,13 +1272,23 @@ setup_openwrt() {
   echo "    (or every 5 minutes: */5 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1)"
 }
 
+case "${WATCHDOG_INGEST_MODE}" in
+  plain|encrypted) ;;
+  *)
+    # Never guess: a typo must not send anything unencrypted.
+    fail "WATCHDOG_INGEST_MODE must be plain or encrypted"
+    exit 1
+    ;;
+esac
+
 case "${1:-}" in
   --setup) setup_openwrt ;;
   --push-leases) push_leases ;;
   --push-telemetry) push_telemetry ;;
   --push-all) push_all ;;
+  --push-logs) push_logs ;;
   *)
-    echo "Usage: WATCHDOG_HOST=<thinkpad-ip> WATCHDOG_INGEST_TOKEN=<token> $0 [--setup | --push-leases | --push-telemetry | --push-all]"
+    echo "Usage: WATCHDOG_HOST=<host-ip> WATCHDOG_INGEST_TOKEN=<token> $0 [--setup | --push-leases | --push-telemetry | --push-all | --push-logs]"
     exit 1
     ;;
 esac

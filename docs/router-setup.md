@@ -6,6 +6,8 @@ The [quick start](../README.md#quick-start) covers installation. This page expla
 
 It uses tools found on a normal OpenWrt install: `uci`, `awk`, `ubus`, `iwinfo`, `ip`, and `curl` or `wget`. It also reads `bridge` or `brctl`, and `wg`, when present. Missing tools only leave out the matching data.
 
+[Encrypted mode](#encrypted-mode) also needs nothing extra on OpenWrt 24.10 and newer. On 23.05 it needs `curl` (`opkg update && opkg install curl`), because the built-in `wget` cannot send the token.
+
 With `curl`, the token is passed over standard input so it does not show up in the process list. With `wget`, it is briefly visible in the process list on the router.
 
 ## What `--setup` changes
@@ -20,11 +22,13 @@ These changes are saved to the router's flash once:
 | `system.@system[0].log_size` | Raised to 512 KB (128 MB RAM or more) or 2048 KB (256 MB or more), never lowered. This buffer is in RAM. Set `WATCHDOG_LOG_SIZE_KB` to choose a size. |
 | `/etc/sysupgrade.conf` | Adds `/root/openwrt-shipper.sh` (or wherever you put the script) and `/root/.watchdog-env`, so they [survive an OpenWrt upgrade](#openwrt-upgrades) |
 
-It then restarts the log service and `dnsmasq`, and sends the first leases and status. It does not add the cron job; the quick start does that separately.
+It then restarts the log service and `dnsmasq`, and sends the first leases and status. It does not add the cron job for leases and status; the quick start does that separately.
+
+[Encrypted mode](#what-changes-on-the-router) changes some of these.
 
 ## What it sends
 
-- **All the time:** the router's system log over UDP. Watchdog keeps the `dnsmasq` and `hostapd` lines and ignores the rest.
+- **All the time:** the router's system log, over UDP or in [encrypted mode](#encrypted-mode) every 5 seconds over HTTPS. Watchdog keeps the `dnsmasq` and `hostapd` lines and ignores the rest.
 - **At each cron run:** DHCP leases, hostname and OpenWrt version, load, memory, temperature, interface counters, Ethernet link state, WAN status, neighbor table, bridge table, connected Wi-Fi clients, and WireGuard peers. WireGuard private and preshared keys are never sent.
 
 Cron runs only read. Temporary files go to `/tmp`, which is in RAM. A lock file and a 5-second timeout stop runs from piling up when the host is off.
@@ -41,12 +45,108 @@ Keep them in `/root/.watchdog-env`, readable only by root (`chmod 600`):
 | `WATCHDOG_INGEST_PORT` | `8081` |
 | `WATCHDOG_SYSLOG_PORT` | `5514` |
 | `WATCHDOG_LOG_SIZE_KB` | Chosen from the router's RAM |
+| `WATCHDOG_INGEST_MODE` | `plain`. Set to `encrypted` for [encrypted mode](#encrypted-mode). |
+| `WATCHDOG_INGEST_TLS_PORT` | `8443`. Only used in encrypted mode, which ignores `WATCHDOG_INGEST_SCHEME` and `WATCHDOG_INGEST_PORT`. |
 
-Run `--setup` again after changing the host or the syslog port. You can also run `--push-leases` or `--push-telemetry` on their own.
+Run `--setup` again after changing the host, the mode, or the syslog port. You can also run `--push-leases` or `--push-telemetry` on their own.
 
-### Use HTTPS for uploads
+### Use your own TLS proxy
 
-Watchdog serves port `8081` over plain HTTP. It also has an [encrypted port](./configuration.md#encrypted-upload-port), but this script cannot use it yet. To encrypt uploads now, put a TLS proxy in front of it and set `WATCHDOG_INGEST_SCHEME=https` and the proxy's port. If you use the IP allowlist, it will then see the proxy's address instead of the router's. The UDP log stream stays unencrypted.
+[Encrypted mode](#encrypted-mode) is simpler and also covers the logs. If you already have a TLS proxy in front of port `8081`, `WATCHDOG_INGEST_SCHEME=https` with the proxy's port keeps working. The proxy needs a certificate that the router already trusts. If you use the IP allowlist, it sees the proxy's address instead of the router's. The UDP log stream stays unencrypted.
+
+## Encrypted mode
+
+By default, logs and uploads cross your network unencrypted. In encrypted mode, the router sends leases, status, and logs over HTTPS to port `8443`, and stops sending logs over UDP. It is optional. It also recovers logs after a short outage: the router sends what is still in its log, up to about 4,000 lines.
+
+The router trusts exactly one certificate, the one your Watchdog created. If anything is wrong with it, uploads stop. They never go back to plain HTTP.
+
+### Switch to encrypted
+
+You need a Watchdog version that has this port, and the matching script.
+
+**1. Check the host.** `ingest_tls_status` must be `on`:
+
+```bash
+curl -s http://127.0.0.1:8080/api/health | grep -o '"ingest_tls_status":"[a-z]*"'
+```
+
+**2. Open TCP port `8443` in the host's firewall**, if it has one, for the router only:
+
+```bash
+# ufw
+sudo ufw allow from 192.168.1.1 to any port 8443 proto tcp
+
+# firewalld
+sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.1" port port="8443" protocol="tcp" accept'
+sudo firewall-cmd --reload
+```
+
+**3. Copy the new script and the certificate**, from the Watchdog folder on the host. Copy the `.crt` file, never the `.key` file:
+
+```bash
+ssh root@192.168.1.1 'cp /root/openwrt-shipper.sh /root/openwrt-shipper.sh.bak'
+scp -O scripts/openwrt-shipper.sh root@192.168.1.1:/root/openwrt-shipper.sh
+scp -O data/ingest-tls.crt root@192.168.1.1:/root/ingest-tls.crt
+```
+
+**4. Turn it on**, on the router:
+
+```sh
+echo 'WATCHDOG_INGEST_MODE=encrypted' >> /root/.watchdog-env
+sh /root/openwrt-shipper.sh --setup
+```
+
+If you chose another `WATCHDOG_INGEST_TLS_PORT` on the host, add the same line to `/root/.watchdog-env` first.
+
+`--setup` first sends the current log encrypted. Only if that works does it turn off the UDP log. If it fails, it says why, and logs keep going over UDP. **Uploads by cron already use the new mode at that point**, so fix the problem, or set `WATCHDOG_INGEST_MODE=plain` until you can.
+
+**5. Check that new DNS lookups appear** in the dashboard. The first ones can take a minute.
+
+**6. Replace the ingest token.** The old one crossed your network unencrypted, so someone may have read it. On the host, move the old one away and start Watchdog again with your usual settings. That creates a new token:
+
+```bash
+mv data/.ingest_token data/.ingest_token.old
+./scripts/run-podman.sh   # with your usual WATCHDOG_* settings
+cat data/.ingest_token
+```
+
+If you pass your own `WATCHDOG_INGEST_TOKEN`, choose a new one there instead. Then put the new token in `/root/.watchdog-env` on the router and run `sh /root/openwrt-shipper.sh --push-all` to test it. Logs from the time between are sent afterwards.
+
+Ports `8081` and `5514` stay open on the host. If no other device uses them, you can remove their firewall rules, which makes [going back](#switch-back-to-plain) one step longer.
+
+### What changes on the router
+
+| Setting | Change |
+|---|---|
+| `system.@system[0].log_ip`, `log_port`, `log_proto` | Removed if they point to Watchdog. **Another log server stays**, and `--setup` tells you about it. |
+| `/etc/crontabs/root` | Adds a job that runs `--push-logs` every minute. It replaces the UDP log, so `--setup` does not turn off UDP unless this job is in place and cron is running. |
+| `system.@system[0].cronloglevel` | Set to `9` if you had not set it. Otherwise cron adds a line to the log each time it starts a job. Problems are still logged. |
+| `/etc/hosts` | Adds `192.168.1.20 openwrt-watchdog.internal`, the name in the certificate. Other lines are not changed. |
+| `/etc/sysupgrade.conf` | Also lists `/root/ingest-tls.crt` |
+
+- **The name is visible on your network.** `dnsmasq` answers from `/etc/hosts`, so any device can look up `openwrt-watchdog.internal` and see the host's address. A reverse lookup of that address may show this name instead of the host's own. Neither gives access to anything. The built-in `uclient-fetch` can only find the name this way.
+- **Load is small.** Each poll reads the newest 100 lines, and more only if more are new. Files are kept in RAM, in a folder only root can read, and removed after each run. Nothing is written to flash.
+- **It does not pile up.** Each run ends within a minute and has its own lock, so a slow upload of leases does not hold up logs, or the other way around.
+
+### Change the host's address
+
+Change `WATCHDOG_HOST` in `/root/.watchdog-env` and run `sh /root/openwrt-shipper.sh --setup` again. It updates `/etc/hosts`. The certificate stays the same. Give the host a fixed address to avoid this.
+
+### Replace the certificate
+
+Only needed if you delete the key on the host or it leaks. After [creating new files](./configuration.md#encrypted-upload-port), copy `data/ingest-tls.crt` to the router again as in step 3. Nothing else changes.
+
+### Switch back to plain
+
+1. Make sure that ports `8081/tcp` and `5514/udp` are open for the router in the host's firewall.
+2. On the router, change the mode and run `--setup` again:
+
+   ```sh
+   sed -i 's/^WATCHDOG_INGEST_MODE=.*/WATCHDOG_INGEST_MODE=plain/' /root/.watchdog-env
+   sh /root/openwrt-shipper.sh --setup
+   ```
+
+This turns UDP logging on again, and removes the log job and the `/etc/hosts` line. The certificate and `cronloglevel` stay; they do no harm, and [Undo the setup](#undo-the-setup) removes them. The same `--setup` run replaces any other remote log server, as it always does in plain mode.
 
 ## Update the script
 
@@ -66,19 +166,19 @@ If you set up the router with 0.4.0 or earlier, also [add both files to the upgr
 
 | | Upgrade that keeps settings | Upgrade without keeping settings, or a factory reset |
 |---|---|---|
-| Log and DNS settings, cron job | Kept | Lost |
-| `/root/openwrt-shipper.sh`, `/root/.watchdog-env` | Kept only if listed in `/etc/sysupgrade.conf` | Lost |
-| What to do afterwards | Nothing, if both files were listed | Repeat steps 2 and 3 of the [quick start](../README.md#quick-start) |
+| Log and DNS settings, cron jobs, `/etc/hosts` | Kept | Lost |
+| `/root/openwrt-shipper.sh`, `/root/.watchdog-env`, and in encrypted mode `/root/ingest-tls.crt` | Kept only if listed in `/etc/sysupgrade.conf` | Lost |
+| What to do afterwards | Nothing, if the files were listed | Repeat steps 2 and 3 of the [quick start](../README.md#quick-start) |
 
-If only the two files are lost, DNS logs keep arriving but leases and router status stop. To fix that, copy the script to the router and create `/root/.watchdog-env` again, as in the quick start. The cron job is still there, so do not add it twice.
+If only the two files are lost, DNS logs keep arriving but leases and router status stop. To fix that, copy the script to the router and create `/root/.watchdog-env` again, as in the quick start. The cron job is still there, so do not add it twice. In encrypted mode, DNS logs stop too, and the certificate must be copied again as well.
 
 Before an upgrade, check on the router that both files will be kept:
 
 ```sh
-sysupgrade -l | grep -E 'openwrt-shipper|watchdog-env'
+sysupgrade -l | grep -E 'openwrt-shipper|watchdog-env|ingest-tls'
 ```
 
-This should print both paths.
+This should print both paths, and in encrypted mode also `/root/ingest-tls.crt`.
 
 **Router backups will contain your ingest token.** The same list decides what goes into a backup made in LuCI or with `sysupgrade -b`, and `.watchdog-env` holds the token. Store those backups somewhere private.
 
@@ -96,7 +196,18 @@ If your script is somewhere else, change the path.
 
 ## Undo the setup
 
-On the router, delete the `openwrt-shipper.sh` line with `crontab -e`, then:
+On the router, delete the lines with `openwrt-shipper.sh` with `crontab -e`. **If you used encrypted mode**, also run:
+
+```sh
+sed -i '/^[0-9A-Fa-f.:]* openwrt-watchdog\.internal # added by openwrt-shipper\.sh$/d' /etc/hosts
+sed -i '\|^/root/ingest-tls\.crt$|d' /etc/sysupgrade.conf
+rm -f /root/ingest-tls.crt
+uci -q delete system.@system[0].cronloglevel
+uci commit system
+/etc/init.d/cron restart
+```
+
+Then, in both modes:
 
 ```sh
 uci -q delete dhcp.@dnsmasq[0].logqueries

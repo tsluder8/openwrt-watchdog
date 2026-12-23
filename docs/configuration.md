@@ -32,7 +32,7 @@ A few options (webhook, notification level, alert thresholds) can also be change
 | `WATCHDOG_RETENTION_DAYS` | `14` | Days to keep detailed history. Open alerts are kept, and daily WireGuard totals stay for at least 90 days. |
 | `WATCHDOG_HTTP_PORT` | `8080` | Dashboard port on the host |
 | `WATCHDOG_INGEST_PORT` | `8081` | Upload port on the host. Set the same value on the router. |
-| `WATCHDOG_INGEST_TLS_PORT` | `8443` | [Encrypted upload port](#encrypted-upload-port) on the host. `0` turns it off. |
+| `WATCHDOG_INGEST_TLS_PORT` | `8443` | [Encrypted upload port](#encrypted-upload-port) on the host. `0` turns it off. Set the same value on the router if it uses encrypted mode. |
 | `WATCHDOG_SYSLOG_PORT` | `5514` | Log port on the host. Set the same value on the router. |
 | `WATCHDOG_SYSLOG_TZ` | Empty | Router time zone, such as `America/Denver`, if log times are wrong. Not needed for logs with full ISO timestamps. |
 | `WATCHDOG_USE_SYSTEMD` | `auto` | Start through `systemd --user`, so the container keeps running after you close the terminal. `0` turns this off. |
@@ -99,16 +99,16 @@ Ports `8081`, `8443`, and `5514` listen on all of the host's network interfaces.
 
 ## Encrypted upload port
 
-Watchdog also accepts router uploads over HTTPS (TLS 1.2 or newer) on port `8443`, with the same token, IP allowlist, and limits as port `8081`. **The router script does not use it yet.** Steps for the router come in a later release, so there is nothing to do now, and ports `8081` and `5514` work as before.
+Watchdog also accepts router uploads over HTTPS (TLS 1.2 or newer) on port `8443`, with the same token, IP allowlist, and limits as port `8081`. The router uses it only after you [switch it to encrypted mode](./router-setup.md#encrypted-mode). Until then, it keeps using ports `8081` and `5514`.
 
 On first start, Watchdog creates two files in the data folder:
 
 | File | Purpose |
 |---|---|
 | `ingest-tls.key` | Private key. Keep it on the host, and include it in backups. |
-| `ingest-tls.crt` | Certificate for the name `openwrt-watchdog.internal`, valid from 2020 to 2049. The router will trust exactly this one. |
+| `ingest-tls.crt` | Certificate for the name `openwrt-watchdog.internal`, valid from 2020 to 2049. In encrypted mode, the router trusts exactly this one. |
 
-Watchdog never replaces these files. If only the certificate is lost, the next start creates the same one again. To get a new key and certificate, delete both files and restart Watchdog. Routers that trust the old certificate then need the new one.
+Watchdog never replaces these files. If only the certificate is lost, the next start creates the same one again. To get a new key and certificate, delete both files and restart Watchdog. Routers that trust the old certificate then [need the new one](./router-setup.md#replace-the-certificate).
 
 **If the port is already in use**, the start script prints a warning and starts Watchdog without it. It does the same if `WATCHDOG_CORS_ORIGINS` contains that port, because Tailscale Serve or your proxy then needs it. Choose another port with `WATCHDOG_INGEST_TLS_PORT`.
 

@@ -123,7 +123,7 @@ Also included: WireGuard transfer history for 24 hours, 7 days, and 30 days, WAN
 |---|---|---|---|
 | `8080/tcp` | This computer only | Cross-site request checks, optional admin token | Dashboard and API |
 | `8081/tcp` | Local network | Token, plus an IP allowlist if set | Router leases and status |
-| `8443/tcp` | Local network | HTTPS, and the same as `8081` | Encrypted uploads. [Not used by the router yet.](./docs/configuration.md#encrypted-upload-port) |
+| `8443/tcp` | Local network | HTTPS, and the same as `8081` | Encrypted uploads. Only used if you [turn on encrypted mode](./docs/router-setup.md#encrypted-mode). |
 | `5514/udp` | Local network | IP allowlist if set, rate limit | Router DNS and Wi-Fi logs |
 
 ### What leaves your network
@@ -141,8 +141,8 @@ Each can be changed in the [configuration](./docs/configuration.md). Building th
 
 - **It only sees DNS that goes through the router.** Devices using their own encrypted DNS or a VPN bypass it. Watchdog flags lookups that suggest this, but does not block them.
 - **It does not inspect traffic.** You see which names were looked up, not what was sent or how much data each device used.
-- **Data is lost while the host is off.** The router does not store it for later, which avoids wearing its flash or filling its memory. The dashboard marks the gaps.
-- **Router logs cross your network unencrypted.** UDP syslog has no encryption or login, and uploads use plain HTTP unless you [add TLS](./docs/router-setup.md#use-https-for-uploads). Use a network you trust, and set the IP allowlist.
+- **Data is lost while the host is off.** The router does not store it for later, which avoids wearing its flash or filling its memory. The dashboard marks the gaps. In [encrypted mode](./docs/router-setup.md#encrypted-mode), logs from a short outage are recovered from the router's memory.
+- **Router logs cross your network unencrypted.** By default, UDP syslog has no encryption or login, and uploads use plain HTTP. Use a network you trust, and set the IP allowlist, or switch the router to [encrypted mode](./docs/router-setup.md#encrypted-mode).
 - **Rules are heuristics.** Expect some false alarms, and do not treat a quiet dashboard as proof that nothing is wrong.
 - **It watches; it does not protect.** It never blocks anything by itself.
 - **DNS history is sensitive.** Anyone who can open the dashboard can read it. On the host itself there is no sign-in by default. [Sign-in](./docs/remote-access.md#sign-in) turns on when you set it up for other devices.
