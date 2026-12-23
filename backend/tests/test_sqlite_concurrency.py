@@ -450,3 +450,65 @@ def test_pooled_read_connections_stay_healthy_across_prune_and_vacuum(
         assert db.list_dns_logs(limit=5)[0]["domain"] == "fresh.example.test"
     finally:
         db.close()
+
+
+def _start_slow_reader(
+    db: WatchdogDB, release: threading.Event, results: list[object]
+) -> threading.Thread:
+    """Start a thread that holds a read open until ``release`` is set."""
+    reading = threading.Event()
+
+    def _read() -> None:
+        try:
+            with db._read_connection() as conn:
+                conn.execute("SELECT 1").fetchone()
+                reading.set()
+                release.wait(5)
+                results.append(conn.execute("SELECT 42").fetchone()[0])
+        except sqlite3.Error as exc:
+            results.append(exc)
+
+    thread = threading.Thread(target=_read)
+    thread.start()
+    assert reading.wait(5)
+    return thread
+
+
+def test_close_waits_for_reads_in_other_threads(tmp_path: Path) -> None:
+    db = WatchdogDB(tmp_path / "watchdog.db")
+    release = threading.Event()
+    results: list[object] = []
+    reader = _start_slow_reader(db, release, results)
+
+    closer = threading.Thread(target=db.close)
+    closer.start()
+    closer.join(0.2)
+    assert closer.is_alive()
+
+    # New reads are refused while the running one finishes.
+    with pytest.raises(sqlite3.ProgrammingError):
+        with db._read_connection():
+            pass
+
+    release.set()
+    reader.join(5)
+    closer.join(5)
+    assert not closer.is_alive()
+    assert results == [42]
+    with pytest.raises(sqlite3.ProgrammingError):
+        db._conn.execute("SELECT 1")
+
+
+def test_close_leaves_a_stuck_read_open_instead_of_closing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(WatchdogDB, "CLOSE_WAIT_SECONDS", 0.05)
+    db = WatchdogDB(tmp_path / "watchdog.db")
+    release = threading.Event()
+    results: list[object] = []
+    reader = _start_slow_reader(db, release, results)
+
+    db.close()
+    release.set()
+    reader.join(5)
+    assert results == [42]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import weakref
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -19,6 +20,7 @@ class ConnectionMixin:
     SQLITE_JOURNAL_SIZE_LIMIT = 16_777_216  # 16 MiB WAL size cap
     SQLITE_CACHE_SIZE_KIB = -8000  # ~8 MB page cache cap
     SQLITE_READ_CACHE_SIZE_KIB = -4000  # ~4 MB page cache cap per reader thread
+    CLOSE_WAIT_SECONDS = 5.0  # how long close() waits for reads in other threads
     VACUUM_MIN_FREELIST_RATIO = 0.25
     VACUUM_MIN_FREELIST_PAGES = 1000
 
@@ -41,6 +43,9 @@ class ConnectionMixin:
         self.service_check_interval_seconds: int = 300
         self._lock = threading.RLock()
         self._read_conns_lock = threading.Lock()
+        self._reads_idle = threading.Condition(self._read_conns_lock)
+        # Reads in progress, by ``id(connection)``.
+        self._active_reads: Counter[int] = Counter()
         self._read_local = threading.local()
         self._read_conns: dict[
             int, tuple[weakref.ref[threading.Thread], sqlite3.Connection]
@@ -146,22 +151,48 @@ class ConnectionMixin:
                     )
                 yield self._conn
             return
-        yield self._read_conn()
+        conn = self._read_conn()
+        key = id(conn)
+        with self._read_conns_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            self._active_reads[key] += 1
+        try:
+            yield conn
+        finally:
+            with self._read_conns_lock:
+                self._active_reads[key] -= 1
+                if self._active_reads[key] <= 0:
+                    del self._active_reads[key]
+                    self._reads_idle.notify_all()
 
     def close(self) -> None:
+        """Close every connection once reads running in other threads finish.
+
+        Closing a SQLite connection while another thread is using it can crash the
+        process, so one still busy after ``CLOSE_WAIT_SECONDS`` is left open.
+        """
         if not self._closed:
             try:
                 self.query_baselines.flush()
             except sqlite3.Error:
                 pass
-        with self._lock:
+        # Wait without holding ``self._lock``, which a running read may need.
+        with self._read_conns_lock:
             if self._closed:
                 return
             self._closed = True
-            with self._read_conns_lock:
-                read_conns = [conn for _, conn in self._read_conns.values()]
-                self._read_conns.clear()
-                self._read_local = threading.local()
+            self._reads_idle.wait_for(
+                lambda: not self._active_reads, timeout=self.CLOSE_WAIT_SECONDS
+            )
+            read_conns = [
+                conn
+                for key, (_, conn) in self._read_conns.items()
+                if key not in self._active_reads
+            ]
+            self._read_conns.clear()
+            self._read_local = threading.local()
+        with self._lock:
             for rconn in read_conns:
                 try:
                     rconn.close()
