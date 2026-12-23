@@ -27,7 +27,7 @@ OpenWrt Watchdog is for people who run OpenWrt at home and have an always-on (or
 - **Your data stays with you.** Everything is in one SQLite file on your disk, kept for 14 days by default. There is no account, cloud service, or usage tracking. By default its only connection to the internet is a small [WAN probe](#what-leaves-your-network).
 - **Alerts are explainable.** Each one comes from a documented rule with adjustable thresholds and shows its evidence. Repeats are grouped for 24 hours, and the noisiest rules wait out a 24-hour learning period.
 - **It is locked down by default.** The dashboard listens only on `127.0.0.1`. The container is rootless, has a read-only filesystem, and drops all Linux capabilities. Router uploads need a token.
-- **AI is optional.** No model runs inside Watchdog. If you want help with an alert, it writes a prompt you can paste into any assistant.
+- **AI is optional.** No model runs inside Watchdog. If you want help with an alert, it writes a prompt you can paste into any assistant. On [Omarchy](https://omarchy.org/), one click launches your default agent with it, after a [one-time setup](./docs/ai-agents.md#open-it-in-a-local-agent). 😉
 
 ## Quick start
 
