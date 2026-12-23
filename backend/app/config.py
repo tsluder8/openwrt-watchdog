@@ -26,6 +26,7 @@ class Settings:
     enable_simulator: bool = True
     allow_unauthenticated_ingest: bool = False
     webhook_format: str = "generic"
+    allow_private_webhooks: bool = False
     enable_wan_probe: bool = False
     wan_probe_interval_seconds: int = 60
     wan_probe_targets: tuple[str, ...] = ("1.1.1.1:53", "9.9.9.9:53")
@@ -66,6 +67,9 @@ class Settings:
             if raw_webhook_fmt in ("generic", "ntfy", "discord", "slack")
             else "generic"
         )
+        allow_private_webhooks = os.environ.get(
+            "WATCHDOG_ALLOW_PRIVATE_WEBHOOKS", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
         raw_probe_targets = os.environ.get(
             "WATCHDOG_WAN_PROBE_TARGETS", "1.1.1.1:53,9.9.9.9:53"
         )
@@ -126,6 +130,7 @@ class Settings:
             ),
             webhook_url=os.environ.get("WATCHDOG_WEBHOOK_URL", "").strip(),
             webhook_format=webhook_format,
+            allow_private_webhooks=allow_private_webhooks,
             ingest_host=os.environ.get("WATCHDOG_INGEST_HOST", "0.0.0.0"),
             ingest_port=int(os.environ.get("WATCHDOG_INGEST_PORT", "0")),
             ingest_token=os.environ.get("WATCHDOG_INGEST_TOKEN", "").strip(),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import sqlite3
 import time
 import urllib.request
@@ -12,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app.rules as rules_mod
+import app.security as security_mod
 from app.config import Settings
 from app.db import WatchdogDB, utc_now
 from app.ingest import ingest_router_telemetry
@@ -97,6 +99,13 @@ def _install_webhook_capture(
         rules_mod._WEBHOOK_EXECUTOR,
         "submit",
         lambda fn, *args, **kwargs: fn(*args, **kwargs),
+    )
+    monkeypatch.setattr(
+        security_mod.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", port))
+        ],
     )
     return captured
 

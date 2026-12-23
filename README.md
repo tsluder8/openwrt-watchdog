@@ -4,7 +4,7 @@ Local-first OpenWrt network health, topology, DNS, Wi-Fi, and WireGuard watchdog
 
 Instead of bolting on a heavy local LLM or slowing down your router, Watchdog pairs **true zero-impact OpenWrt telemetry** and **13 quiet-by-default deterministic rules** with **agent-ready Markdown prompts** backed by [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) — copy/paste them into **any AI agent anywhere**, or launch your default local CLI agent in one click (`openwrt-explain://`).
 
-[Why Watchdog?](#why-watchdog) · [Screenshots](#screenshots) · [How It Works](#how-it-works) · [Run in Podman](#run-in-podman-recommended) · [Connect OpenWrt](#connect-your-openwrt-router) · [Mobile & Tailscale](#mobile--pwa-access-via-tailscale-serve) · [AI Explain & MCP](#ai-agent-investigation-copy-anywhere-local-cli-launch--mcp) · [Local Dev](#local-development)
+[Why Watchdog?](#why-watchdog) · [Screenshots](#screenshots) · [How It Works](#how-it-works) · [Run in Podman](#run-in-podman-recommended) · [Connect OpenWrt](#connect-your-openwrt-router) · [Mobile & Tailscale](#mobile--pwa-access-via-tailscale-serve) · [AI Explain & MCP](#ai-agent-investigation-copy-anywhere-local-cli-launch--mcp) · [Design Decisions](#design-decisions--intentional-trade-offs) · [Local Dev](#local-development)
 
 ![OpenWrt Network Watchdog — Network-First Overview with Health Score, 24h WAN Throughput, Physical Ethernet Ports & Wi-Fi Radios](./docs/screenshots/overview-hero.png)
 
@@ -109,8 +109,9 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_SYSTEMD_UNIT` | `openwrt-watchdog-container` | Transient `systemd --user` unit name used when `WATCHDOG_USE_SYSTEMD` is enabled. |
 | `WATCHDOG_ENABLE_SIMULATOR` | `0` (`1` in local dev) | Disables `POST /api/simulate` in Podman so live data cannot be polluted; set `1` to re-enable. |
 | `WATCHDOG_RETENTION_DAYS` | `14` | Days to retain raw `dns_queries`, `router_snapshots`, `wifi_events`, `wifi_roaming_events`, `wifi_signal_history`, `wan_probes`, closed `wan_outages`, and acknowledged alerts (WG daily rollups retain ≥90 days; baselines persist across pruning). |
-| `WATCHDOG_WEBHOOK_URL` | *(empty)* | Optional `http://` or `https://` webhook for alert dispatch (redirects blocked; also configurable in Settings UI). |
+| `WATCHDOG_WEBHOOK_URL` | *(empty)* | Optional `http://` or `https://` webhook for alert dispatch (redirects blocked, SSRF-validated against loopback/link-local/metadata and private ranges by default; also configurable in Settings UI). |
 | `WATCHDOG_WEBHOOK_FORMAT` | `generic` | Webhook payload format: `generic` (JSON), `ntfy`, `discord`, or `slack` (also configurable in Settings UI). |
+| `WATCHDOG_ALLOW_PRIVATE_WEBHOOKS` | `0` | Set `1` to allow webhooks resolving to RFC 1918 LAN, RFC 6598 CGNAT/Tailscale, or IPv6 ULA addresses (e.g., self-hosted LAN `ntfy`). Loopback (`127.0.0.0/8`, `::1`), link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified, multicast, and reserved ranges remain blocked. |
 | `WATCHDOG_VAPID_SUBJECT` | *(auto)* | Optional VAPID `sub` contact URI (e.g. `mailto:ops@example.com` or `https://<node>.<tailnet>.ts.net`) used for native Web Push (RFC 8292). |
 | `WATCHDOG_ENABLE_WAN_PROBE` | `1` | Enables the host-side TCP connect WAN latency and discrete outage probe (`0` to disable). |
 | `WATCHDOG_WAN_PROBE_INTERVAL_SECONDS` | `60` | Interval in seconds between host-side WAN probe sweeps (minimum `10`). |
@@ -230,6 +231,16 @@ WATCHDOG_MCP_TOKEN="<dedicated-32-byte-secret>" \
   }
 }
 ```
+
+---
+
+## Design Decisions & Intentional Trade-offs
+
+Several architectural choices in OpenWrt Network Watchdog are deliberate homelab trade-offs rather than omissions:
+
+- **Fire-and-forget UDP syslog / no router disk spooling on collector downtime:** OpenWrt routers often have limited RAM and flash endurance. Watchdog intentionally avoids spooling DNS logs to router flash or buffering unbounded queues when the Linux host sleeps or reboots — guaranteeing zero flash wear and zero router OOM risk. Instead, the collector handles downtime gracefully on the host side via explicit timeline gap markers, gap-aware `query_spike` baselines, and sleep-safe WAN outage tracking.
+- **Passive `dnsmasq` visibility ceiling for DoH/DoT/hardcoded external DNS:** Watchdog observes DNS strictly passively from `dnsmasq` logs without modifying OpenWrt firewall/NAT rules or intercepting port 53/853 traffic. Devices using DNS-over-HTTPS (DoH), DNS-over-TLS (DoT), or hardcoded external resolvers bypass `dnsmasq` by design; the built-in `doh_canary` rule surfaces DoH/Private Relay usage so admins can decide whether to enforce router-level DNS redirection themselves.
+- **Homelab loopback-first defaults & opt-in private webhooks:** The dashboard/API binds to `127.0.0.1:8080` by default (relying on Tailscale Serve for remote HTTPS access) and `scripts/run-podman.sh` refuses non-loopback binds unless `WATCHDOG_ADMIN_TOKEN` is set. Outbound webhooks validate resolved IPv4/IPv6 addresses at save, test, and dispatch time — always blocking loopback, link-local/cloud metadata, unspecified, multicast, and reserved targets, and blocking private LAN/tailnet ranges by default unless `WATCHDOG_ALLOW_PRIVATE_WEBHOOKS=1` is explicitly enabled for self-hosted receivers like LAN `ntfy`.
 
 ---
 

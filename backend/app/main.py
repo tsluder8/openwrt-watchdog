@@ -57,6 +57,7 @@ from app.security import (
     is_admin_authenticated,
     is_https_request,
     parse_allowed_networks,
+    validate_webhook_url,
     verify_secret,
 )
 from app.simulator import run_simulation
@@ -459,6 +460,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not current.get("webhook_format"):
             current["webhook_format"] = cfg.webhook_format
         current["env_webhook_configured"] = bool(cfg.webhook_url)
+        current["allow_private_webhooks"] = cfg.allow_private_webhooks
         return current
 
     @asynccontextmanager
@@ -1196,12 +1198,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if "webhook_url" in patch:
             url = str(patch["webhook_url"]).strip()
             if url:
-                parsed = urllib.parse.urlparse(url)
-                if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="webhook_url must be an http:// or https:// URL",
+                try:
+                    url = validate_webhook_url(
+                        url, allow_private=cfg.allow_private_webhooks
                     )
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
             patch["webhook_url"] = url
         if "webhook_format" in patch:
             fmt = str(patch["webhook_format"]).strip().lower()
@@ -1284,7 +1286,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if body and body.webhook_format is not None and body.webhook_format.strip()
             else str(eff.get("webhook_format") or "generic")
         )
-        return await asyncio.to_thread(send_test_webhook, url, fmt)
+        if url:
+            try:
+                url = await asyncio.to_thread(
+                    validate_webhook_url,
+                    url,
+                    allow_private=cfg.allow_private_webhooks,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return await asyncio.to_thread(
+            send_test_webhook,
+            url,
+            fmt,
+            allow_private=cfg.allow_private_webhooks,
+        )
 
     @app.get("/api/push/vapid-public-key", dependencies=[Depends(_guard_admin)])
     def get_push_vapid_public_key(response: Response) -> dict[str, str]:

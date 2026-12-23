@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,6 +23,7 @@ from app.domain_heuristics import (
     summarize_new_domain_burst,
 )
 from app.enrichment import analyze_domain, is_randomized_mac
+from app.security import validate_webhook_url
 from app.webpush import maybe_notify_webpush
 
 if TYPE_CHECKING:
@@ -300,7 +302,24 @@ def _build_webhook_request(
     )
 
 
-def _send_webhook_sync(req: urllib.request.Request) -> None:
+def _allow_private_webhooks(override: bool | None = None) -> bool:
+    if override is not None:
+        return override
+    return os.environ.get(
+        "WATCHDOG_ALLOW_PRIVATE_WEBHOOKS", "0"
+    ).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _send_webhook_sync(
+    req: urllib.request.Request, *, allow_private: bool | None = None
+) -> None:
+    try:
+        validate_webhook_url(
+            req.full_url, allow_private=_allow_private_webhooks(allow_private)
+        )
+    except ValueError as exc:
+        logger.warning("Blocked webhook dispatch: %s", exc)
+        return
     try:
         _WEBHOOK_OPENER.open(req, timeout=3)
     except Exception:
@@ -313,16 +332,23 @@ def _maybe_notify_webhook(
     webhook_format: str = "generic",
     *,
     settings: dict[str, Any] | None = None,
+    allow_private: bool | None = None,
 ) -> None:
     if not webhook_url or not should_notify_webhook(alert, settings):
         return
-    parsed = urllib.parse.urlparse(webhook_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        logger.warning("Ignoring webhook URL with disallowed scheme: %s", parsed.scheme)
-        return
-    req = _build_webhook_request(webhook_url, alert, webhook_format)
+    eff_allow_private = _allow_private_webhooks(allow_private)
     try:
-        _WEBHOOK_EXECUTOR.submit(_send_webhook_sync, req)
+        validated_url = validate_webhook_url(
+            webhook_url, allow_private=eff_allow_private
+        )
+    except ValueError as exc:
+        logger.warning("Ignoring blocked webhook URL: %s", exc)
+        return
+    req = _build_webhook_request(validated_url, alert, webhook_format)
+    try:
+        _WEBHOOK_EXECUTOR.submit(
+            _send_webhook_sync, req, allow_private=eff_allow_private
+        )
     except Exception:
         logger.debug("Failed to enqueue webhook notification", exc_info=True)
 
@@ -361,7 +387,10 @@ def _emit_alert_sse(
 
 
 def send_test_webhook(
-    webhook_url: str, webhook_format: str = "generic"
+    webhook_url: str,
+    webhook_format: str = "generic",
+    *,
+    allow_private: bool | None = None,
 ) -> dict[str, Any]:
     fmt = (webhook_format or "generic").strip().lower()
     if fmt not in VALID_WEBHOOK_FORMATS:
@@ -369,13 +398,12 @@ def send_test_webhook(
     url = (webhook_url or "").strip()
     if not url:
         return {"ok": False, "format": fmt, "error": "No webhook URL configured"}
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return {
-            "ok": False,
-            "format": fmt,
-            "error": f"Disallowed webhook URL scheme: {parsed.scheme or 'missing'}",
-        }
+    try:
+        url = validate_webhook_url(
+            url, allow_private=_allow_private_webhooks(allow_private)
+        )
+    except ValueError as exc:
+        return {"ok": False, "format": fmt, "error": str(exc)}
     sample_alert = {
         "id": 0,
         "severity": "worth_a_look",
