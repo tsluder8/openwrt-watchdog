@@ -4,6 +4,8 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+## 0.5.0 - 2026-12-23
+
 **If you open the dashboard through Tailscale Serve or another proxy**
 
 - **Sign-in is now required.** If `WATCHDOG_CORS_ORIGINS` is set and you had no admin token, the next `./scripts/run-podman.sh` creates one in `data/.admin_token`. Run `cat data/.admin_token` on the host, then sign in with it on each browser and phone. Notifications and MCP clients keep working. Scripts that call the API must send the token.
