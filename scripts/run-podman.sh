@@ -210,6 +210,10 @@ echo "==> Authenticated OpenWrt Ingest API:    http://<HOST_LAN_IP>:${INGEST_POR
 echo "==> Ingest token stored at (0600):       $TOKEN_FILE"
 echo "==> Host SQLite DB (read-only for agents): $DATA_DIR/watchdog.db"
 if [[ "$GENERATE_ADMIN_TOKEN" == "1" ]]; then
+  SHOW_TOKEN_COMMAND="$(printf '%q' "$REPO_ROOT/scripts/show-admin-token.sh")"
+  if [[ "$DATA_DIR" != "$REPO_ROOT/data" ]]; then
+    SHOW_TOKEN_COMMAND="WATCHDOG_DATA_DIR=$(printf '%q' "$DATA_DIR") $SHOW_TOKEN_COMMAND"
+  fi
   cat <<EOF
 
 ==> IMPORTANT: the dashboard now requires sign-in.
@@ -217,7 +221,7 @@ if [[ "$GENERATE_ADMIN_TOKEN" == "1" ]]; then
     created in (0600): $ADMIN_TOKEN_FILE
     To sign in, show it with the command below and paste it into the dashboard
     on each browser and phone:
-      cat $(printf '%q' "$ADMIN_TOKEN_FILE")
+      $SHOW_TOKEN_COMMAND
     Later runs reuse this file. Scripts that call the API must now send the token.
 EOF
   if [[ "$HTTP_BIND" == "127.0.0.1" || "$HTTP_BIND" == "::1" || "$HTTP_BIND" == "localhost" ]]; then

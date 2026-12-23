@@ -125,11 +125,12 @@ export function AdminLoginScreen({ notice, onAuthenticated }: Props) {
         </form>
 
         <p className="text-xs text-[var(--muted)] leading-relaxed">
-          On the computer running Watchdog, the token is in{" "}
-          <code className="mono">.admin_token</code> in the data folder
-          (normally <code className="mono">data/.admin_token</code>), unless
-          you set your own with{" "}
-          <code className="mono">WATCHDOG_ADMIN_TOKEN</code>.
+          To get the token, run this in the Watchdog folder on the computer
+          running it. Add <code className="mono">--copy</code> to copy it
+          instead of showing it.
+          <code className="mono block mt-1.5 px-3 py-2 rounded-md bg-[var(--bg)] border border-[var(--border)] text-[var(--fg)] select-all break-all">
+            ./scripts/show-admin-token.sh
+          </code>
         </p>
 
         <p className="text-xs text-[var(--muted)] leading-relaxed">

@@ -151,7 +151,19 @@ def test_exposed_dashboard_gets_a_generated_token(
     assert podman.container_token() == token
     assert token not in res.stdout + res.stderr
     assert "now requires sign-in" in res.stdout
-    assert f"cat {podman.token_file}" in res.stdout
+    # The printed command works as it is, from any folder.
+    command = next(
+        line.strip() for line in res.stdout.splitlines() if "show-admin-token.sh" in line
+    )
+    shown = subprocess.run(
+        ["bash", "-c", command],
+        cwd="/",
+        env={"PATH": str(podman.bin_dir)},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert shown.stdout.strip() == token, shown.stderr
     offers_opt_out = "WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY=1" in res.stdout
     assert offers_opt_out == ("WATCHDOG_HTTP_BIND" not in env)
     assert [p.name for p in podman.data.iterdir()] == [".admin_token"]

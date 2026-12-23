@@ -23,7 +23,7 @@ You need Tailscale running on the host, with MagicDNS and HTTPS certificates ena
    ```
 4. Show the token on the host, then open `https://<node>.<tailnet>.ts.net` on your phone and sign in with it:
    ```bash
-   cat data/.admin_token
+   ./scripts/show-admin-token.sh
    ```
 
 | Option | Effect |
@@ -41,7 +41,9 @@ Anyone who can open the dashboard can read your DNS history and change settings.
 2. The file `.admin_token` in your data folder, normally `data/.admin_token`.
 3. A new random token, saved in that file. The script prints where it is, but not the token.
 
-Sign-in then applies on the host too. Save the token in your phone's password manager.
+Sign-in then applies on the host too.
+
+**Getting the token:** run `./scripts/show-admin-token.sh` on the host, or add `--copy` to put it on the clipboard. To get it onto a phone, save it in a password manager that syncs to the phone. Treat it like a password: do not send it by chat or email.
 
 **How long it lasts:** 12 hours, or until Watchdog restarts. If you check **Stay signed in on this device**, it lasts 30 days after you last use it, up to 180 days after you signed in, and survives restarts. Use this only on your own devices. Watchdog remembers at most 100 of these sign-ins and drops the least recently used.
 

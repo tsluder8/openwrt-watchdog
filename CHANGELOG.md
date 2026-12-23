@@ -8,7 +8,7 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 **If you open the dashboard through Tailscale Serve or another proxy**
 
-- **Sign-in is now required.** If `WATCHDOG_CORS_ORIGINS` is set and you had no admin token, the next `./scripts/run-podman.sh` creates one in `data/.admin_token`. Run `cat data/.admin_token` on the host, then sign in with it on each browser and phone. Notifications and MCP clients keep working. Scripts that call the API must send the token.
+- **Sign-in is now required.** If `WATCHDOG_CORS_ORIGINS` is set and you had no admin token, the next `./scripts/run-podman.sh` creates one in `data/.admin_token`. Run `./scripts/show-admin-token.sh` on the host, then sign in with it on each browser and phone. Notifications and MCP clients keep working. Scripts that call the API must send the token.
 - If only you can reach that address and you do not want sign-in, set `WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY=1`. See [Sign-in](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/remote-access.md#sign-in).
 
 If you only use the dashboard on the host itself, nothing changes.
@@ -24,6 +24,7 @@ If you only use the dashboard on the host itself, nothing changes.
 - The router script and its settings now survive an OpenWrt upgrade that keeps settings. Before, the upgrade removed them without a warning: DNS logs kept arriving, but devices and router status stopped updating. New installs get this from `--setup`.
 - The health card now says when logs still arrive but router status has stopped, and what to check.
 - **Stay signed in on this device**, on the sign-in page, keeps you signed in for 30 days after you last use it, up to 180 days, even when Watchdog restarts. Without it, sign-in still lasts 12 hours.
+- `./scripts/show-admin-token.sh` shows the admin token, or copies it with `--copy`. The sign-in page shows this command.
 - **Sign out everywhere**, in Settings, ends the sign-in on every browser and phone. Changing the admin token does too.
 
 **Changed**
