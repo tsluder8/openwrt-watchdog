@@ -1,44 +1,65 @@
 # OpenWrt Network Watchdog
 
-Local-first OpenWrt DNS, DHCP, Wi-Fi, and router health watchdog running in hardened rootless **Podman** on Linux — built with **Python 3.12 (FastAPI + SQLite WAL)** and **React (Vite + TypeScript + PWA)**.
+Local-first OpenWrt network health, topology, DNS, Wi-Fi, and WireGuard watchdog running in hardened rootless **Podman** on Linux — built with **Python 3.12 (FastAPI + SQLite WAL)** and **React (Vite + TypeScript + PWA)**.
 
-Instead of running a heavyweight local LLM, Watchdog pairs **9 fast deterministic anomaly rules** with an on-demand **Explain** handoff backed by [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) for safe, read-only investigation in your Omarchy agent or any frontier model.
+Instead of bolting on a heavy local LLM or slowing down your router, Watchdog pairs **true zero-impact OpenWrt telemetry** and **13 quiet-by-default deterministic rules** with a **one-click AI-agent handoff** (`openwrt-explain://`) backed by [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) so your default local coding agent or any frontier model can investigate anomalies read-only in seconds.
 
-[Screenshots](#screenshots) · [How It Works](#how-it-works) · [Run in Podman](#run-in-podman-recommended) · [Connect OpenWrt](#connect-your-openwrt-router) · [Mobile & Tailscale](#mobile--pwa-access-via-tailscale-serve) · [AI Explain](#on-demand-ai-investigation--omarchy-handler) · [Local Dev](#local-development)
+[Why Watchdog?](#why-watchdog) · [Screenshots](#screenshots) · [How It Works](#how-it-works) · [Run in Podman](#run-in-podman-recommended) · [Connect OpenWrt](#connect-your-openwrt-router) · [Mobile & Tailscale](#mobile--pwa-access-via-tailscale-serve) · [AI Explain & MCP](#ai-agent-investigation-local-handler--mcp) · [Local Dev](#local-development)
 
-![OpenWrt Network Watchdog — Alerts & 24h DNS Activity Timeline](./docs/screenshots/alerts-overview.png)
+![OpenWrt Network Watchdog — Network-First Overview with Health Score, 24h WAN Throughput, Physical Ethernet Ports & Wi-Fi Radios](./docs/screenshots/overview-hero.png)
 
 ---
 
-## Highlights
+## Why Watchdog?
 
-- **Zero-Impact OpenWrt Collection:** Keeps your router's forwarding path completely untouched — no `conntrack` scraping, no `nftables` or flow-offloading changes, no active `iw scan` Wi-Fi disruptions, and zero flash writes during periodic pushes (all payloads serialize in `0600` `/tmp` tmpfs and are cleaned up immediately).
-- **Full DNS, DHCP, Wi-Fi & Router Visibility:** Correlates `dnsmasq` `log-queries=extra` transactions (`query_id` → client IP/MAC) and `hostapd` Wi-Fi syslog events with `/tmp/dhcp.leases` and passive `/api/ingest/telemetry` snapshots (CPU load, uptime, RAM, SoC temperature, WAN status, `/proc/net/dev` counters, associated Wi-Fi stations, WireGuard peers with PSKs redacted on-router, and ARP/IPv6 neighbor tables).
-- **Offline Enrichment & Host-Side WAN Probes:** Enriches devices with an offline IEEE OUI vendor table, randomized-MAC detection, local domain tags, and CDN/reverse-DNS-exempt Shannon entropy, paired with a lightweight host-side TCP WAN latency probe (`1.1.1.1:53`, `9.9.9.9:53` — standard TCP sockets, works under `--cap-drop=ALL`, zero router load).
-- **9 Deterministic Rules & Configurable Alerts:** `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, `doh_canary`, `dns_tunneling`, and `wifi_auth_failure_burst` — with UI-tunable thresholds (`app_settings`), gap-aware rolling baselines, 30-minute roll-up, mute/allowlist rules, and async webhook delivery (`generic`, `ntfy`, `discord`, `slack`).
-- **Hardened Explain Workflow:** Isolates untrusted LAN telemetry inside `<untrusted_network_data>` tags and uses 5-minute one-time launch nonces (`openwrt-explain://`) for safe `sqlite3 -readonly` agent investigation.
-- **Installable Mobile PWA & Native Web Push via Tailscale:** Optionally serve the dashboard over HTTPS on your private tailnet (`Tailscale Serve`) with `HttpOnly` cookie sign-in, home-screen PWA support, and opt-in native Web Push (VAPID) notifications for `suspicious` alerts even when the PWA is closed.
+Most home-network dashboards either burn router CPU with packet inspection or drown you in raw logs with no path from *"what is this domain?"* to *"safely fix it."* Watchdog is built around four differentiators:
+
+### 1. Built for AI Agents — Zero Local LLM Required
+- **Living Agent Context Guide ([`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md)):** Ships a structured Markdown architecture guide, complete **20-table SQLite schema**, **13-rule reference**, and copy-paste `sqlite3 -readonly` query playbook right alongside `data/watchdog.db` — and viewable directly inside the dashboard's **Agent Context** tab. Point any coding agent or frontier model straight at your network data without guessing table names, sleep-gap semantics, or rule logic.
+- **One-Click `⚡ Explain` & `⚡ Explain All` → Default Local Agent (`openwrt-explain://`):** Click **⚡ Launch in Omarchy Agent** on any alert, device profile, DNS query, filtered log slice, or grouped alert batch (**⚡ Explain All**) to mint a **5-minute one-time nonce**, isolate untrusted LAN strings inside `<untrusted_network_data>` prompt-injection boundaries, launch your default local agent (`agy`, `omarchy-agent`, `claude`, `codex`, etc.) in a terminal right inside this repo, and generate **user-confirmed OpenWrt `dnsmasq` domain-block + undo commands**.
+- **Opt-In Read-Only MCP Endpoint (`/mcp`):** Disabled by default; when enabled over your private Tailscale tailnet, remote AI assistants can call **8 read-only forensic tools** protected by a dedicated bearer token (strictly rejecting browser cookies), per-IP rate limiting, and structured audit logs.
+
+### 2. True Zero-Impact OpenWrt Collection
+- **Router forwarding path stays untouched:** Strictly passive reads (`procfs`, `sysfs`, `ubus`, `iwinfo`, `bridge fdb`, `ip neigh`, `wg`) plus fire-and-forget UDP syslog (`:5514`).
+- **Zero router risk:** Zero flash writes during periodic pushes (tmpfs `/tmp` only), zero extra OpenWrt packages, zero `conntrack`/`nftables`/flow-offloading changes, and zero active `iw scan` Wi-Fi disruptions.
+- **Host sleep/resume resilient:** If your Linux host sleeps, `dnsmasq` never blocks, cron jobs never pile up (lockfile + 5s timeout), timelines mark offline gaps explicitly, throughput deltas never smear across sleep intervals, and WAN outage tracking caps pre-sleep episodes cleanly.
+
+### 3. Network-First Visibility & Interactive Topology
+- **Infrastructure-First 0–100 Network Health Score:** Prioritizes WAN availability and router vitals over noisy DNS backlogs, with clickable reason chips that jump straight to the cause.
+- **WAN, Ethernet & Switch Intelligence:** 24h WAN throughput chart, host-side TCP WAN latency probes (`1.1.1.1:53`, `9.9.9.9:53`) with discrete WAN outage episodes, WAN exposure badge (`Public` / `CGNAT` / `Double-NAT`), physical Ethernet port speeds & **degraded-link detection** (`100M` / half-duplex / speed drops), and **passive bridge FDB wired-port & unmanaged-switch detection**.
+- **Wi-Fi & WireGuard History:** Passive Wi-Fi radio specs (channel, width, noise floor, TX power), AP/band roaming timeline, 24h per-client RSSI sparklines, and **persisted 24h / 7d / 30d WireGuard transfer history** that survives router reboots.
+
+### 4. Quiet-by-Default Signal Engine & Fast Triage
+- **13 Deterministic Rules + Adaptive Baselines:** `suspicious_domain`, `dns_tunneling`, `new_domain_burst`, `query_spike` (**168 hour-of-week `log1p(x)` Welford→EWMA**), `nxdomain_burst`, `servfail_spike`, `doh_canary`, `new_device`, `wan_down`, `router_high_temp`, `router_high_memory`, `wifi_auth_failure_burst`, and `weak_wifi_signal` — paired with cloud/CDN/OS noise reduction.
+- **Low-Noise Lifecycle:** 24h first-run learning mode, 24h open-alert deduplication/roll-up, automatic expiry of stale low-severity alerts, and scoped mute/allowlist rules.
+- **Instant Triage UX:** **Group-by-Rule** alerts with one-click Ack/Mute and **⚡ Explain All**, real-time **SSE (`/api/stream`)** updates, **`Cmd/Ctrl+K` Command Palette**, async webhooks (`generic`, `ntfy`, `discord`, `slack`), and **native Web Push (VAPID)** notifications for installed mobile PWAs over Tailscale Serve.
 
 ---
 
 ## Screenshots
 
-> All screenshots below were captured against synthetic, anonymized demo data (RFC 1918 LAN addresses, RFC 5737 documentation WAN/peer IPs, and generated traffic).
+> All screenshots below were captured against an isolated, purely synthetic demo database (RFC 1918 `192.168.1.x` LAN addresses, RFC 5737 `203.0.113.x` / `198.51.100.x` documentation IPs, and generated traffic).
 
-### Router Health, WAN Probes, Wi-Fi & WireGuard
-Passive OpenWrt CPU/RAM/temperature telemetry, per-interface RX/TX throughput, host-side TCP WAN latency bars, associated Wi-Fi clients, and `hostapd` authentication events.
+### One-Click AI Explain & Batch Triage Handoff
+Click **⚡ Explain** on any alert, device, or DNS slice — or **⚡ Explain All** to triage every open alert in one prompt — with one-time `openwrt-explain://` launch nonces, `<untrusted_network_data>` prompt-injection isolation, `NETWORK_CONTEXT.md` pointers, and copyable single/batch OpenWrt `dnsmasq` block commands.
 
-![Router Health, WAN Probes, Wi-Fi Clients and hostapd Events](./docs/screenshots/router-wifi.png)
+![One-Click AI Explain All Modal with Launch in Omarchy Agent, Batch dnsmasq Block Commands, and Untrusted Telemetry Isolation](./docs/screenshots/explain-modal.png)
 
-### Analytics, Device Inventory, DNS Stream & AI Explain
+### Interactive Network Topology
+Live gateway view connecting WAN (`Public` / `CGNAT` / `Double-NAT`) and WireGuard VPN peers through OpenWrt into Wi-Fi radios, physical Ethernet ports, **inferred unmanaged switches** (`lan2`), and **degraded-link alerts** (`lan3` dropped from `1000M` to `100M`).
 
-| Global DNS Analytics | LAN Device Roster |
+![Interactive Network Topology showing WAN, WireGuard, OpenWrt Gateway, Wi-Fi Radios, Unmanaged Switch Detection, and Degraded Ethernet Link](./docs/screenshots/topology-map.png)
+
+### Triage, Device Forensics & Unified DNS
+
+| Group-by-Rule Alerts & Fast Triage | Device Roster & Wi-Fi RSSI / Roaming Drawer |
 | :---: | :---: |
-| ![Global DNS Analytics](./docs/screenshots/dns-analytics.png)<br>Top queried domains, top talkers, blocked trackers, and NXDOMAIN hotspots. | ![LAN Device Roster](./docs/screenshots/devices-roster.png)<br>Online status, Wi-Fi SSID & RSSI, IPv6 tags, OUI vendor, randomized-MAC badges, and trust controls. |
+| ![Group-by-Rule Alerts and Fast Triage](./docs/screenshots/alerts-triage.png)<br>Auto-grouped alerts by rule with scoped Ack/Mute, roll-up counts, and one-click **⚡ Explain All**. | ![Device Roster and Detail Drawer](./docs/screenshots/devices-roster.png)<br>Wired port & switch badges, OUI vendor, IPv6, 24h RSSI sparkline, and AP/band roaming history. |
 
-| Grouped DNS Stream | On-Demand AI Explain Handoff |
-| :---: | :---: |
-| ![Grouped DNS Stream](./docs/screenshots/dns-stream.png)<br>Correlated `log-queries=extra` transactions with local domain tags, outcomes, filtering, and CSV/JSON export. | ![On-Demand AI Explain Modal](./docs/screenshots/explain-modal.png)<br>One-time launch nonce (`openwrt-explain://`), copy/download Markdown prompt, and `<untrusted_network_data>` isolation. |
+### Unified DNS Activity Timeline & Correlated Stream
+24h DNS volume & outcome breakdown (Forwarded, Cached, Blocked, NXDOMAIN) paired with `log-queries=extra` grouped transactions, local domain tags (`Risk TLD`, `High-Entropy`, `DoH Canary`, `Telemetry`), CSV/JSON export, and **⚡ Explain Slice**.
+
+![Unified DNS Timeline and Grouped Stream](./docs/screenshots/dns-unified.png)
 
 ---
 
@@ -50,11 +71,12 @@ Passive OpenWrt CPU/RAM/temperature telemetry, per-interface RX/TX throughput, h
 
 | Listener / Path | Scope | Protection | Purpose |
 |---|---|---|---|
-| `127.0.0.1:8080/tcp` | Localhost only | CSP & security headers, Origin/Fetch Metadata CSRF checks, optional `WATCHDOG_ADMIN_TOKEN` (`HttpOnly` session cookie) | React PWA web UI, management/analytics/settings REST API, one-time Explain nonce handoff |
-| Tailscale `:443/tcp` *(optional)* | Private tailnet | Tailnet ACLs + `WATCHDOG_CORS_ORIGINS` + optional `WATCHDOG_ADMIN_TOKEN` | HTTPS reverse proxy to `127.0.0.1:8080` for phone / mobile PWA access |
+| `127.0.0.1:8080/tcp` | Localhost only | CSP & security headers, Origin/Fetch Metadata CSRF checks, optional `WATCHDOG_ADMIN_TOKEN` (`HttpOnly` cookie) | React PWA web UI, read-cached REST API, SSE hub (`/api/stream`), one-time Explain nonce handoff |
+| Tailscale `:443/tcp` *(optional)* | Private tailnet | Tailnet ACLs + `WATCHDOG_CORS_ORIGINS` + optional `WATCHDOG_ADMIN_TOKEN` | HTTPS reverse proxy to `127.0.0.1:8080` for phone / mobile PWA & native Web Push |
+| `POST /mcp` *(opt-in)* | Localhost / Tailnet | Dedicated `WATCHDOG_MCP_TOKEN` Bearer auth (cookies rejected), per-IP rate limit, audit log | 8 strictly read-only forensic MCP tools with `<untrusted_network_data>` isolation |
 | `0.0.0.0:8081/tcp` | LAN | Constant-time Bearer token (`data/.ingest_token`) + optional IP/CIDR allowlist | Dedicated router ingest API (`/api/ingest/leases`, `/api/ingest/telemetry`, `/api/ingest/syslog`, `/api/health`) |
 | `0.0.0.0:5514/udp` | LAN | Optional IP/CIDR allowlist (`WATCHDOG_ALLOWED_INGEST_IPS`) | Fire-and-forget OpenWrt `dnsmasq` (`log-queries=extra`) & `hostapd` remote syslog stream |
-| `./data/` (`0700`) | Host bind mount | `watchdog.db` & `.ingest_token` locked to `0600` | Persistent SQLite WAL storage (12 tables, 14-day retention) and safe `sqlite3 -readonly` agent access |
+| `./data/` (`0700`) | Host bind mount | `watchdog.db`, `.ingest_token`, `.vapid_keys.json` locked to `0600` | Persistent SQLite WAL storage (**20 tables**, 14d raw / 90d WG daily retention) & safe `sqlite3 -readonly` agent access |
 
 ---
 
@@ -64,12 +86,12 @@ Passive OpenWrt CPU/RAM/temperature telemetry, per-interface RX/TX throughput, h
 WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 ```
 
-[`scripts/run-podman.sh`](./scripts/run-podman.sh) builds the digest-pinned multi-stage [`Containerfile`](./Containerfile) (`npm ci` + frozen `uv sync`) and launches a hardened container owned by your `systemd --user` session:
+[`scripts/run-podman.sh`](./scripts/run-podman.sh) builds the digest-pinned multi-stage [`Containerfile`](./Containerfile) (`npm ci` + frozen `uv sync`) and launches a hardened rootless container owned by your `systemd --user` session:
 
 - **Non-root, read-only runtime:** Runs as `UID/GID 1000` (`--userns=keep-id:uid=1000,gid=1000`) with `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--read-only`, a `64m` `noexec,nosuid` `/tmp` tmpfs, `--pids-limit 128`, and `--memory 512m`.
-- **Session-persistent startup:** Starts via `systemd-run --user --unit=openwrt-watchdog-container` (`WATCHDOG_USE_SYSTEMD=auto`) so the container stays running after the launching terminal exits.
+- **Session-persistent startup:** Starts via `systemd-run --user --unit=openwrt-watchdog-container` (`WATCHDOG_USE_SYSTEMD=auto`) so `conmon` stays alive after your terminal or agent session closes.
 - **Locked-down host storage:** Creates `./data` (`0700`), sets `0600` on `watchdog.db*`, and auto-generates a 32-byte bearer secret in `data/.ingest_token` (`0600`) on first run.
-- **Separated ports:** Serves the dashboard on `http://127.0.0.1:8080` only, LAN ingest API on `:8081`, and OpenWrt UDP syslog on `:5514`.
+- **Separated ports:** Dashboard on `http://127.0.0.1:8080` only, LAN ingest API on `:8081`, and OpenWrt UDP syslog on `:5514`.
 
 > **Firewall note:** Allow only your OpenWrt router's LAN IP to reach TCP `8081` and UDP `5514`, and keep TCP `8080` loopback-only.
 
@@ -80,36 +102,40 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_ALLOWED_INGEST_IPS` | *(empty — any LAN IP)* | Comma-separated IP/CIDR allowlist (e.g. `192.168.1.1`) enforced on both HTTP ingest (`:8081`) and UDP syslog (`:5514`). Strongly recommended. |
 | `WATCHDOG_INGEST_TOKEN` | Auto-generated in `data/.ingest_token` | Shared bearer secret required by `:8081` (`Authorization: Bearer <token>`). |
 | `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Host interface for the dashboard/API (`:8080`). `run-podman.sh` refuses non-loopback binds unless `WATCHDOG_ADMIN_TOKEN` is also set. |
-| `WATCHDOG_ADMIN_TOKEN` | *(empty)* | Required alongside non-loopback `WATCHDOG_HTTP_BIND`; enforces auth on management API routes (browser UI signs in for an `HttpOnly` cookie; CLI/API clients use `Authorization: Bearer <token>` or `X-Watchdog-Token`). |
-| `WATCHDOG_CORS_ORIGINS` | *(empty)* | Comma-separated trusted browser origins (e.g. `https://<node>.<tailnet>.ts.net`) allowed by CSRF Origin checks behind a loopback reverse proxy such as Tailscale Serve. |
-| `WATCHDOG_DATA_DIR` | `./data` | Override the host directory bind-mounted to `/app/data` (`watchdog.db` and `.ingest_token`). |
+| `WATCHDOG_ADMIN_TOKEN` | *(empty)* | Required alongside non-loopback `WATCHDOG_HTTP_BIND`; enforces auth on management API routes (`HttpOnly` session cookie in browser; `Authorization: Bearer` or `X-Watchdog-Token` for CLI/API). |
+| `WATCHDOG_CORS_ORIGINS` | *(empty)* | Comma-separated trusted browser origins (e.g. `https://<node>.<tailnet>.ts.net`) allowed by CSRF Origin checks behind Tailscale Serve. |
+| `WATCHDOG_DATA_DIR` | `./data` | Host directory bind-mounted to `/app/data` (`watchdog.db`, `.ingest_token`, `.vapid_keys.json`). |
 | `WATCHDOG_USE_SYSTEMD` | `auto` | `auto`/`1` start the container via `systemd-run --user`; `0` falls back to plain `podman start`. |
 | `WATCHDOG_SYSTEMD_UNIT` | `openwrt-watchdog-container` | Transient `systemd --user` unit name used when `WATCHDOG_USE_SYSTEMD` is enabled. |
 | `WATCHDOG_ENABLE_SIMULATOR` | `0` (`1` in local dev) | Disables `POST /api/simulate` in Podman so live data cannot be polluted; set `1` to re-enable. |
-| `WATCHDOG_RETENTION_DAYS` | `14` | Days to retain `dns_queries`, `router_snapshots`, `wifi_events`, `wan_probes`, and acknowledged alerts before periodic pruning (startup + every 6 hours). |
-| `WATCHDOG_WEBHOOK_URL` | *(empty)* | Optional `http://` or `https://` webhook for `worth_a_look` / `suspicious` alerts (redirects blocked; also configurable in the Settings UI). |
-| `WATCHDOG_WEBHOOK_FORMAT` | `generic` | Webhook payload format: `generic` (JSON), `ntfy`, `discord`, or `slack` (also configurable in the Settings UI). |
-| `WATCHDOG_ENABLE_WAN_PROBE` | `1` | Enables the host-side TCP connect WAN latency and reachability probe (`0` to disable). |
+| `WATCHDOG_RETENTION_DAYS` | `14` | Days to retain raw `dns_queries`, `router_snapshots`, `wifi_events`, `wifi_roaming_events`, `wifi_signal_history`, `wan_probes`, closed `wan_outages`, and acknowledged alerts (WG daily rollups retain ≥90 days; baselines persist across pruning). |
+| `WATCHDOG_WEBHOOK_URL` | *(empty)* | Optional `http://` or `https://` webhook for alert dispatch (redirects blocked; also configurable in Settings UI). |
+| `WATCHDOG_WEBHOOK_FORMAT` | `generic` | Webhook payload format: `generic` (JSON), `ntfy`, `discord`, or `slack` (also configurable in Settings UI). |
+| `WATCHDOG_VAPID_SUBJECT` | *(auto)* | Optional VAPID `sub` contact URI (e.g. `mailto:ops@example.com` or `https://<node>.<tailnet>.ts.net`) used for native Web Push (RFC 8292). |
+| `WATCHDOG_ENABLE_WAN_PROBE` | `1` | Enables the host-side TCP connect WAN latency and discrete outage probe (`0` to disable). |
 | `WATCHDOG_WAN_PROBE_INTERVAL_SECONDS` | `60` | Interval in seconds between host-side WAN probe sweeps (minimum `10`). |
 | `WATCHDOG_WAN_PROBE_TARGETS` | `1.1.1.1:53,9.9.9.9:53` | Comma-separated `host:port` TCP targets probed from the Watchdog host. |
-| `WATCHDOG_ENABLE_RELEASE_CHECK` | `0` | Opt-in host-side OpenWrt release / EOL support check against `downloads.openwrt.org` (cached 24h in memory; makes zero external requests when disabled). |
-| `WATCHDOG_ENABLE_MCP` | `0` | Opt-in read-only MCP JSON-RPC / Streamable HTTP endpoint at `/mcp` (`1` to enable; fails closed with `404` unless a dedicated `WATCHDOG_MCP_TOKEN` is also set). |
-| `WATCHDOG_MCP_TOKEN` | *(empty)* | Dedicated bearer secret required for `/mcp` (`Authorization: Bearer <token>`). Must differ from `WATCHDOG_ADMIN_TOKEN` and `WATCHDOG_INGEST_TOKEN`; browser session cookies are strictly rejected. |
-| `WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE` | `60` | Per-IP sliding-window request limit for `/mcp` (returns HTTP `429` with `Retry-After` when exceeded). |
-| `WATCHDOG_SYSLOG_TZ` | *(empty)* | Optional IANA timezone (e.g. `America/Denver`) for parsing RFC 3164 syslog timestamps; when unset, RFC 5424 ISO timestamps are parsed and RFC 3164 lines use collector UTC ingest time. |
+| `WATCHDOG_ENABLE_RELEASE_CHECK` | `0` | Opt-in host-side OpenWrt release / EOL support check against `downloads.openwrt.org` (cached 24h in memory; zero external calls when disabled). |
+| `WATCHDOG_ENABLE_MCP` | `0` | Opt-in read-only MCP endpoint at `POST /mcp` (`1` to enable; fails closed with `404` unless a distinct `WATCHDOG_MCP_TOKEN` is also set). |
+| `WATCHDOG_MCP_TOKEN` | *(empty)* | Dedicated bearer secret for `/mcp`. Must differ from `WATCHDOG_ADMIN_TOKEN` and `WATCHDOG_INGEST_TOKEN`; cookies are rejected. |
+| `WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE` | `60` | Per-IP sliding-window request limit for `/mcp` (returns HTTP `429` with `Retry-After`). |
+| `WATCHDOG_READ_CACHE_TTL_SECONDS` | `5.0` | In-memory single-flight read cache TTL for hot dashboard endpoints (`/api/overview`, `/api/analytics`, `/api/router/status`; `0` disables). |
+| `WATCHDOG_MAX_SSE_CLIENTS` | `16` | Maximum concurrent `/api/stream` SSE subscribers (returns HTTP `503` when full). |
+| `WATCHDOG_SSE_HEARTBEAT_SECONDS` | `30.0` | Keep-alive `:hb` heartbeat interval on `/api/stream` (helps prevent proxy/tailnet idle drops). |
+| `WATCHDOG_SYSLOG_TZ` | *(empty)* | Optional IANA timezone (e.g. `America/Denver`) for RFC 3164 syslog timestamps; RFC 5424 ISO timestamps always parse directly to UTC. |
 | `WATCHDOG_HTTP_PORT` / `WATCHDOG_INGEST_PORT` / `WATCHDOG_SYSLOG_PORT` | `8080` / `8081` / `5514` | Override host port mappings in `scripts/run-podman.sh`. |
 
 ---
 
 ## Connect Your OpenWrt Router
 
-[`scripts/openwrt-shipper.sh`](./scripts/openwrt-shipper.sh) uses only standard OpenWrt utilities (`uci`, `awk`, `wget`, plus passive reads from `/proc`, `/sys`, `ubus`, `iwinfo`, `ip`, and `wg` when present) — no extra router packages required and zero flash writes during periodic pushes.
+[`scripts/openwrt-shipper.sh`](./scripts/openwrt-shipper.sh) uses only stock OpenWrt utilities (`uci`, `awk`, `wget`, plus passive reads from `/proc`, `/sys`, `ubus`, `iwinfo`, `bridge`/`brctl`, `ip`, and `wg` when present) — no extra packages required and zero flash writes during periodic pushes.
 
-1. **Copy the shipper script to your OpenWrt router:**
+1. **Copy the shipper script to OpenWrt:**
    ```bash
    scp scripts/openwrt-shipper.sh root@192.168.1.1:/root/openwrt-shipper.sh
    ```
-2. **Create `/root/.watchdog-env` (`0600`) on the router** using the token generated in `data/.ingest_token` on your host (keeping secrets out of crontab and process lists):
+2. **Create `/root/.watchdog-env` (`0600`) on the router** using the token in `data/.ingest_token` on your host:
    ```sh
    umask 077
    cat <<'EOF' > /root/.watchdog-env
@@ -121,71 +147,65 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
    EOF
    chmod 600 /root/.watchdog-env
    ```
-   *(Set `WATCHDOG_INGEST_SCHEME=https` if you terminate TLS in front of the ingest endpoint.)*
+   *(Set `WATCHDOG_INGEST_SCHEME=https` if terminating TLS in front of `:8081`.)*
 3. **Run one-time setup on the router:**
    ```sh
    sh /root/openwrt-shipper.sh --setup
    ```
-   This enables `dnsmasq` `log-queries=extra`, configures remote UDP syslog (`log_proto=udp`) to `<WATCHDOG_HOST>:5514`, scales the in-memory `logd` ring buffer (`log_size` to `2048` KB on ≥256 MB RAM routers or `512` KB on ≥128 MB RAM; override with `WATCHDOG_LOG_SIZE_KB`), restarts `log` before `dnsmasq` (preserving OpenWrt `ujail` `/dev/log` bind mounts), and pushes initial DHCP leases and passive telemetry snapshots.
-4. **Add a cron job (`crontab -e` on the router)** to sync DHCP leases and passive telemetry every 2 minutes (recommended) or 5 minutes:
+   Enables `dnsmasq` `log-queries=extra`, configures fire-and-forget UDP remote syslog (`:5514`), scales `logd`'s in-memory ring buffer (`log_size`), restarts `log` before `dnsmasq` (preserving OpenWrt `ujail` `/dev/log` mounts), and pushes initial DHCP leases and passive telemetry.
+4. **Add a cron job (`crontab -e` on the router)** every 2 minutes (recommended):
    ```cron
    */2 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1
    ```
-   *(You can also invoke `--push-leases` or `--push-telemetry` individually.)*
-
-### Host Offline / Sleep Resilience
-- **Router-safe when the Watchdog host sleeps:** `log_proto=udp` is fire-and-forget (never blocks `dnsmasq`), zero flash writes occur, and `openwrt-shipper.sh` uses a `/tmp/watchdog-shipper.lock` lockfile and short-circuits `--push-all` after the first 5-second timeout so cron jobs never pile up.
-- **Automatic recovery:** OpenWrt `logread` resumes UDP forwarding automatically once your host wakes or rejoins the LAN (no `/etc/init.d/log restart` needed). Traffic during host downtime is not buffered or replayed.
-- **Gap-aware rules & UI:** Rolling `query_spike` baselines divide only by collector-active 5-minute buckets, the timeline marks offline/no-data buckets, Router Health flags stale telemetry (`>10 min`) without smearing sleep gaps into interface throughput, and host-side WAN probes pause briefly after suspend/resume.
 
 ---
 
 ## Mobile / PWA Access via Tailscale Serve
 
-Access the dashboard from your phone over your private Tailscale tailnet — without exposing port `8080` on the LAN or public internet (Tailscale Serve is tailnet-only, unlike Funnel):
+Access Watchdog from your phone over your private Tailscale tailnet — without exposing `:8080` to the LAN or internet (Tailscale Serve is tailnet-only, unlike Funnel):
 
-1. **Configure Tailscale Serve on HTTPS `:443`** (the default; pass `WATCHDOG_TAILSCALE_PORT=8443` for an alternate port, or `--force` to replace an existing binding):
+1. **Configure Tailscale Serve on HTTPS `:443`** (pass `WATCHDOG_TAILSCALE_PORT=8443` for an alternate port, `--status` to check, or `--off` to disable):
    ```bash
    ./scripts/setup-tailscale-serve.sh
    ```
-   *(Check status with `--status`, or disable just this port with `--off`.)*
-2. **Start or restart Podman with `WATCHDOG_CORS_ORIGINS`** set to the printed origin (`https://<node>.<tailnet>.ts.net`, plus `:<port>` for non-443 ports) so browser `POST`/`PATCH`/`DELETE` actions pass CSRF Origin checks:
+2. **Start or restart Podman with `WATCHDOG_CORS_ORIGINS`** set to the printed origin so browser write actions pass CSRF Origin checks:
    ```bash
    WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" \
    WATCHDOG_CORS_ORIGINS="https://<node>.<tailnet>.ts.net" \
    ./scripts/run-podman.sh
    ```
-3. **Verify tailnet ACLs:** Ensure your Tailscale access policy allows your phone to reach this host on the chosen port (`tcp:443` by default). You can inspect active rules with `tailscale debug netmap | jq '.PacketFilterRules'`.
-4. **Open & install as a PWA:** Visit `https://<node>.<tailnet>.ts.net` on your phone and use **Add to Home Screen** to install Watchdog as a standalone mobile app.
-5. **Optional — Enable Native Web Push alerts:** Open **⚙ Settings → Mobile Web Push (Native PWA Alerts)** on your phone and click **Enable Push on This Device**. Watchdog auto-generates a persistent VAPID keypair (`data/.vapid_keys.json`, mode `0600`) and delivers encrypted `aes128gcm` notifications directly to your installed PWA (defaulting to `suspicious` alerts with per-alert `tag` deduplication and automatic HTTP `404`/`410` subscription cleanup; optionally customize the VAPID `sub` URI with `WATCHDOG_VAPID_SUBJECT`). On iOS/iPadOS, add Watchdog to the Home Screen first so Safari exposes `PushManager`.
+3. **Install as a PWA & enable Native Web Push:** Open `https://<node>.<tailnet>.ts.net` on your phone, tap **Add to Home Screen**, then open **⚙ Settings → Mobile Web Push (Native PWA Alerts)** and click **Enable Push on This Device**. Watchdog auto-generates a persistent VAPID keypair (`data/.vapid_keys.json`, mode `0600`) and delivers encrypted `aes128gcm` push notifications directly to your phone with per-alert `tag` deduplication and automatic `404`/`410` cleanup.
 
-> **Notes:** `127.0.0.1:8080` remains loopback-only. If you share your tailnet with other users, also set `WATCHDOG_ADMIN_TOKEN` (the UI presents a sign-in screen that issues an `HttpOnly` session cookie). In the **Explain** modal on mobile, **Copy Markdown Prompt** and **Download .md** work over HTTPS, while **Launch in Omarchy Agent** (`openwrt-explain://`) is desktop-only.
+> **Tip:** If you share your tailnet, also set `WATCHDOG_ADMIN_TOKEN` so the UI requires sign-in (`HttpOnly` cookie). On mobile, **Copy Markdown Prompt** and **Download .md** work over HTTPS; **⚡ Launch in Omarchy Agent** (`openwrt-explain://`) is desktop-only.
 
 ---
 
-## On-Demand AI Investigation & Omarchy Handler
+## AI-Agent Investigation: Local Handler & MCP
 
-Every alert, device profile, DNS log entry, and filtered log slice includes an **Explain** modal that builds a structured Markdown investigation prompt pointing to [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) and `sqlite3 -readonly data/watchdog.db`. Copy or download the prompt for any frontier model, or install the local URI handler:
+### 1. One-Click Desktop Agent Handoff (`openwrt-explain://`)
+Install the local URI handler once so **⚡ Launch in Omarchy Agent** works straight from any Explain or **⚡ Explain All** modal:
 
 ```bash
 ./scripts/omarchy-explain-handler.sh --install
 ```
 
-### Hardened Handoff Flow
-1. Clicking **Launch in Omarchy Agent** mints a short-lived **one-time launch nonce** (5-minute TTL) embedded in `openwrt-explain://investigate?type=...&id=...&nonce=...`.
-2. [`scripts/omarchy-explain-handler.sh`](./scripts/omarchy-explain-handler.sh) validates the URI parameters and confirms `WATCHDOG_API_BASE_URL` is loopback-only (`127.0.0.1` / `localhost`), then consumes the nonce once via `POST /api/explain/consume`.
-3. The handler rewrites container paths (`/app/...`) to your host checkout, passes the sanitized prompt (with untrusted LAN telemetry isolated inside `<untrusted_network_data>` tags) to your agent (`WATCHDOG_AGENT_CMD`, default `agy -i`) in a terminal (`xdg-terminal-exec`, `ghostty`, or `alacritty`), and directs the agent to query `data/watchdog.db` strictly with `sqlite3 -readonly`.
+**How the hardened handoff works:**
+1. Clicking **⚡ Launch in Omarchy Agent** mints a **5-minute one-time launch nonce** embedded in `openwrt-explain://investigate?type=...&id=...&nonce=...`.
+2. [`scripts/omarchy-explain-handler.sh`](./scripts/omarchy-explain-handler.sh) validates URI parameters, enforces loopback-only `WATCHDOG_API_BASE_URL`, and consumes the nonce once via `POST /api/explain/consume`.
+3. The handler rewrites container paths (`/app/...`) to your local checkout, passes the sanitized prompt (with untrusted LAN telemetry isolated inside `<untrusted_network_data>` tags and [`NETWORK_CONTEXT.md`](./NETWORK_CONTEXT.md) referenced first) to your agent in a terminal (`xdg-terminal-exec`, `ghostty`, or `alacritty`), and instructs it to inspect `data/watchdog.db` strictly via `sqlite3 -readonly` and ask for your confirmation before executing any OpenWrt `dnsmasq` block/undo command.
 
-Optional handler environment variables: `WATCHDOG_AGENT_CMD` (default `agy`, falling back to `omarchy-agent` if `agy` is absent; `omarchy-agent` automatically receives `--inline --prompt`), `WATCHDOG_API_BASE_URL` (default `http://127.0.0.1:8080`), and `WATCHDOG_ADMIN_TOKEN` (when admin auth is enabled).
+**Customizing your default local agent:**
+- `WATCHDOG_AGENT_CMD` — Defaults to `agy -i` (falling back to `omarchy-agent --inline --prompt` if `agy` is absent). Override for any local CLI agent (for example `WATCHDOG_AGENT_CMD="claude"` or `WATCHDOG_AGENT_CMD="codex"`).
+- `WATCHDOG_API_BASE_URL` — Defaults to `http://127.0.0.1:8080` (must remain loopback).
+- `WATCHDOG_ADMIN_TOKEN` — Optional; set when admin authentication is enabled.
 
-### Opt-In Read-Only MCP Endpoint (`/mcp`)
-For AI assistants that do not have direct local `sqlite3` access (for example, remote clients over your private Tailscale tailnet), Watchdog includes a **disabled-by-default**, strictly read-only Model Context Protocol (MCP) JSON-RPC 2.0 / Streamable HTTP endpoint at `POST /mcp`:
+### 2. Opt-In Read-Only MCP Endpoint (`/mcp`)
+For remote AI assistants without local `sqlite3` access (e.g., over your private Tailscale tailnet), Watchdog ships a **disabled-by-default**, strictly read-only MCP JSON-RPC 2.0 / Streamable HTTP endpoint at `POST /mcp`:
 
-- **Fail-closed & dedicated bearer auth:** Returns `404` unless both `WATCHDOG_ENABLE_MCP=1` and a dedicated `WATCHDOG_MCP_TOKEN` (distinct from `WATCHDOG_ADMIN_TOKEN` and `WATCHDOG_INGEST_TOKEN`) are configured. Only `Authorization: Bearer <WATCHDOG_MCP_TOKEN>` is accepted (constant-time comparison); browser session cookies are strictly rejected.
-- **Rate limiting & audit logging:** Enforces a per-IP sliding-window limit (`WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE`, default `60` req/min → `429`) and emits structured JSON audit logs (`app.mcp.audit`) for every RPC/tool call without logging bearer tokens.
-- **Read-only tools & prompt-injection isolation:** Exposes 8 read-only tools — `overview`, `list_alerts`, `list_devices`, `get_device_detail`, `dns_analytics`, `query_dns_logs`, `router_status`, and `wan_probes` — with untrusted LAN strings sanitized and wrapped inside `<untrusted_network_data>` boundaries consistent with `backend/app/explain.py`. Zero mutation tools exist.
+- **Fail-closed & dedicated bearer auth:** Returns `404` unless both `WATCHDOG_ENABLE_MCP=1` and a distinct `WATCHDOG_MCP_TOKEN` are set. Rejects browser session cookies and admin/ingest tokens.
+- **Rate limiting & audit logs:** Per-IP sliding-window limit (`WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE`, default `60` req/min → `429`) + structured JSON audit logs (`app.mcp.audit`, tokens redacted).
+- **8 read-only forensic tools:** `overview`, `list_alerts`, `list_devices`, `get_device_detail`, `dns_analytics`, `query_dns_logs`, `router_status`, and `wan_probes` — all wrapping untrusted LAN fields inside `<untrusted_network_data>` tags. Zero mutation tools exist.
 
-Enable in Podman:
 ```bash
 WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" \
 WATCHDOG_ENABLE_MCP=1 \
@@ -193,7 +213,6 @@ WATCHDOG_MCP_TOKEN="<dedicated-32-byte-secret>" \
 ./scripts/run-podman.sh
 ```
 
-Example MCP client configuration (local or over Tailscale Serve):
 ```json
 {
   "mcpServers": {
@@ -213,19 +232,14 @@ Example MCP client configuration (local or over Tailscale Serve):
 
 Requires **Python 3.12+** with [`uv`](https://docs.astral.sh/uv/) and **Node.js 22+**.
 
-### 1. Backend
 ```bash
-cd backend
-uv sync --extra dev
-uv run pytest
+# 1. Backend (port 8080)
+cd backend && uv sync --extra dev && uv run pytest
 uv run uvicorn app.main:app --reload --port 8080
-```
 
-### 2. Frontend
-```bash
-cd frontend
-npm install
+# 2. Frontend (port 5173, proxies /api -> 8080)
+cd frontend && npm ci && npm test && npm run build && npm run check:budget
 npm run dev
 ```
 
-Open `http://localhost:5173` (Vite proxies `/api` to `http://localhost:8080`). Click **+ Simulate Traffic** in the header to immediately populate sample OpenWrt devices, `log-queries=extra` DNS logs, passive router/Wi-Fi telemetry, WAN probes, and anomalies.
+Open `http://localhost:5173` and click **+ Simulate Traffic** in the header to populate synthetic OpenWrt devices, `log-queries=extra` DNS transactions, passive router/Wi-Fi telemetry, WAN probes, and alerts.
