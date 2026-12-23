@@ -5,6 +5,7 @@ import type {
   WanExposure,
   WifiStatusPayload,
 } from "../api";
+import { adblockBadge } from "../lib/adblockStatus";
 
 interface Props {
   routerStatus: RouterStatusPayload | null;
@@ -285,6 +286,7 @@ export function RouterHealthPanel({
     latest?.wan_exposure_hint
   );
   const releasePill = releaseStatusMeta(routerStatus?.release_status);
+  const adblock = adblockBadge(routerStatus);
   const wanProbes = routerStatus?.wan_probes ?? null;
   const wanOutages = routerStatus?.wan_outages ?? [];
   const wanOutages24hCount = routerStatus?.wan_outages_24h_count ?? 0;
@@ -396,6 +398,21 @@ export function RouterHealthPanel({
                   {formatUptime(latest!.uptime_seconds)}
                 </span>
               </div>
+              {adblock && (
+                <div
+                  title={[adblock.domains, adblock.listAge, adblock.hint]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  className="text-xs flex items-center justify-between gap-2"
+                >
+                  <span className="text-[var(--muted)]">Ad blocking</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[11px] font-medium border shrink-0 ${adblock.cls}`}
+                  >
+                    {adblock.label}
+                  </span>
+                </div>
+              )}
             </div>
 
             {/* CPU Load & Temp */}

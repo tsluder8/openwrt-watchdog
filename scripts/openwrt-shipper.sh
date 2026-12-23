@@ -340,6 +340,82 @@ collect_wifi() {
   fi
 }
 
+# Print $1 only when it is a short plain token or phrase. Anything containing a URL,
+# path, quote, or newline is dropped, so list URLs can never pass through.
+adblock_safe_value() {
+  case "$1" in
+    *[!A-Za-z0-9._\ \(\)-]*) return 0 ;;
+  esac
+  if [ "${#1}" -le 48 ]; then
+    printf '%s' "$1"
+  fi
+}
+
+# Read one service-level procd data field from ${_ab_json}. The JSON goes over stdin
+# because it contains list URLs that must not show up in process arguments.
+adblock_field() {
+  printf '%s' "${_ab_json}" | jsonfilter -e "@['adblock-fast'].data.$1" 2>/dev/null || true
+}
+
+# Optional adblock-fast status (read-only). Prints nothing when it is not installed.
+# The raw `ubus` reply holds list URLs and error details, so only allowlisted values
+# are extracted here and everything else stays on the router.
+write_adblock_field() {
+  [ -x /etc/init.d/adblock-fast ] || return 0
+  _ab_enabled=""
+  _ab_status=""
+  _ab_entries=""
+  _ab_dns=""
+  _ab_version=""
+  _ab_updated=""
+
+  if command -v uci >/dev/null 2>&1; then
+    # Same truthy values as adblock-fast; an unset option means disabled.
+    case "$(uci -q get adblock-fast.config.enabled 2>/dev/null || true)" in
+      1|yes|on|true) _ab_enabled=1 ;;
+      *) _ab_enabled=0 ;;
+    esac
+    _ab_dns="$(uci -q get adblock-fast.config.dns 2>/dev/null || true)"
+  fi
+
+  _ab_json=""
+  if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+    _ab_json="$(ubus -t 3 call service list '{"name":"adblock-fast"}' 2>/dev/null)" || _ab_json=""
+  fi
+  # A failed or unparsable reply leaves the status empty (unknown), never "stopped".
+  if [ -n "${_ab_json}" ] && printf '%s' "${_ab_json}" | jsonfilter -e '@' >/dev/null 2>&1; then
+    _ab_status="$(adblock_field status)"
+    # procd drops the service data on stop; adblock-fast itself reads that as stopped.
+    [ -n "${_ab_status}" ] || _ab_status="statusStopped"
+    _ab_entries="$(adblock_field entries)"
+    _ab_version="$(adblock_field version)"
+    _ab_live_dns="$(adblock_field dns)"
+    [ -z "${_ab_live_dns}" ] || _ab_dns="${_ab_live_dns}"
+    # Modification time of the generated block list. The path is not sent.
+    _ab_file="$(adblock_field outputFile)"
+    if [ -n "${_ab_file}" ] && [ -s "${_ab_file}" ]; then
+      _ab_updated="$(date -r "${_ab_file}" +%s 2>/dev/null || true)"
+    fi
+  fi
+  # adblock-fast publishes its status only once a start/download run has finished,
+  # so a run in progress is visible only as a process.
+  if command -v pgrep >/dev/null 2>&1 \
+    && pgrep -f '/lib/adblock-fast/cli\.uc -- start' >/dev/null 2>&1; then
+    _ab_status="statusStarting"
+  fi
+  case "${_ab_entries}" in *[!0-9]*) _ab_entries="" ;; esac
+  case "${_ab_updated}" in *[!0-9]*) _ab_updated="" ;; esac
+
+  printf ',"adblock":{'
+  printf '%s' "${_ab_enabled}" | write_json_field '' 'enabled'
+  adblock_safe_value "${_ab_status}" | write_json_field ',' 'status'
+  adblock_safe_value "${_ab_entries}" | write_json_field ',' 'entries'
+  adblock_safe_value "${_ab_dns}" | write_json_field ',' 'dns'
+  adblock_safe_value "${_ab_version}" | write_json_field ',' 'version'
+  adblock_safe_value "${_ab_updated}" | write_json_field ',' 'list_updated'
+  printf '}'
+}
+
 build_telemetry_payload() {
   printf '{'
   collect_router_name | write_json_field '' 'router_name'
@@ -357,6 +433,7 @@ build_telemetry_payload() {
   collect_wifi | write_json_field ',' 'wifi_raw'
   # Only emit WireGuard peer rows with preshared key redacted (never transmit interface private keys or PSKs)
   { if command -v wg >/dev/null 2>&1; then wg show all dump 2>/dev/null | awk -F '\t' 'NF >= 8 { $3 = "(redacted)"; OFS = "\t"; print }' || true; fi; } | write_json_field ',' 'wireguard_raw'
+  write_adblock_field || true
   printf '}\n'
 }
 

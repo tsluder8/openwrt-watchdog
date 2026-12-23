@@ -162,6 +162,8 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
    */2 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1
    ```
 
+If [`adblock-fast`](https://github.com/openwrt/packages/tree/master/net/adblock-fast) is installed, the shipper also reports whether it is enabled and running, its blocked-domain count, backend, version, and block list age, shown as an **Ad blocking** badge on the Overview and Router tabs. List URLs and error details never leave the router. Existing installs need the updated `openwrt-shipper.sh` copied to the router for the badge to appear.
+
 ---
 
 ## Mobile / PWA Access via Tailscale Serve
