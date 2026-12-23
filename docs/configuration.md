@@ -6,7 +6,7 @@ Set these as environment variables when you run the start script:
 WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" WATCHDOG_RETENTION_DAYS=30 ./scripts/run-podman.sh
 ```
 
-Each run rebuilds the image and replaces the container. Your data in `data/` is kept, but **settings are not remembered**, so pass all of them every time. To update Watchdog, run `git pull` and then the same command.
+Each run rebuilds the image and replaces the container. Your data in `data/` is kept, but **settings are not remembered**, so pass all of them every time. To update Watchdog, read the [release notes](https://github.com/tsluder8/openwrt-watchdog/releases), run `git pull`, and then the same command. **Settings** shows the version you are running.
 
 A few options (webhook, notification level, alert thresholds) can also be changed under **Settings** in the dashboard, and are saved in the database.
 
@@ -65,8 +65,6 @@ See [AI agents](./ai-agents.md#mcp-endpoint).
 | `WATCHDOG_MCP_RATE_LIMIT_PER_MINUTE` | `60` | Requests per minute per IP address |
 
 ## Advanced
-
-The app reads these, but **`run-podman.sh` does not pass them to the container**. They work when you run the backend directly, or if you add matching `-e` lines to the script.
 
 | Variable | Default | Purpose |
 |---|---|---|

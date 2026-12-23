@@ -28,6 +28,12 @@ Project-specific guide for coding agents working in `openwrt-watchdog` (public r
 - `scripts/openwrt-shipper.sh` runs on the router, so rebuilding the container does not update it. When a merged change touches it, also recommend copying it to the router (back up the installed copy first, rebuild the container before copying, then confirm new telemetry arrives).
 - When finishing a task, always recommend merging/pushing changes with `origin`, and after changes are merged into `main`, always recommend pulling `main` in the primary checkout and rebuilding/restarting the live Podman container via `systemd --user` (preserving existing `WATCHDOG_*` environment settings).
 
+## Releases
+- `backend/pyproject.toml` holds the only version number. The app, `/api/health`, MCP, and Settings read it; never hard-code it elsewhere.
+- Add user-visible changes to `## Unreleased` in `CHANGELOG.md` as part of each PR. Say so when users must copy `scripts/openwrt-shipper.sh` to the router again or change a setting.
+- To release: in one PR, run `uv version X.Y.Z` in `backend/` (updates `uv.lock` too) and rename `## Unreleased` to `## X.Y.Z - YYYY-MM-DD`, with a new empty `## Unreleased` above it. Fixes raise the patch number, features the minor number.
+- After it merges, check with `python3 scripts/release-notes.py vX.Y.Z`, then push the tag `vX.Y.Z` on `main`. `.github/workflows/release.yml` reruns CI and publishes the release. Pushing a tag publishes publicly, so get the user's approval first.
+
 ## Restarting the Live Container (Required)
 - Agent threads run inside a T3 Code `systemd` scope; any `conmon` spawned there (via `podman run`, `podman start`, `podman restart`, or `./scripts/run-podman.sh`) **dies when the thread ends or the agent server restarts**, leaving stale "Up" state with nothing listening.
 - Always (re)start the live container as the user's `systemd --user` session so `conmon` lands in `app.slice/openwrt-watchdog-container.service`.

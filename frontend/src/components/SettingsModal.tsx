@@ -970,6 +970,17 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
         </div>
 
         <div className="px-5 py-3 border-t border-[var(--border)] flex items-center justify-end gap-2 bg-[var(--bg)]/50">
+          {health?.version && (
+            <a
+              href="https://github.com/tsluder8/openwrt-watchdog/releases"
+              target="_blank"
+              rel="noreferrer"
+              title="Release notes on GitHub"
+              className="mr-auto text-xs text-[var(--muted)] hover:text-[var(--primary)] transition"
+            >
+              Watchdog v{health.version}
+            </a>
+          )}
           <button
             type="button"
             onClick={onClose}
