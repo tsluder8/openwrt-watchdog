@@ -18,6 +18,7 @@ These changes are saved to the router's flash once:
 | `/etc/dnsmasq.conf` | Adds `log-queries=extra`, unless the OpenWrt version already does this itself |
 | `system.@system[0].log_ip`, `log_port`, `log_proto` | Your Watchdog host, `5514`, `udp`. **Replaces any remote log server you already use.** |
 | `system.@system[0].log_size` | Raised to 512 KB (128 MB RAM or more) or 2048 KB (256 MB or more), never lowered. This buffer is in RAM. Set `WATCHDOG_LOG_SIZE_KB` to choose a size. |
+| `/etc/sysupgrade.conf` | Adds `/root/openwrt-shipper.sh` (or wherever you put the script) and `/root/.watchdog-env`, so they [survive an OpenWrt upgrade](#openwrt-upgrades) |
 
 It then restarts the log service and `dnsmasq`, and sends the first leases and status. It does not add the cron job; the quick start does that separately.
 
@@ -59,6 +60,40 @@ ssh root@192.168.1.1 'sh /root/openwrt-shipper.sh --push-all'
 
 Check that the Overview tab shows new data.
 
+If you set up the router with 0.4.0 or earlier, also [add both files to the upgrade list](#add-the-files-without-running---setup-again) once.
+
+## OpenWrt upgrades
+
+| | Upgrade that keeps settings | Upgrade without keeping settings, or a factory reset |
+|---|---|---|
+| Log and DNS settings, cron job | Kept | Lost |
+| `/root/openwrt-shipper.sh`, `/root/.watchdog-env` | Kept only if listed in `/etc/sysupgrade.conf` | Lost |
+| What to do afterwards | Nothing, if both files were listed | Repeat steps 2 and 3 of the [quick start](../README.md#quick-start) |
+
+If only the two files are lost, DNS logs keep arriving but leases and router status stop. To fix that, copy the script to the router and create `/root/.watchdog-env` again, as in the quick start. The cron job is still there, so do not add it twice.
+
+Before an upgrade, check on the router that both files will be kept:
+
+```sh
+sysupgrade -l | grep -E 'openwrt-shipper|watchdog-env'
+```
+
+This should print both paths.
+
+**Router backups will contain your ingest token.** The same list decides what goes into a backup made in LuCI or with `sysupgrade -b`, and `.watchdog-env` holds the token. Store those backups somewhere private.
+
+### Add the files without running `--setup` again
+
+`--setup` adds them for you, but it also restarts the log and DNS services. To add them without a restart, run this on the router. It is safe to run more than once:
+
+```sh
+for f in /root/openwrt-shipper.sh /root/.watchdog-env; do
+  grep -qxF "$f" /etc/sysupgrade.conf || printf '\n%s\n' "$f" >> /etc/sysupgrade.conf
+done
+```
+
+If your script is somewhere else, change the path.
+
 ## Undo the setup
 
 On the router, delete the `openwrt-shipper.sh` line with `crontab -e`, then:
@@ -74,6 +109,7 @@ uci -q delete system.@system[0].log_size
 uci commit system
 /etc/init.d/log restart
 /etc/init.d/dnsmasq restart
+sed -i -e '\|^/root/openwrt-shipper\.sh$|d' -e '\|^/root/\.watchdog-env$|d' /etc/sysupgrade.conf
 rm -f /root/openwrt-shipper.sh /root/.watchdog-env
 ```
 

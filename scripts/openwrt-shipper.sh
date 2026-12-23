@@ -576,6 +576,41 @@ recommend_log_size_kb() {
   fi
 }
 
+# List this script and its settings in /etc/sysupgrade.conf, because a sysupgrade
+# that keeps settings still drops files in /root that are not listed there.
+keep_files_on_upgrade() {
+  _conf=/etc/sysupgrade.conf
+  _script="$(readlink -f "$0" 2>/dev/null || true)"
+  if [ ! -f "${_script}" ]; then
+    echo "WARNING: could not find this script's own path" >&2
+    return 1
+  fi
+  case "${_script}" in
+    /tmp/*)
+      echo "WARNING: ${_script} is in RAM and is lost at every reboot; copy it to /root and run --setup again" >&2
+      return 1
+      ;;
+  esac
+
+  _missing=""
+  for _file in "${_script}" /root/.watchdog-env; do
+    if ! grep -qxF -- "${_file}" "${_conf}" 2>/dev/null; then
+      _missing="${_missing}${_file}
+"
+    fi
+  done
+  # Skip the flash write when both files are already listed.
+  [ -n "${_missing}" ] || return 0
+
+  # Do not join the first new line onto a last line that has no newline.
+  if [ -s "${_conf}" ] && [ -n "$(tail -c 1 "${_conf}")" ]; then
+    _missing="
+${_missing}"
+  fi
+  printf '%s' "${_missing}" >> "${_conf}" || return 1
+  echo "==> Added this script and /root/.watchdog-env to ${_conf}, so they survive upgrades that keep settings"
+}
+
 setup_openwrt() {
   require_token
   if ! command -v uci >/dev/null 2>&1; then
@@ -632,6 +667,10 @@ setup_openwrt() {
   fi
   if [ "${_sys_changed}" = "1" ]; then
     uci commit system
+  fi
+
+  if ! keep_files_on_upgrade; then
+    echo "WARNING: /etc/sysupgrade.conf was not updated, so an OpenWrt upgrade may remove this script and /root/.watchdog-env" >&2
   fi
 
   # Restart logd before dnsmasq so dnsmasq's ujail bind-mounts the fresh /dev/log socket.

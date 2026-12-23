@@ -306,6 +306,28 @@ describe("computeNetworkHealthScore", () => {
     assert.equal(atBoundary.score, 100);
     assert.equal(atBoundary.reasons.length, 0);
 
+    const staleRouter = makeRouterStatus({
+      telemetry_stale: true,
+      telemetry_age_seconds: 7200,
+    });
+    const logsOnly = computeNetworkHealthScore({
+      routerStatus: staleRouter,
+      health: makeHealth(),
+      nowMs: NOW_MS,
+    });
+    assert.equal(logsOnly.score, 100 - HEALTH_SCORE_WEIGHTS.telemetryStale);
+    assert.match(logsOnly.reasons[0].label, /logs OK · 2h/);
+    assert.match(logsOnly.reasons[0].detail, /OpenWrt upgrade/);
+
+    for (const last_syslog_at of [hoursAgoIso(2), null]) {
+      const allQuiet = computeNetworkHealthScore({
+        routerStatus: staleRouter,
+        health: makeHealth({ last_syslog_at }),
+        nowMs: NOW_MS,
+      });
+      assert.equal(allQuiet.reasons[0].label, "Telemetry stale · 2h");
+    }
+
     const collectorStale = computeNetworkHealthScore({
       health: makeHealth({ collector_status: "stale" }),
       nowMs: NOW_MS,
