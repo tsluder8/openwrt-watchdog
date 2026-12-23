@@ -79,8 +79,13 @@ export interface AnalyticsDomainTag {
   count: number;
 }
 
+/** `"plain"` is unencrypted DNS; `null` means the transport is not known. */
+export type UpstreamTransport = "doh" | "plain" | null;
+
 export interface AnalyticsUpstream {
   upstream: string;
+  upstream_provider?: string | null;
+  upstream_transport?: UpstreamTransport;
   count: number;
   avg_latency_ms: number | null;
   p95_latency_ms: number | null;
@@ -162,6 +167,23 @@ export interface AdblockStatus {
   list_updated_at: string | null;
 }
 
+export interface DohListener {
+  address: string;
+  port: number;
+  provider: string;
+  name: string;
+}
+
+export interface DnsEncryption {
+  state: "encrypted" | "mixed" | "unencrypted" | "unknown" | "no_data";
+  /** Recent forwarded queries by transport. */
+  doh: number;
+  plain: number;
+  unknown: number;
+  providers: string[];
+  window_minutes: number;
+}
+
 export interface RouterSnapshot {
   timestamp: string;
   router_name: string;
@@ -187,6 +209,8 @@ export interface RouterSnapshot {
   eth_ports?: RouterEthPort[];
   /** `null` when adblock-fast is not installed or not reported. */
   adblock?: AdblockStatus | null;
+  /** `null` when https-dns-proxy is not installed or not reported. */
+  doh_listeners?: DohListener[] | null;
 }
 
 export interface RouterHistoryPoint {
@@ -285,6 +309,8 @@ export interface RouterReleaseStatus {
 export interface RouterStatusPayload {
   has_telemetry: boolean;
   latest: RouterSnapshot | null;
+  /** `null` when the router does not report https-dns-proxy. */
+  dns_encryption?: DnsEncryption | null;
   eth_ports?: RouterEthPort[];
   wired_ports?: RouterWiredPortSummary[];
   wifi_radios?: WifiRadio[];
@@ -457,6 +483,8 @@ export interface DnsLogItem {
   upstream_or_reply: string;
   raw_line: string;
   upstream?: string;
+  upstream_provider?: string | null;
+  upstream_transport?: UpstreamTransport;
   reply?: string;
   outcome?: string;
   event_count?: number;

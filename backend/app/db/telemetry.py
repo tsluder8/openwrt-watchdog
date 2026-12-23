@@ -16,6 +16,7 @@ from app.db.schema import (
     utc_now,
     utc_now_iso,
 )
+from app.doh import load_doh_listeners
 from app.enrichment import classify_wan_exposure
 
 
@@ -74,6 +75,7 @@ class TelemetryMixin:
         interfaces: list[dict[str, Any]] | None = None,
         eth_ports: list[dict[str, Any]] | None = None,
         adblock: dict[str, Any] | None = None,
+        doh_listeners: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         ts = timestamp or utc_now_iso()
         wan_up_int = None if wan_up is None else (1 if wan_up else 0)
@@ -81,6 +83,10 @@ class TelemetryMixin:
         eth_ports_json = json.dumps(eth_ports or [], sort_keys=True)
         # Empty when not reported, so the latest snapshot never shows older status.
         adblock_json = json.dumps(adblock, sort_keys=True) if adblock else ""
+        # '' means not reported; '[]' means installed without a usable listener.
+        doh_listeners_json = (
+            "" if doh_listeners is None else json.dumps(doh_listeners, sort_keys=True)
+        )
         with self._lock:
             cur = self._conn.execute(
                 """
@@ -89,8 +95,8 @@ class TelemetryMixin:
                     load_1m, load_5m, load_15m, mem_total_kb, mem_available_kb,
                     temp_c, wan_up, wan_ip, wan_gateway, wan_proto, wan_device,
                     wan_uptime_seconds, interfaces_json, eth_ports_json,
-                    adblock_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    adblock_json, doh_listeners_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
@@ -112,6 +118,7 @@ class TelemetryMixin:
                     iface_json,
                     eth_ports_json,
                     adblock_json,
+                    doh_listeners_json,
                 ),
             )
             row = self._conn.execute(
@@ -137,6 +144,7 @@ class TelemetryMixin:
         except json.JSONDecodeError:
             adblock = None
         d["adblock"] = adblock if isinstance(adblock, dict) else None
+        d["doh_listeners"] = load_doh_listeners(d.pop("doh_listeners_json", ""))
         if d.get("wan_up") is not None:
             d["wan_up"] = bool(d["wan_up"])
         mem_tot = d.get("mem_total_kb")
@@ -557,6 +565,9 @@ class TelemetryMixin:
             "wifi_radios": wifi_radios,
             "telemetry_age_seconds": telemetry_age_seconds,
             "telemetry_stale": telemetry_stale,
+            "dns_encryption": self.get_dns_encryption(
+                (latest or {}).get("doh_listeners")
+            ),
             "history_24h": history,
             "wireguard_peers": wg_peers,
             "wan_probes": self.get_wan_probe_summary(hours=24),

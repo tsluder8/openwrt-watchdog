@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { DnsLogItem, LogFilters, PagedDnsLogs } from "../api";
 import { buildAdblockAllowCmd } from "../lib/adblock";
+import { upstreamLabel } from "../lib/dnsUpstream";
 
 interface Props {
   paged: PagedDnsLogs;
@@ -230,11 +231,15 @@ export function DnsStream({
                 const allowCmd =
                   outcome === "Blocked" ? buildAdblockAllowCmd(l.domain) : null;
                 const eventCount = l.event_count ?? 1;
-                const upstreamReply = grouped
-                  ? l.upstream && l.reply
-                    ? `${l.upstream} → ${l.reply}`
-                    : l.reply || l.upstream || l.upstream_or_reply || "-"
-                  : l.upstream_or_reply || "-";
+                const detail = (named: boolean) => {
+                  const show = (raw: string) =>
+                    named
+                      ? upstreamLabel(raw, l.upstream_provider, l.upstream_transport)
+                      : raw;
+                  if (!grouped) return show(l.upstream_or_reply) || "-";
+                  if (l.upstream && l.reply) return `${show(l.upstream)} → ${l.reply}`;
+                  return l.reply || show(l.upstream || "") || l.upstream_or_reply || "-";
+                };
                 return (
                   <tr key={`${l.id}-${l.query_id}`} className="hover:bg-[var(--bg)]/60">
                     <td className="py-2.5 px-3 mono text-[var(--muted)] whitespace-nowrap">
@@ -295,9 +300,9 @@ export function DnsStream({
                     </td>
                     <td
                       className="py-2.5 px-3 mono text-[var(--muted)] max-w-xs truncate"
-                      title={upstreamReply}
+                      title={detail(false)}
                     >
-                      {upstreamReply}
+                      {detail(true)}
                     </td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       <button

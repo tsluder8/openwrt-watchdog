@@ -69,6 +69,7 @@ from app.sse import (
     SSECapacityError,
     SSEHub,
 )
+from app.wan_probe import DEFAULT_WAN_PROBE_TARGETS, DNS_PROBE_PORTS
 from app.webpush import (
     VALID_PUSH_NOTIFY_LEVELS,
     build_test_push_payload,
@@ -139,6 +140,8 @@ class TelemetryPayload(BaseModel):
     # Untyped on purpose: a malformed optional field must not reject the whole
     # payload. _normalize_adblock() bounds and validates it.
     adblock: Any = None
+    # Untyped for the same reason; validated by normalize_doh_listeners().
+    doh_listeners: Any = None
     # Optional structured equivalents
     openwrt_version: str | None = Field(default=None, max_length=120)
     uptime_seconds: int | None = Field(default=None, ge=0)
@@ -287,13 +290,13 @@ def _parse_probe_targets(raw_targets: tuple[str, ...]) -> tuple[tuple[str, int],
             try:
                 port = int(port_str)
             except ValueError:
-                port = 53
+                port = 443
         else:
-            host, port = s, 53
+            host, port = s, 443
         host = host.strip("[] ")
         if host and 1 <= port <= 65535:
             parsed.append((host, port))
-    return tuple(parsed) or (("1.1.1.1", 53), ("9.9.9.9", 53))
+    return tuple(parsed) or DEFAULT_WAN_PROBE_TARGETS
 
 
 def _sanitize_csv_cell(value: Any) -> str:
@@ -565,6 +568,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cfg.enable_wan_probe:
             probe_targets = _parse_probe_targets(cfg.wan_probe_targets)
             probe_interval = max(10, int(cfg.wan_probe_interval_seconds))
+            dns_port_targets = [
+                f"{h}:{p}" for h, p in probe_targets if p in DNS_PROBE_PORTS
+            ]
+            if dns_port_targets:
+                logger.warning(
+                    "WAN probe target(s) %s use DNS port 53 or 853. A router that "
+                    "enforces its own DNS answers or rejects these itself, so latency "
+                    "and outage detection can be wrong. Use non-DNS targets on port "
+                    "443 in WATCHDOG_WAN_PROBE_TARGETS.",
+                    ", ".join(dns_port_targets),
+                )
 
             async def _wan_probe_loop() -> None:
                 try:

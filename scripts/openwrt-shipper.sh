@@ -416,6 +416,70 @@ write_adblock_field() {
   printf '}'
 }
 
+# Provider domains that may be reported. Keep in sync with backend/app/doh.py.
+DOH_PROVIDERS="cloudflare-dns.com one.one.one.one cloudflare-gateway.com dns.google
+quad9.net nextdns.io adguard-dns.com adguard.com controld.com mullvad.net opendns.com
+umbrella.com cleanbrowsing.org rethinkdns.com decloudus.com dns.sb he.net cira.ca
+joindns4.eu wikimedia-dns.org applied-privacy.net digitale-gesellschaft.ch libredns.gr
+dnsforge.de alidns.com doh.pub"
+
+# Reduce a resolver URL to a domain from DOH_PROVIDERS, or "custom". The URL's path
+# and subdomain can hold a private profile ID, so no part of the URL is printed.
+doh_provider() {
+  _doh_host="${1#*://}"
+  _doh_host="${_doh_host%%[/?#]*}"
+  _doh_host="${_doh_host##*@}"
+  _doh_host="${_doh_host%%:*}"
+  _doh_host="$(printf '%s' "${_doh_host%.}" | tr 'A-Z' 'a-z')"
+  case "${_doh_host}" in
+    1.1.1.1|1.0.0.1) _doh_host="cloudflare-dns.com" ;;
+    8.8.8.8|8.8.4.4) _doh_host="dns.google" ;;
+    9.9.9.9) _doh_host="quad9.net" ;;
+  esac
+  for _doh_known in ${DOH_PROVIDERS}; do
+    case ".${_doh_host}" in
+      *".${_doh_known}")
+        printf '%s' "${_doh_known}"
+        return 0
+        ;;
+    esac
+  done
+  printf 'custom'
+}
+
+# Optional https-dns-proxy listener map (read-only UCI): listen address, port, and
+# provider domain only. Prints nothing when it is not installed.
+write_doh_listeners_field() {
+  [ -x /etc/init.d/https-dns-proxy ] || return 0
+  command -v uci >/dev/null 2>&1 || return 0
+  _doh_default_addr="$(uci -q get https-dns-proxy.config.listen_addr 2>/dev/null || true)"
+  _doh_i=0
+  _doh_sep=""
+  printf ',"doh_listeners":['
+  while [ "${_doh_i}" -lt 16 ]; do
+    _doh_cfg="https-dns-proxy.@https-dns-proxy[${_doh_i}]"
+    uci -q get "${_doh_cfg}" >/dev/null 2>&1 || break
+    _doh_url="$(uci -q get "${_doh_cfg}.resolver_url" 2>/dev/null || true)"
+    _doh_addr="$(uci -q get "${_doh_cfg}.listen_addr" 2>/dev/null || true)"
+    _doh_port="$(uci -q get "${_doh_cfg}.listen_port" 2>/dev/null || true)"
+    # Same defaults as the package's init script: the global listen address, and
+    # 5053 plus the number of instances before this one.
+    _doh_addr="${_doh_addr:-${_doh_default_addr:-127.0.0.1}}"
+    _doh_port="${_doh_port:-$((5053 + _doh_i))}"
+    _doh_i=$((_doh_i + 1))
+    case "${_doh_url}" in [Hh][Tt][Tt][Pp][Ss]://*) ;; *) continue ;; esac
+    case "${_doh_addr}" in *[!0-9A-Fa-f:.]*) continue ;; esac
+    case "${_doh_port}" in *[!0-9]*) continue ;; esac
+    printf '%s{' "${_doh_sep}"
+    printf '%s' "${_doh_addr}" | write_json_field '' 'address'
+    printf '%s' "${_doh_port}" | write_json_field ',' 'port'
+    doh_provider "${_doh_url}" | write_json_field ',' 'provider'
+    printf '}'
+    _doh_sep=","
+  done
+  printf ']'
+}
+
 build_telemetry_payload() {
   printf '{'
   collect_router_name | write_json_field '' 'router_name'
@@ -434,6 +498,7 @@ build_telemetry_payload() {
   # Only emit WireGuard peer rows with preshared key redacted (never transmit interface private keys or PSKs)
   { if command -v wg >/dev/null 2>&1; then wg show all dump 2>/dev/null | awk -F '\t' 'NF >= 8 { $3 = "(redacted)"; OFS = "\t"; print }' || true; fi; } | write_json_field ',' 'wireguard_raw'
   write_adblock_field || true
+  write_doh_listeners_field || true
   printf '}\n'
 }
 

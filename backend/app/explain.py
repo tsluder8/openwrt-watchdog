@@ -404,6 +404,13 @@ def build_log_prompt(
         else ""
     )
 
+    upstream_line = (
+        f"- **Upstream:** `{_sanitize_inline(log['upstream_or_reply'], max_len=64)}` "
+        f"({log['upstream_provider']}, encrypted DNS over HTTPS)\n"
+        if log.get("upstream_provider")
+        else ""
+    )
+
     markdown = f"""# Investigate DNS Log Entry #{log['id']}
 
 {_SAFETY_PREAMBLE}
@@ -416,7 +423,7 @@ Read `{settings.repo_root}/NETWORK_CONTEXT.md` first, and query `{settings.db_pa
 - **Client IP:** `{ip_safe}` | **Client MAC:** `{_sanitize_inline(log['client_mac'] or 'unknown', max_len=64)}`
 - **Action / Type / Rcode:** `{_sanitize_inline(log['action'], max_len=24)}` / `{_sanitize_inline(log['query_type'] or '-', max_len=24)}` / `{_sanitize_inline(log['rcode'] or '-', max_len=24)}`
 - **Domain:** `{domain_safe}`{tag_part}
-- **Raw Line:** `{_sanitize_inline(log['raw_line'], max_len=512)}`
+{upstream_line}- **Raw Line:** `{_sanitize_inline(log['raw_line'], max_len=512)}`
 
 ## Candidate Domains Observed
 {_format_candidate_domains_section(candidate_domains)}

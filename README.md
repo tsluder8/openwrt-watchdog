@@ -26,7 +26,7 @@ Most home-network dashboards either burn router CPU with packet inspection or dr
 
 ### 3. Network-First Visibility & Interactive Topology
 - **Infrastructure-First 0–100 Network Health Score:** Prioritizes WAN availability and router vitals over noisy DNS backlogs, with clickable reason chips that jump straight to the cause.
-- **WAN, Ethernet & Switch Intelligence:** 24h WAN throughput chart, host-side TCP WAN latency probes (`1.1.1.1:53`, `9.9.9.9:53`) with discrete WAN outage episodes, WAN exposure badge (`Public` / `CGNAT` / `Double-NAT`), physical Ethernet port speeds & **degraded-link detection** (`100M` / half-duplex / speed drops), and **passive bridge FDB wired-port & unmanaged-switch detection**.
+- **WAN, Ethernet & Switch Intelligence:** 24h WAN throughput chart, host-side TCP WAN latency probes (`104.16.132.229:443`, `151.101.1.69:443`) with discrete WAN outage episodes, WAN exposure badge (`Public` / `CGNAT` / `Double-NAT`), physical Ethernet port speeds & **degraded-link detection** (`100M` / half-duplex / speed drops), and **passive bridge FDB wired-port & unmanaged-switch detection**.
 - **Wi-Fi & WireGuard History:** Passive Wi-Fi radio specs (channel, width, noise floor, TX power), AP/band roaming timeline, 24h per-client RSSI sparklines, and **persisted 24h / 7d / 30d WireGuard transfer history** that survives router reboots.
 
 ### 4. Quiet-by-Default Signal Engine & Fast Triage
@@ -118,7 +118,7 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | `WATCHDOG_VAPID_SUBJECT` | *(auto)* | Optional VAPID `sub` contact URI (e.g. `mailto:ops@example.com` or `https://<node>.<tailnet>.ts.net`) used for native Web Push (RFC 8292). |
 | `WATCHDOG_ENABLE_WAN_PROBE` | `1` | Enables the host-side TCP connect WAN latency and discrete outage probe (`0` to disable). |
 | `WATCHDOG_WAN_PROBE_INTERVAL_SECONDS` | `60` | Interval in seconds between host-side WAN probe sweeps (minimum `10`). |
-| `WATCHDOG_WAN_PROBE_TARGETS` | `1.1.1.1:53,9.9.9.9:53` | Comma-separated `host:port` TCP targets probed from the Watchdog host. |
+| `WATCHDOG_WAN_PROBE_TARGETS` | `104.16.132.229:443,151.101.1.69:443` | Comma-separated `host:port` TCP targets probed from the Watchdog host (port `443` when omitted). The defaults are anycast CDN addresses on two independent networks. Avoid port `53`/`853` and public DNS resolver IPs: a router that enforces its own DNS answers or rejects those itself, so latency looks like ~1 ms and a WAN outage can go unnoticed. Watchdog logs a startup warning for port `53` or `853` but still uses the target. |
 | `WATCHDOG_ENABLE_RELEASE_CHECK` | `0` | Opt-in host-side OpenWrt release / EOL support check against `downloads.openwrt.org` (cached 24h in memory; zero external calls when disabled). |
 | `WATCHDOG_ENABLE_MCP` | `0` | Opt-in read-only MCP endpoint at `POST /mcp` (`1` to enable; fails closed with `404` unless a distinct `WATCHDOG_MCP_TOKEN` is also set). |
 | `WATCHDOG_MCP_TOKEN` | *(empty)* | Dedicated bearer secret for `/mcp`. Must differ from `WATCHDOG_ADMIN_TOKEN` and `WATCHDOG_INGEST_TOKEN`; cookies are rejected. |
@@ -163,6 +163,14 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
    ```
 
 If [`adblock-fast`](https://github.com/openwrt/packages/tree/master/net/adblock-fast) is installed, the shipper also reports whether it is enabled and running, its blocked-domain count, backend, version, and block list age, shown as an **Ad blocking** badge on the Overview and Router tabs. List URLs and error details never leave the router. Existing installs need the updated `openwrt-shipper.sh` copied to the router for the badge to appear.
+
+If [`https-dns-proxy`](https://github.com/openwrt/packages/tree/master/net/https-dns-proxy) is installed, the shipper also reports each local listener's address, port, and provider, so Analytics and DNS Stream show `Cloudflare (DoH)` instead of `127.0.0.1#5053` (the raw address stays available on hover), and the Overview shows an **Upstream DNS** badge:
+
+- **Encrypted** appears only when all forwarded lookups sampled from the last 15 minutes (at most the newest 200) went to reported DoH listeners. Otherwise it shows **Mixed**, **Unencrypted**, **Unknown** (another local resolver), or **No recent lookups**. Having the proxy configured is not enough.
+- The resolver URL and bootstrap addresses never leave the router, because URLs can contain a private profile ID. The router sends only a provider domain from a fixed list (for example `nextdns.io`), or `custom`, which is shown as `Other provider (DoH)`.
+- Names come from the latest reported listener map. If you point a port at a different provider, older rows for that port show the new name too; stored rows are not changed.
+
+This also needs the updated `openwrt-shipper.sh` on the router.
 
 ---
 
@@ -244,7 +252,7 @@ WATCHDOG_MCP_TOKEN="<dedicated-32-byte-secret>" \
 Several architectural choices in OpenWrt Network Watchdog are deliberate homelab trade-offs rather than omissions:
 
 - **Fire-and-forget UDP syslog / no router disk spooling on collector downtime:** OpenWrt routers often have limited RAM and flash endurance. Watchdog intentionally avoids spooling DNS logs to router flash or buffering unbounded queues when the Linux host sleeps or reboots — guaranteeing zero flash wear and zero router OOM risk. Instead, the collector handles downtime gracefully on the host side via explicit timeline gap markers, gap-aware `query_spike` baselines, and sleep-safe WAN outage tracking.
-- **Passive `dnsmasq` visibility ceiling for DoH/DoT/hardcoded external DNS:** Watchdog observes DNS strictly passively from `dnsmasq` logs without modifying OpenWrt firewall/NAT rules or intercepting port 53/853 traffic. Devices using DNS-over-HTTPS (DoH), DNS-over-TLS (DoT), or hardcoded external resolvers bypass `dnsmasq` by design; the built-in `doh_canary` rule surfaces DoH/Private Relay usage so admins can decide whether to enforce router-level DNS redirection themselves.
+- **Passive `dnsmasq` visibility ceiling for DoH/DoT/hardcoded external DNS:** Watchdog observes DNS strictly passively from `dnsmasq` logs and changes nothing on the router: it never modifies OpenWrt firewall/NAT rules or intercepts port 53/853 traffic. Without router-level enforcement, devices using DNS-over-HTTPS (DoH), DNS-over-TLS (DoT), or hardcoded external resolvers bypass `dnsmasq`; the built-in `doh_canary` rule surfaces DoH/Private Relay usage so admins can decide whether to enforce it themselves. If you do configure the router to redirect LAN port 53 to itself, reject port 853, and forward through an encrypted upstream such as `https-dns-proxy`, those LAN lookups stay visible in `dnsmasq` while leaving the router encrypted. Devices using their own DoH can still bypass it unless the router also blocks known DoH providers.
 - **Homelab loopback-first defaults & opt-in private webhooks:** The dashboard/API binds to `127.0.0.1:8080` by default (relying on Tailscale Serve for remote HTTPS access) and `scripts/run-podman.sh` refuses non-loopback binds unless `WATCHDOG_ADMIN_TOKEN` is set. Outbound webhooks validate resolved IPv4/IPv6 addresses at save, test, and dispatch time — always blocking loopback, link-local/cloud metadata, unspecified, multicast, and reserved targets, and blocking private LAN/tailnet ranges by default unless `WATCHDOG_ALLOW_PRIVATE_WEBHOOKS=1` is explicitly enabled for self-hosted receivers like LAN `ntfy`.
 
 ---

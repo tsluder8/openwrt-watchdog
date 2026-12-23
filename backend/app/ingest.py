@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.db import WatchdogDB, utc_now, utc_now_iso
+from app.doh import normalize_doh_listeners
 from app.domain_heuristics import is_local_or_reverse_domain
 from app.enrichment import analyze_domain, infer_default_category, lookup_oui_vendor
 from app.rules import (
@@ -1900,6 +1901,7 @@ def ingest_router_telemetry(
         interfaces=interfaces,
         eth_ports=eth_ports,
         adblock=_normalize_adblock(payload.get("adblock")),
+        doh_listeners=normalize_doh_listeners(payload.get("doh_listeners")),
     )
 
     # Neighbor table & odhcpd IPv6 discovery

@@ -165,7 +165,8 @@ CREATE TABLE IF NOT EXISTS router_snapshots (
     wan_uptime_seconds INTEGER,
     interfaces_json TEXT NOT NULL DEFAULT '[]',
     eth_ports_json TEXT NOT NULL DEFAULT '[]',
-    adblock_json TEXT NOT NULL DEFAULT ''
+    adblock_json TEXT NOT NULL DEFAULT '',
+    doh_listeners_json TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS wifi_clients (
@@ -357,6 +358,7 @@ class SchemaMixin:
             ("wifi_clients", "signal_history_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("router_snapshots", "eth_ports_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("router_snapshots", "adblock_json", "TEXT NOT NULL DEFAULT ''"),
+            ("router_snapshots", "doh_listeners_json", "TEXT NOT NULL DEFAULT ''"),
         ]
         for table, col, ddl in migrations:
             cols = {
@@ -365,6 +367,15 @@ class SchemaMixin:
             }
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        # After the column exists. Finds the latest listener map without scanning
+        # every snapshot on installs that never report one.
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_router_snapshots_doh
+            ON router_snapshots(id)
+            WHERE doh_listeners_json != '' AND doh_listeners_json != '[]'
+            """
+        )
         self._conn.execute(
             "UPDATE alerts SET last_seen_at = created_at WHERE last_seen_at = ''"
         )

@@ -61,14 +61,14 @@ def _wan_sweep(ts: datetime, s1: bool, s2: bool) -> list[dict[str, Any]]:
     return [
         {
             "timestamp": iso,
-            "target": "1.1.1.1:53",
+            "target": "104.16.132.229:443",
             "success": s1,
             "latency_ms": 10.5 if s1 else None,
             "error": "" if s1 else "timeout",
         },
         {
             "timestamp": iso,
-            "target": "9.9.9.9:53",
+            "target": "151.101.1.69:443",
             "success": s2,
             "latency_ms": 14.2 if s2 else None,
             "error": "" if s2 else "timeout",
@@ -154,7 +154,7 @@ def test_wan_down_requires_consecutive_sweeps_rolls_up_and_resets_on_recovery(
         assert alert2["client_ip"] == "wan"
         assert alert2["evidence"]["consecutive_failed_sweeps"] == 2
         assert alert2["evidence"]["outage_id"] == outage1["id"]
-        assert alert2["evidence"]["targets_down"] == ["1.1.1.1:53", "9.9.9.9:53"]
+        assert alert2["evidence"]["targets_down"] == ["104.16.132.229:443", "151.101.1.69:443"]
         assert len(captured) == 1
 
         # 4. Third consecutive failed sweep rolls up (hit_count=2, no duplicate webhook)

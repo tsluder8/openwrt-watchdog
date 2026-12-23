@@ -22,7 +22,7 @@ export interface AdblockBadge {
   listAge: string;
 }
 
-const TONES = {
+export const TONES = {
   success:
     "bg-[var(--success)]/15 text-[var(--success)] border-[var(--success)]/30",
   warning:

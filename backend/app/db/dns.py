@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta
 from typing import Any, Sequence
 
 from app.db.devices import _is_device_online
 from app.db.schema import _parse_iso_dt, utc_now, utc_now_iso
+from app.doh import (
+    describe_upstream,
+    doh_upstream_names,
+    load_doh_listeners,
+    summarize_dns_encryption,
+)
+
+# Recent forwarded queries used as evidence for the encrypted-DNS state. Short, so
+# plain lookups from before a switch to DoH stop counting soon after it.
+DNS_ENCRYPTION_WINDOW_MINUTES = 15
+DNS_ENCRYPTION_MAX_FORWARDS = 200
 
 
 class DnsMixin:
@@ -470,7 +482,66 @@ class DnsMixin:
             row = conn.execute(
                 "SELECT * FROM dns_queries WHERE id = ?", (log_id,)
             ).fetchone()
-            return dict(row) if row else None
+            if row is None:
+                return None
+            return self._with_upstream_names([dict(row)], conn)[0]
+
+    @staticmethod
+    def _doh_upstream_names(conn: sqlite3.Connection) -> dict[str, str]:
+        """Names from the latest known listener map, also used for older rows."""
+        row = conn.execute(
+            """
+            SELECT doh_listeners_json FROM router_snapshots
+            WHERE doh_listeners_json != '' AND doh_listeners_json != '[]'
+            ORDER BY id DESC LIMIT 1
+            """
+        ).fetchone()
+        return doh_upstream_names(load_doh_listeners(row[0])) if row else {}
+
+    def _with_upstream_names(
+        self, rows: list[dict[str, Any]], conn: sqlite3.Connection
+    ) -> list[dict[str, Any]]:
+        """Add provider/transport to rows; stored upstream values stay raw."""
+        names = self._doh_upstream_names(conn)
+        for row in rows:
+            upstream = row.get("upstream")  # only set on grouped rows
+            if upstream is None and row.get("action") == "forwarded":
+                upstream = row.get("upstream_or_reply")
+            row.update(describe_upstream(str(upstream or ""), names))
+        return rows
+
+    def get_dns_encryption(
+        self, listeners: list[dict[str, Any]] | None
+    ) -> dict[str, Any] | None:
+        """Encrypted-upstream state from recent forwards; ``None`` when DoH is not reported."""
+        if listeners is None:
+            return None
+        since = (
+            utc_now() - timedelta(minutes=DNS_ENCRYPTION_WINDOW_MINUTES)
+        ).isoformat()
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT upstream_or_reply AS upstream, COUNT(*) AS cnt
+                FROM (
+                    SELECT upstream_or_reply FROM dns_queries
+                    WHERE timestamp >= ? AND action = 'forwarded'
+                      AND upstream_or_reply != ''
+                    ORDER BY timestamp DESC
+                    LIMIT ?
+                )
+                GROUP BY upstream_or_reply
+                ORDER BY cnt DESC, upstream
+                """,
+                (since, DNS_ENCRYPTION_MAX_FORWARDS),
+            ).fetchall()
+        return {
+            **summarize_dns_encryption(
+                ((str(r["upstream"]), int(r["cnt"])) for r in rows),
+                doh_upstream_names(listeners),
+            ),
+            "window_minutes": DNS_ENCRYPTION_WINDOW_MINUTES,
+        }
 
     @staticmethod
     def _build_dns_log_where(
@@ -544,7 +615,7 @@ class DnsMixin:
                 f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ?",
                 params,
             ).fetchall()
-            return [dict(r) for r in rows]
+            return self._with_upstream_names([dict(r) for r in rows], conn)
 
     @staticmethod
     def _correlate_dns_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -695,7 +766,7 @@ class DnsMixin:
                     [*params, limit, offset],
                 ).fetchall()
                 return {
-                    "items": [dict(r) for r in rows],
+                    "items": self._with_upstream_names([dict(r) for r in rows], conn),
                     "total": total,
                     "limit": limit,
                     "offset": offset,
@@ -722,7 +793,9 @@ class DnsMixin:
                 [*params, fetch_limit],
             ).fetchall()
             correlated = self._correlate_dns_rows([dict(r) for r in rows])
-            page = correlated[offset : offset + limit]
+            page = self._with_upstream_names(
+                correlated[offset : offset + limit], conn
+            )
             return {
                 "items": page,
                 "total": total,
@@ -1177,6 +1250,8 @@ class DnsMixin:
                 (since_iso,),
             ).fetchall()
 
+            upstream_names = self._doh_upstream_names(conn)
+
             # Estimate upstream latency by matching query_id between forwarded -> reply
             latency_rows = conn.execute(
                 """
@@ -1231,6 +1306,7 @@ class DnsMixin:
             upstreams.append(
                 {
                     "upstream": up_name,
+                    **describe_upstream(up_name, upstream_names),
                     "count": int(r["cnt"]),
                     "avg_latency_ms": avg_ms,
                     "p95_latency_ms": p95_ms,
