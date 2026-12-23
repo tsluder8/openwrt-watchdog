@@ -274,17 +274,18 @@ def test_openwrt_shipper_syntax_and_offline_short_circuit(tmp_path: Path) -> Non
     res = subprocess.run(["sh", "-n", str(shipper)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
 
-    # 2. Mock wget failing (offline ThinkPad) and verify push_all short-circuits on first failure
-    #    (only 1 wget call instead of 2) and cleans up /tmp/watchdog-shipper.lock
+    # 2. Mock HTTP client failing (offline ThinkPad) and verify push_all short-circuits on
+    #    first failure (only 1 POST call instead of 2) and cleans up /tmp/watchdog-shipper.lock
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    calls_log = tmp_path / "wget_calls.log"
-    fake_wget = bin_dir / "wget"
-    fake_wget.write_text(
-        f"#!/bin/sh\necho \"$@\" >> '{calls_log}'\nexit 1\n",
-        encoding="utf-8",
-    )
-    fake_wget.chmod(fake_wget.stat().st_mode | stat.S_IXUSR)
+    calls_log = tmp_path / "http_calls.log"
+    for tool_name in ("curl", "wget"):
+        fake_tool = bin_dir / tool_name
+        fake_tool.write_text(
+            f"#!/bin/sh\necho \"$@\" >> '{calls_log}'\nexit 1\n",
+            encoding="utf-8",
+        )
+        fake_tool.chmod(fake_tool.stat().st_mode | stat.S_IXUSR)
 
     # Create a temporary dhcp.leases if not present so push_all executes push_leases first
     leases_path = Path("/tmp/dhcp.leases")
@@ -310,9 +311,11 @@ def test_openwrt_shipper_syntax_and_offline_short_circuit(tmp_path: Path) -> Non
             timeout=10,
         )
         assert run_res.returncode != 0
-        # Calls include `wget --help` check + 1 actual POST (short-circuited before telemetry)
+        # Only 1 actual POST (short-circuited before telemetry)
         calls = calls_log.read_text(encoding="utf-8").splitlines()
-        post_calls = [c for c in calls if "--post-file=" in c]
+        post_calls = [
+            c for c in calls if "--post-file=" in c or "--data-binary" in c
+        ]
         assert len(post_calls) == 1
         assert "/api/ingest/leases" in post_calls[0]
         assert not Path("/tmp/watchdog-shipper.lock").exists()

@@ -146,3 +146,9 @@ echo "==> Phone / Tailnet URL:       ${ORIGIN}"
 echo "==> Required container origin: WATCHDOG_CORS_ORIGINS=\"${ORIGIN}\""
 echo "    (Pass WATCHDOG_CORS_ORIGINS to scripts/run-podman.sh so POST/PATCH/DELETE"
 echo "     mutations pass CSRF Origin checks behind Tailscale Serve.)"
+if [[ -z "${WATCHDOG_ADMIN_TOKEN:-}" ]]; then
+  echo ""
+  echo "WARNING: WATCHDOG_ADMIN_TOKEN is not set in this shell. When exposing the" >&2
+  echo "         dashboard over Tailscale Serve with WATCHDOG_CORS_ORIGINS, also set" >&2
+  echo "         WATCHDOG_ADMIN_TOKEN if your tailnet has other users or untrusted devices." >&2
+fi

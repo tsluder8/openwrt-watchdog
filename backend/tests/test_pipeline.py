@@ -266,7 +266,7 @@ def test_ingest_and_admin_auth_and_ip_allowlist(tmp_path: Path) -> None:
         admin_token="secret-admin-token",
         enable_simulator=False,
     )
-    with TestClient(create_app(settings)) as client:
+    with TestClient(create_app(settings), client=("127.0.0.1", 50000)) as client:
         # Health stays reachable and does not expose filesystem db_path
         health = client.get("/api/health")
         assert health.status_code == 200
@@ -542,7 +542,7 @@ def test_tailscale_serve_reverse_proxy_origin_allowlist(tmp_path: Path) -> None:
         webhook_url="",
         cors_origins=(ts_origin,),
     )
-    with TestClient(create_app(settings)) as client:
+    with TestClient(create_app(settings), client=("127.0.0.1", 50000)) as client:
         # Reverse-proxied same-origin mutation (Host rewritten to loopback by Tailscale Serve)
         ok = client.post(
             "/api/logs/explain",
@@ -769,7 +769,7 @@ def test_admin_session_cookie_auth_csrf_and_logout(tmp_path: Path) -> None:
         admin_token="secret-admin-token",
         enable_simulator=True,
     )
-    with TestClient(create_app(settings)) as client:
+    with TestClient(create_app(settings), client=("127.0.0.1", 50000)) as client:
         # Unauthenticated session status & protected routes
         sess = client.get("/api/auth/session")
         assert sess.status_code == 200

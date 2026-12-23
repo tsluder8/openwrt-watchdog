@@ -176,25 +176,37 @@ write_json_field() {
 http_post_file() {
   _url="$1"
   _file="$2"
-  if ! command -v wget >/dev/null 2>&1; then
-    echo "ERROR: wget is required to push payloads" >&2
-    exit 1
-  fi
-  # GNU wget defaults to 20 retries; pass --tries=1 when supported so an offline
-  # host fails fast after --timeout=5. BusyBox wget and uclient-fetch already
-  # make a single attempt and reject --tries.
-  if wget --help 2>&1 | grep -q -- '--tries'; then
-    wget -q -O - --timeout=5 --tries=1 \
-      --header="Content-Type: application/json" \
-      --header="Authorization: Bearer ${WATCHDOG_INGEST_TOKEN}" \
-      --post-file="${_file}" \
-      "${_url}"
+  if command -v curl >/dev/null 2>&1; then
+    # Pass Authorization header via stdin (-K -) so WATCHDOG_INGEST_TOKEN never
+    # appears in /proc/<pid>/cmdline. Strip CR/LF and escape backslashes/quotes.
+    _escaped_tok="$(printf '%s' "${WATCHDOG_INGEST_TOKEN}" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf 'header = "Authorization: Bearer %s"\n' "${_escaped_tok}" \
+      | curl -fsS --connect-timeout 5 --max-time 5 \
+        -K - \
+        -H "Content-Type: application/json" \
+        --data-binary "@${_file}" \
+        "${_url}"
   else
-    wget -q -O - --timeout=5 \
-      --header="Content-Type: application/json" \
-      --header="Authorization: Bearer ${WATCHDOG_INGEST_TOKEN}" \
-      --post-file="${_file}" \
-      "${_url}"
+    if ! command -v wget >/dev/null 2>&1; then
+      echo "ERROR: curl or wget is required to push payloads" >&2
+      exit 1
+    fi
+    # GNU wget defaults to 20 retries; pass --tries=1 when supported so an offline
+    # host fails fast after --timeout=5. BusyBox wget and uclient-fetch already
+    # make a single attempt and reject --tries.
+    if wget --help 2>&1 | grep -q -- '--tries'; then
+      wget -q -O - --timeout=5 --tries=1 \
+        --header="Content-Type: application/json" \
+        --header="Authorization: Bearer ${WATCHDOG_INGEST_TOKEN}" \
+        --post-file="${_file}" \
+        "${_url}"
+    else
+      wget -q -O - --timeout=5 \
+        --header="Content-Type: application/json" \
+        --header="Authorization: Bearer ${WATCHDOG_INGEST_TOKEN}" \
+        --post-file="${_file}" \
+        "${_url}"
+    fi
   fi
 }
 

@@ -43,6 +43,16 @@ if [[ "$HTTP_BIND" != "127.0.0.1" && "$HTTP_BIND" != "::1" && "$HTTP_BIND" != "l
   fi
 fi
 
+if [[ -z "${WATCHDOG_ALLOWED_INGEST_IPS:-}" ]]; then
+  echo "WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set; HTTP ingest (:${INGEST_PORT}) and UDP syslog (:${SYSLOG_PORT}) will accept traffic from any LAN IP." >&2
+  echo "         Set WATCHDOG_ALLOWED_INGEST_IPS=\"192.168.1.1\" (your OpenWrt router IP) and optionally WATCHDOG_REQUIRE_INGEST_ALLOWLIST=1." >&2
+fi
+
+if [[ -n "${WATCHDOG_CORS_ORIGINS:-}" && -z "${WATCHDOG_ADMIN_TOKEN:-}" ]]; then
+  echo "WARNING: WATCHDOG_CORS_ORIGINS is set without WATCHDOG_ADMIN_TOKEN; anyone who can reach the proxied origin can access and mutate the dashboard without signing in." >&2
+  echo "         Set WATCHDOG_ADMIN_TOKEN if your reverse proxy or tailnet is shared." >&2
+fi
+
 mkdir -p "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 for dbfile in "$DATA_DIR"/watchdog.db "$DATA_DIR"/watchdog.db-shm "$DATA_DIR"/watchdog.db-wal; do
@@ -103,6 +113,9 @@ podman create \
   -e "WATCHDOG_INGEST_TOKEN=${INGEST_TOKEN}" \
   -e "WATCHDOG_ADMIN_TOKEN=${WATCHDOG_ADMIN_TOKEN:-}" \
   -e "WATCHDOG_ALLOWED_INGEST_IPS=${WATCHDOG_ALLOWED_INGEST_IPS:-}" \
+  -e "WATCHDOG_REQUIRE_INGEST_ALLOWLIST=${WATCHDOG_REQUIRE_INGEST_ALLOWLIST:-0}" \
+  -e "WATCHDOG_TRUSTED_PROXIES=${WATCHDOG_TRUSTED_PROXIES-127.0.0.1,::1}" \
+  -e "WATCHDOG_SYSLOG_MAX_PER_SEC=${WATCHDOG_SYSLOG_MAX_PER_SEC:-250}" \
   -e "WATCHDOG_CORS_ORIGINS=${WATCHDOG_CORS_ORIGINS:-}" \
   -e "WATCHDOG_ENABLE_SIMULATOR=${WATCHDOG_ENABLE_SIMULATOR:-0}" \
   "$IMAGE_NAME" >/dev/null

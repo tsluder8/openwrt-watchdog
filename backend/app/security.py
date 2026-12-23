@@ -14,6 +14,8 @@ from fastapi import HTTPException, Request
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 ADMIN_SESSION_COOKIE = "watchdog_session"
 DEFAULT_ADMIN_SESSION_TTL_SECONDS = 12 * 3600
+DEFAULT_TRUSTED_PROXIES: tuple[str, ...] = ("127.0.0.1", "::1")
+DEFAULT_SYSLOG_MAX_PER_SEC = 250
 
 _WEBHOOK_UNSPECIFIED_V4 = ipaddress.ip_network("0.0.0.0/8")
 _WEBHOOK_ALWAYS_BLOCKED_NETS: tuple[IPNetwork, ...] = (
@@ -95,12 +97,18 @@ class LoginRateLimiter:
         max_failures: int = 10,
         window_seconds: int = 60,
         max_clients: int = 1024,
+        trusted_proxies: Sequence[IPNetwork] = (),
     ) -> None:
         self._max_failures = max_failures
         self._window = window_seconds
         self._max_clients = max_clients
+        self._trusted_proxies = tuple(trusted_proxies)
         self._lock = threading.Lock()
         self._failures: dict[str, list[float]] = {}
+
+    def client_key_for_request(self, request: Request) -> str:
+        """Resolve the effective client IP key for a login request."""
+        return get_client_ip(request, self._trusted_proxies)
 
     def _prune_client_locked(self, key: str, now: float) -> list[float]:
         cutoff = now - self._window
@@ -132,15 +140,130 @@ class LoginRateLimiter:
             self._failures.pop(client_key, None)
 
 
-def is_https_request(request: Request) -> bool:
-    """Return True when the request arrived via HTTPS or an HTTPS reverse proxy."""
+def _parse_ip(
+    raw: str | None,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _is_ip_in_networks(
+    client_ip: str | None, networks: Sequence[IPNetwork]
+) -> bool:
+    if not networks:
+        return False
+    addr = _parse_ip(client_ip)
+    if addr is None:
+        return False
+    return any(addr.version == net.version and addr in net for net in networks)
+
+
+def get_client_ip(
+    request: Request, trusted_proxies: Sequence[IPNetwork] = ()
+) -> str:
+    """Return the effective client IP, honoring proxy headers only from trusted proxies.
+
+    When the direct peer (``request.client.host``) is in ``trusted_proxies``,
+    walks ``X-Forwarded-For`` right-to-left to select the rightmost untrusted
+    client IP (falling back to the leftmost valid IP if all entries are trusted,
+    then ``X-Real-IP``). Otherwise ignores forwarded headers and returns the
+    direct peer address.
+    """
+    peer_host = ((request.client.host if request.client else "") or "").strip()
+    if not peer_host:
+        return "unknown"
+    peer_addr = _parse_ip(peer_host)
+    normalized_peer = str(peer_addr) if peer_addr is not None else peer_host
+
+    if not (trusted_proxies and _is_ip_in_networks(peer_host, trusted_proxies)):
+        return normalized_peer
+
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        parsed_chain: list[str] = []
+        for part in xff.split(","):
+            addr = _parse_ip(part)
+            if addr is not None:
+                parsed_chain.append(str(addr))
+        if parsed_chain:
+            for candidate in reversed(parsed_chain):
+                if not _is_ip_in_networks(candidate, trusted_proxies):
+                    return candidate
+            return parsed_chain[0]
+
+    xri_addr = _parse_ip(request.headers.get("x-real-ip", ""))
+    if xri_addr is not None:
+        return str(xri_addr)
+
+    return normalized_peer
+
+
+def is_https_request(
+    request: Request, trusted_proxies: Sequence[IPNetwork] = ()
+) -> bool:
+    """Return True when the request arrived via HTTPS or a trusted HTTPS reverse proxy."""
     if (request.url.scheme or "").lower() == "https":
         return True
+    peer_host = request.client.host if request.client else None
+    if not (trusted_proxies and _is_ip_in_networks(peer_host, trusted_proxies)):
+        return False
     forwarded_proto = request.headers.get("x-forwarded-proto", "")
     if forwarded_proto:
         first_proto = forwarded_proto.split(",")[0].strip().lower()
         return first_proto == "https"
     return False
+
+
+class SyslogRateLimiter:
+    """Bounded per-IP token-bucket rate limiter for UDP syslog datagrams."""
+
+    def __init__(
+        self,
+        *,
+        max_per_sec: float = DEFAULT_SYSLOG_MAX_PER_SEC,
+        burst: float | None = None,
+        max_clients: int = 1024,
+    ) -> None:
+        self._rate = max(0.0, float(max_per_sec))
+        self._capacity = float(burst) if burst is not None else self._rate
+        self._max_clients = max(1, int(max_clients))
+        self._buckets: dict[str, tuple[float, float]] = {}
+
+    @property
+    def enabled(self) -> bool:
+        return self._rate > 0.0
+
+    def allow(self, client_ip: str, *, now: float | None = None) -> bool:
+        if self._rate <= 0.0:
+            return True
+        ts = time.monotonic() if now is None else now
+        addr = _parse_ip(client_ip)
+        key = str(addr) if addr is not None else (client_ip.strip() or "unknown")
+        entry = self._buckets.get(key)
+        if entry is None:
+            if len(self._buckets) >= self._max_clients:
+                oldest = next(iter(self._buckets))
+                del self._buckets[oldest]
+            tokens = self._capacity
+        else:
+            prev_tokens, prev_ts = entry
+            elapsed = max(0.0, ts - prev_ts)
+            tokens = min(self._capacity, prev_tokens + elapsed * self._rate)
+        if tokens < 1.0:
+            self._buckets[key] = (tokens, ts)
+            return False
+        self._buckets[key] = (tokens - 1.0, ts)
+        return True
 
 
 class ExplainNonceStore:
@@ -201,19 +324,20 @@ def parse_allowed_networks(entries: Sequence[str]) -> tuple[IPNetwork, ...]:
     return tuple(networks)
 
 
-def is_ip_allowed(client_ip: str | None, networks: Sequence[IPNetwork]) -> bool:
-    """Return True if networks is empty or client_ip falls within an allowed network."""
+def is_ip_allowed(
+    client_ip: str | None,
+    networks: Sequence[IPNetwork],
+    *,
+    require_allowlist: bool = False,
+) -> bool:
+    """Return True if client_ip falls within an allowed network.
+
+    When ``networks`` is empty, returns ``False`` if ``require_allowlist=True``
+    (strict fail-closed mode) and ``True`` otherwise (backwards-compatible local dev).
+    """
     if not networks:
-        return True
-    if not client_ip:
-        return False
-    try:
-        addr = ipaddress.ip_address(client_ip.strip())
-    except ValueError:
-        return False
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    return any(addr.version == net.version and addr in net for net in networks)
+        return not require_allowlist
+    return _is_ip_in_networks(client_ip, networks)
 
 
 def extract_auth_token(request: Request) -> str:
@@ -237,9 +361,12 @@ def enforce_ingest_access(
     allowed_networks: Sequence[IPNetwork],
     require_token: bool,
     allow_unauthenticated: bool = False,
+    require_allowlist: bool = False,
 ) -> None:
     client_host = request.client.host if request.client else None
-    if not is_ip_allowed(client_host, allowed_networks):
+    if not is_ip_allowed(
+        client_host, allowed_networks, require_allowlist=require_allowlist
+    ):
         raise HTTPException(status_code=403, detail="Source IP not allowed for ingest")
 
     if ingest_token:

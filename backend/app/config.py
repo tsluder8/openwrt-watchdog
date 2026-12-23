@@ -22,6 +22,9 @@ class Settings:
     ingest_token: str = ""
     admin_token: str = ""
     allowed_ingest_ips: tuple[str, ...] = ()
+    require_ingest_allowlist: bool = False
+    trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
+    syslog_max_per_sec: int = 250
     cors_origins: tuple[str, ...] = ()
     enable_simulator: bool = True
     allow_unauthenticated_ingest: bool = False
@@ -54,6 +57,21 @@ class Settings:
         raw_allowed = os.environ.get("WATCHDOG_ALLOWED_INGEST_IPS", "")
         allowed_ips = tuple(
             item.strip() for item in raw_allowed.split(",") if item.strip()
+        )
+        require_ingest_allowlist = os.environ.get(
+            "WATCHDOG_REQUIRE_INGEST_ALLOWLIST", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        raw_trusted_proxies = os.environ.get("WATCHDOG_TRUSTED_PROXIES")
+        if raw_trusted_proxies is None:
+            trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
+        else:
+            trusted_proxies = tuple(
+                item.strip()
+                for item in raw_trusted_proxies.split(",")
+                if item.strip()
+            )
+        syslog_max_per_sec = max(
+            0, int(os.environ.get("WATCHDOG_SYSLOG_MAX_PER_SEC") or "250")
         )
         raw_cors = os.environ.get("WATCHDOG_CORS_ORIGINS", "")
         cors_origins = tuple(
@@ -136,6 +154,9 @@ class Settings:
             ingest_token=os.environ.get("WATCHDOG_INGEST_TOKEN", "").strip(),
             admin_token=os.environ.get("WATCHDOG_ADMIN_TOKEN", "").strip(),
             allowed_ingest_ips=allowed_ips,
+            require_ingest_allowlist=require_ingest_allowlist,
+            trusted_proxies=trusted_proxies,
+            syslog_max_per_sec=syslog_max_per_sec,
             cors_origins=cors_origins,
             enable_simulator=os.environ.get("WATCHDOG_ENABLE_SIMULATOR", "1") == "1",
             allow_unauthenticated_ingest=os.environ.get(

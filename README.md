@@ -100,6 +100,9 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 | Variable | Default (Podman) | Description |
 |---|---|---|
 | `WATCHDOG_ALLOWED_INGEST_IPS` | *(empty — any LAN IP)* | Comma-separated IP/CIDR allowlist (e.g. `192.168.1.1`) enforced on both HTTP ingest (`:8081`) and UDP syslog (`:5514`). Strongly recommended. |
+| `WATCHDOG_REQUIRE_INGEST_ALLOWLIST` | `0` | Set `1` for strict fail-closed ingest: when enabled and `WATCHDOG_ALLOWED_INGEST_IPS` is empty, all HTTP ingest and UDP syslog sources are rejected instead of failing open. |
+| `WATCHDOG_SYSLOG_MAX_PER_SEC` | `250` | Per-source-IP token-bucket rate limit (datagrams/sec) for UDP syslog (`:5514`) so a noisy/rogue LAN host cannot drown out router logs (`0` disables). |
+| `WATCHDOG_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated IPs/CIDRs whose `X-Forwarded-Proto`, `X-Forwarded-For`, and `X-Real-IP` headers are trusted for HTTPS cookie flags and per-client login rate limiting (set empty `""` to trust no proxies). |
 | `WATCHDOG_INGEST_TOKEN` | Auto-generated in `data/.ingest_token` | Shared bearer secret required by `:8081` (`Authorization: Bearer <token>`). |
 | `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Host interface for the dashboard/API (`:8080`). `run-podman.sh` refuses non-loopback binds unless `WATCHDOG_ADMIN_TOKEN` is also set. |
 | `WATCHDOG_ADMIN_TOKEN` | *(empty)* | Required alongside non-loopback `WATCHDOG_HTTP_BIND`; enforces auth on management API routes (`HttpOnly` session cookie in browser; `Authorization: Bearer` or `X-Watchdog-Token` for CLI/API). |
@@ -130,7 +133,7 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 
 ## Connect Your OpenWrt Router
 
-[`scripts/openwrt-shipper.sh`](./scripts/openwrt-shipper.sh) uses only stock OpenWrt utilities (`uci`, `awk`, `wget`, plus passive reads from `/proc`, `/sys`, `ubus`, `iwinfo`, `bridge`/`brctl`, `ip`, and `wg` when present) — no extra packages required and zero flash writes during periodic pushes.
+[`scripts/openwrt-shipper.sh`](./scripts/openwrt-shipper.sh) uses only stock OpenWrt utilities (`uci`, `awk`, `curl` or `wget`, plus passive reads from `/proc`, `/sys`, `ubus`, `iwinfo`, `bridge`/`brctl`, `ip`, and `wg` when present) — no extra packages required and zero flash writes during periodic pushes. When `curl` is installed on the router, it passes the `Authorization: Bearer` header over stdin (`curl -K -`) so the ingest token never appears in `/proc/<pid>/cmdline`, falling back cleanly to `wget` otherwise.
 
 1. **Copy the shipper script to OpenWrt:**
    ```bash
