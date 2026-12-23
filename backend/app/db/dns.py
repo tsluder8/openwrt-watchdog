@@ -20,6 +20,9 @@ from app.doh import (
 DNS_ENCRYPTION_WINDOW_MINUTES = 15
 DNS_ENCRYPTION_MAX_FORWARDS = 200
 
+# Sorts after every stored timestamp: a time window without an end.
+LATEST = "9999"
+
 
 class DnsMixin:
     """Repository methods for DNS logs, analytics, timeline, overview, and query-spike baselines."""
@@ -84,14 +87,16 @@ class DnsMixin:
                     self._conn.execute(
                         """
                         UPDATE device_domains
-                        SET last_seen = ?, query_count = query_count + 1
+                        SET first_seen = MIN(first_seen, ?),
+                            last_seen = MAX(last_seen, ?),
+                            query_count = query_count + 1
                         WHERE client_key = ? AND domain = ?
                         """,
-                        (timestamp, client_key, domain_norm),
+                        (timestamp, timestamp, client_key, domain_norm),
                     )
                 if client_mac:
                     self._conn.execute(
-                        "UPDATE devices SET last_seen = ? WHERE mac = ?",
+                        "UPDATE devices SET last_seen = MAX(last_seen, ?) WHERE mac = ?",
                         (timestamp, client_mac),
                     )
 
@@ -101,24 +106,31 @@ class DnsMixin:
             return dict(row), is_new_domain
 
     def count_recent_queries(
-        self, *, client_mac: str | None, client_ip: str, since_iso: str
+        self,
+        *,
+        client_mac: str | None,
+        client_ip: str,
+        since_iso: str,
+        until_iso: str = LATEST,
     ) -> int:
         with self._read_connection() as conn:
             if client_mac:
                 row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE action = 'query' AND (client_mac = ? OR client_ip = ?) AND timestamp >= ?
+                    WHERE action = 'query' AND (client_mac = ? OR client_ip = ?)
+                      AND timestamp >= ? AND timestamp <= ?
                     """,
-                    (client_mac, client_ip, since_iso),
+                    (client_mac, client_ip, since_iso, until_iso),
                 ).fetchone()
             else:
                 row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE action = 'query' AND client_ip = ? AND timestamp >= ?
+                    WHERE action = 'query' AND client_ip = ?
+                      AND timestamp >= ? AND timestamp <= ?
                     """,
-                    (client_ip, since_iso),
+                    (client_ip, since_iso, until_iso),
                 ).fetchone()
             return int(row["cnt"]) if row else 0
 
@@ -129,28 +141,34 @@ class DnsMixin:
         since_iso: str,
         client_mac: str | None = None,
         client_ip: str | None = None,
+        until_iso: str = LATEST,
     ) -> int:
         with self._read_connection() as conn:
             if client_mac:
                 row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE rcode = ? AND (client_mac = ? OR client_ip = ?) AND timestamp >= ?
+                    WHERE rcode = ? AND (client_mac = ? OR client_ip = ?)
+                      AND timestamp >= ? AND timestamp <= ?
                     """,
-                    (rcode, client_mac, client_ip or "", since_iso),
+                    (rcode, client_mac, client_ip or "", since_iso, until_iso),
                 ).fetchone()
             elif client_ip:
                 row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE rcode = ? AND client_ip = ? AND timestamp >= ?
+                    WHERE rcode = ? AND client_ip = ?
+                      AND timestamp >= ? AND timestamp <= ?
                     """,
-                    (rcode, client_ip, since_iso),
+                    (rcode, client_ip, since_iso, until_iso),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    "SELECT COUNT(*) AS cnt FROM dns_queries WHERE rcode = ? AND timestamp >= ?",
-                    (rcode, since_iso),
+                    """
+                    SELECT COUNT(*) AS cnt FROM dns_queries
+                    WHERE rcode = ? AND timestamp >= ? AND timestamp <= ?
+                    """,
+                    (rcode, since_iso, until_iso),
                 ).fetchone()
             return int(row["cnt"]) if row else 0
 
@@ -393,20 +411,26 @@ class DnsMixin:
             "last_telemetry_at": str(tele_ts) if tele_ts else None,
         }
 
-    def get_recent_new_domains(self, client_key: str, since_iso: str) -> list[str]:
+    def get_recent_new_domains(
+        self, client_key: str, since_iso: str, until_iso: str = LATEST
+    ) -> list[str]:
         with self._read_connection() as conn:
             rows = conn.execute(
                 """
                 SELECT domain FROM device_domains
-                WHERE client_key = ? AND first_seen >= ?
+                WHERE client_key = ? AND first_seen >= ? AND first_seen <= ?
                 ORDER BY first_seen DESC
                 """,
-                (client_key, since_iso),
+                (client_key, since_iso, until_iso),
             ).fetchall()
             return [str(r["domain"]) for r in rows]
 
     def get_recent_subdomains(
-        self, client_key: str, apex_domain: str, since_iso: str
+        self,
+        client_key: str,
+        apex_domain: str,
+        since_iso: str,
+        until_iso: str = LATEST,
     ) -> list[str]:
         apex = apex_domain.strip().lower().rstrip(".")
         if not client_key or not apex:
@@ -415,10 +439,11 @@ class DnsMixin:
             rows = conn.execute(
                 """
                 SELECT domain FROM device_domains
-                WHERE client_key = ? AND first_seen >= ? AND domain LIKE ?
+                WHERE client_key = ? AND first_seen >= ? AND first_seen <= ?
+                  AND domain LIKE ?
                 ORDER BY first_seen DESC
                 """,
-                (client_key, since_iso, f"%.{apex}"),
+                (client_key, since_iso, until_iso, f"%.{apex}"),
             ).fetchall()
             return [str(r["domain"]) for r in rows]
 
@@ -444,6 +469,7 @@ class DnsMixin:
         client_ip: str,
         query_type: str | Sequence[str],
         since_iso: str,
+        until_iso: str = LATEST,
     ) -> int:
         if isinstance(query_type, str):
             qtypes = [query_type.strip().upper()]
@@ -460,9 +486,9 @@ class DnsMixin:
                     WHERE action = 'query'
                       AND UPPER(query_type) IN ({placeholders})
                       AND (client_mac = ? OR client_ip = ?)
-                      AND timestamp >= ?
+                      AND timestamp >= ? AND timestamp <= ?
                     """,
-                    (*qtypes, client_mac, client_ip, since_iso),
+                    (*qtypes, client_mac, client_ip, since_iso, until_iso),
                 ).fetchone()
             else:
                 row = conn.execute(
@@ -471,9 +497,9 @@ class DnsMixin:
                     WHERE action = 'query'
                       AND UPPER(query_type) IN ({placeholders})
                       AND client_ip = ?
-                      AND timestamp >= ?
+                      AND timestamp >= ? AND timestamp <= ?
                     """,
-                    (*qtypes, client_ip, since_iso),
+                    (*qtypes, client_ip, since_iso, until_iso),
                 ).fetchone()
             return int(row["cnt"]) if row else 0
 

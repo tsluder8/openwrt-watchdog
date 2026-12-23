@@ -6,7 +6,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, ContextManager
 
 if TYPE_CHECKING:
     from app.db import WatchdogDB
@@ -414,6 +414,10 @@ class QuerySpikeBaselineStore:
         self._last_flush_mono: float = self._clock()
         self.flush_count: int = 0
 
+    def hold(self) -> ContextManager[object]:
+        """Return this store's lock, for callers that need it before ``db._lock``."""
+        return self._lock
+
     def _get_or_load_locked(self, client_key: str) -> ClientBaseline:
         cached = self._clients.get(client_key)
         if cached is not None:
@@ -557,7 +561,8 @@ class QuerySpikeBaselineStore:
             self._pending_updates >= self.flush_max_updates
             or (now_mono - self._last_flush_mono) >= self.flush_interval_seconds
         ):
-            return self.flush()
+            # Not inside a caller's transaction: a rollback would lose the rows.
+            self._db.after_commit(self.flush)
         return 0
 
     def evaluate_client(

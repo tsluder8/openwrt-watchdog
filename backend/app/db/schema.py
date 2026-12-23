@@ -334,6 +334,33 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     last_used_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS log_sources (
+    boot_id TEXT NOT NULL,
+    logd_id TEXT NOT NULL,
+    address TEXT NOT NULL DEFAULT '',
+    first_seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    first_entry_at TEXT NOT NULL,
+    last_entry_at TEXT NOT NULL,
+    received INTEGER NOT NULL DEFAULT 0,
+    rejected INTEGER NOT NULL DEFAULT 0,
+    clock_offset_ms INTEGER,
+    first_received_at TEXT NOT NULL,
+    last_received_at TEXT NOT NULL,
+    PRIMARY KEY (boot_id, logd_id)
+);
+
+CREATE TABLE IF NOT EXISTS log_gaps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    boot_id TEXT NOT NULL,
+    logd_id TEXT NOT NULL,
+    first_seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    after_at TEXT NOT NULL DEFAULT '',
+    before_at TEXT NOT NULL DEFAULT '',
+    detected_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_dns_queries_ts ON dns_queries(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_ip_ts ON dns_queries(client_ip, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_mac_ts ON dns_queries(client_mac, timestamp DESC);
@@ -359,6 +386,7 @@ CREATE INDEX IF NOT EXISTS idx_service_checks_ts ON service_checks(timestamp DES
 CREATE INDEX IF NOT EXISTS idx_wg_raw_ts ON wireguard_series_raw(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wg_raw_peer_ts ON wireguard_series_raw(iface, peer_key, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_wg_daily_peer_day ON wireguard_series_daily(iface, peer_key, day DESC);
+CREATE INDEX IF NOT EXISTS idx_log_gaps_source ON log_gaps(boot_id, logd_id, last_seq);
 CREATE INDEX IF NOT EXISTS idx_wg_daily_day ON wireguard_series_daily(day DESC);
 """
 

@@ -5,13 +5,15 @@ import csv
 import io
 import json
 import logging
+import sqlite3
 import time
 import urllib.parse
+from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 import uvicorn
-from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -37,6 +39,7 @@ from app.ingest import (
     ingest_syslog_lines,
 )
 from app.ingest_http import ingest_router
+from app.log_batches import MAX_ENTRIES, TooManyEntriesError, ingest_log_batch
 from app.mcp import create_mcp_router, is_mcp_enabled
 from app.rules import (
     RULE_CATEGORIES,
@@ -96,6 +99,9 @@ MAX_TELEMETRY_PAYLOAD_BYTES = 1_048_576
 # Leases may hold 512,000 characters, which JSON escaping can grow to about 3 MB.
 MAX_LEASES_PAYLOAD_BYTES = 4 * 1_048_576
 MAX_SYSLOG_PAYLOAD_BYTES = 4 * 1_048_576
+MAX_LOG_BATCH_BYTES = 4 * 1_048_576
+# How long a batch waits for the one before it.
+LOG_BATCH_WAIT_SECONDS = 4.0
 
 # Cache keys/prefixes for expensive read-only SQLite aggregation endpoints.
 # Admin mutations, maintenance prunes, and low-frequency HTTP ingest endpoints
@@ -336,6 +342,73 @@ async def _parse_telemetry(request: Request) -> TelemetryPayload:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
 
 
+def _log_batch_router(
+    guard: Callable[[Request], None],
+    db: WatchdogDB,
+    cfg: Settings,
+    *,
+    collector_stats: CollectorStats | None,
+    sse_hub: SSEHub | None,
+    read_cache: SingleFlightTTLCache | None,
+) -> APIRouter:
+    """``POST /api/ingest/logs``. app/log_batches.py describes the format."""
+    router = ingest_router(guard, max_body_bytes=MAX_LOG_BATCH_BYTES, label="Log")
+
+    @router.post("/api/ingest/logs")
+    async def ingest_logs(
+        request: Request,
+        boot: Annotated[str, Query(pattern=r"^[0-9a-fA-F-]{8,64}$")],
+        logd: Annotated[str, Query(pattern=r"^[0-9]{1,10}(-[0-9]{1,20})?$")],
+        # Seconds. The upper limit rejects milliseconds.
+        now: Annotated[float, Query(ge=0, le=100_000_000_000)],
+        uptime: Annotated[float, Query(ge=0, le=100_000_000_000)],
+    ) -> dict[str, Any]:
+        received = time.time()
+        body = await request.body()  # Already read and size-checked by ingest_router()
+        deadline = time.monotonic() + LOG_BATCH_WAIT_SECONDS
+        while True:
+            # Wait here instead of in a worker thread, which other requests may need.
+            if not db.log_batch_lock.locked():
+                try:
+                    reply = await asyncio.to_thread(
+                        ingest_log_batch,
+                        db,
+                        body,
+                        boot_id=boot.lower(),
+                        logd_id=logd,
+                        address=request.client.host if request.client else "",
+                        router_now_ms=int(now * 1000),
+                        uptime_ms=int(uptime * 1000),
+                        received_ms=int(received * 1000),
+                        webhook_url=cfg.webhook_url,
+                        webhook_format=cfg.webhook_format,
+                        stats=collector_stats,
+                        sse_hub=sse_hub,
+                        read_cache=read_cache,
+                    )
+                except TooManyEntriesError as exc:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Log batch has more than {MAX_ENTRIES} entries",
+                    ) from exc
+                except sqlite3.Error as exc:
+                    logger.exception("Could not store a router log batch")
+                    raise HTTPException(
+                        status_code=503, detail="Could not store the log batch"
+                    ) from exc
+                if reply is not None:
+                    return reply
+            if time.monotonic() >= deadline:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Another log batch is being stored",
+                    headers={"Retry-After": "5"},
+                )
+            await asyncio.sleep(0.02)
+
+    return router
+
+
 def create_ingest_app(
     db: WatchdogDB,
     cfg: Settings,
@@ -428,7 +501,16 @@ def create_ingest_app(
             read_cache=read_cache,
         )
 
-    for router in (leases_router, syslog_router, telemetry_router):
+    logs_router = _log_batch_router(
+        _guard_ingest,
+        db,
+        cfg,
+        collector_stats=collector_stats,
+        sse_hub=sse_hub,
+        read_cache=read_cache,
+    )
+
+    for router in (leases_router, syslog_router, telemetry_router, logs_router):
         ingest_app.include_router(router)
 
     return ingest_app
@@ -1283,6 +1365,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return _with_nonce(payload)
 
+    @app.get("/api/logs/uploads", dependencies=[Depends(_guard_admin)])
+    def log_uploads(hours: int = Query(default=24, ge=1, le=8760)) -> dict[str, Any]:
+        return db.get_log_upload_status(hours=hours)
+
     @app.get("/api/logs/{log_id}/explain", dependencies=[Depends(_guard_admin)])
     def explain_log(log_id: int) -> dict[str, Any]:
         payload = build_log_prompt(db, cfg, log_id)
@@ -1602,7 +1688,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             read_cache=app.state.read_cache,
         )
 
-    for router in (leases_router, syslog_router, telemetry_router):
+    logs_router = _log_batch_router(
+        _guard_ingest,
+        db,
+        cfg,
+        collector_stats=collector_stats,
+        sse_hub=sse_hub,
+        read_cache=read_cache,
+    )
+
+    for router in (leases_router, syslog_router, telemetry_router, logs_router):
         app.include_router(router)
 
     @app.post("/api/simulate", dependencies=[Depends(_guard_admin)])

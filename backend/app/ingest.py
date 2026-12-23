@@ -542,6 +542,72 @@ def ingest_dhcp_leases(
     }
 
 
+# From the program name on: a syslog line without its priority, time and hostname.
+_BARE_MESSAGE_RE = re.compile(r"\b(?:dnsmasq|hostapd)(?:\[\d+\])?: .*", re.DOTALL)
+
+
+def bare_syslog_message(line: str) -> str:
+    """Return a dnsmasq or hostapd line as ``logd`` stores it, or ``""`` for others."""
+    m = _BARE_MESSAGE_RE.search(line)
+    return m.group() if m else ""
+
+
+def store_dns_line(
+    db: WatchdogDB, parsed: ParsedDnsLine, ts: str, **notify: Any
+) -> list[dict[str, Any]]:
+    """Store a parsed DNS line, run the rules, and return the alerts."""
+    client_mac = db.resolve_mac_for_ip(parsed.client_ip) if parsed.client_ip else None
+    analysis = analyze_domain(parsed.domain)
+    query_row, is_new_domain = db.insert_dns_query(
+        timestamp=ts,
+        query_id=parsed.query_id,
+        client_ip=parsed.client_ip,
+        client_mac=client_mac,
+        query_type=parsed.query_type,
+        domain=parsed.domain,
+        action=parsed.action,
+        rcode=parsed.rcode,
+        domain_tag=str(analysis.get("tag") or ""),
+        upstream_or_reply=parsed.upstream_or_reply,
+        raw_line=parsed.raw_line,
+    )
+    return evaluate_dns_query(db, query_row, is_new_domain, **notify)
+
+
+def store_wifi_event(
+    db: WatchdogDB, wifi_ev: ParsedHostapdEvent, ts: str, **notify: Any
+) -> tuple[list[dict[str, Any]], bool]:
+    """Store a parsed hostapd event and run the rules.
+
+    Returns the alerts, and whether the client changed access point or band.
+    """
+    roam = None
+    if wifi_ev.event_type == "connected" and wifi_ev.iface and wifi_ev.mac:
+        roam = db.detect_and_record_hostapd_roaming(
+            mac=wifi_ev.mac,
+            iface=wifi_ev.iface,
+            timestamp=ts,
+            to_band=_infer_band(iface=wifi_ev.iface),
+        )
+    ev_row = db.insert_wifi_event(
+        timestamp=ts,
+        iface=wifi_ev.iface,
+        mac=wifi_ev.mac,
+        event_type=wifi_ev.event_type,
+        detail=wifi_ev.detail,
+        raw_line=wifi_ev.raw_line,
+    )
+    if db.get_device(wifi_ev.mac) is not None:
+        desc = (
+            f"{wifi_ev.iface}: {wifi_ev.detail}"
+            if wifi_ev.detail
+            else wifi_ev.iface or "wifi"
+        )
+        db.record_device_event(wifi_ev.mac, f"wifi_{wifi_ev.event_type}", "", desc, ts)
+    alert = evaluate_wifi_event(db, ev_row, **notify)
+    return ([] if alert is None else [alert]), roam is not None
+
+
 def ingest_syslog_lines(
     db: WatchdogDB,
     lines: list[str],
@@ -559,86 +625,35 @@ def ingest_syslog_lines(
     wifi_roaming_count = 0
     alerts_created = 0
     latest_ts: str | None = timestamp
+    notify = {
+        "webhook_url": webhook_url,
+        "webhook_format": webhook_format,
+        "sse_hub": sse_hub,
+        "read_cache": read_cache,
+    }
     for line in lines:
         ts = timestamp or parse_syslog_timestamp(line, syslog_tz=syslog_tz) or utc_now_iso()
         parsed = parse_dnsmasq_line(line)
-        if parsed is not None:
-            client_mac = (
-                db.resolve_mac_for_ip(parsed.client_ip) if parsed.client_ip else None
-            )
-            analysis = analyze_domain(parsed.domain)
-            query_row, is_new_domain = db.insert_dns_query(
-                timestamp=ts,
-                query_id=parsed.query_id,
-                client_ip=parsed.client_ip,
-                client_mac=client_mac,
-                query_type=parsed.query_type,
-                domain=parsed.domain,
-                action=parsed.action,
-                rcode=parsed.rcode,
-                domain_tag=str(analysis.get("tag") or ""),
-                upstream_or_reply=parsed.upstream_or_reply,
-                raw_line=parsed.raw_line,
-            )
-            ingested += 1
-            latest_ts = _max_iso_ts(latest_ts, ts)
-            alerts = evaluate_dns_query(
-                db,
-                query_row,
-                is_new_domain,
-                webhook_url=webhook_url,
-                webhook_format=webhook_format,
-                sse_hub=sse_hub,
-                read_cache=read_cache,
-            )
-            alerts_created += len(alerts)
+        wifi_ev = parse_hostapd_line(line) if parsed is None else None
+        if parsed is None and wifi_ev is None:
             continue
-
-        wifi_ev = parse_hostapd_line(line)
-        if wifi_ev is not None:
-            if (
-                wifi_ev.event_type == "connected"
-                and wifi_ev.iface
-                and wifi_ev.mac
-            ):
-                roam = db.detect_and_record_hostapd_roaming(
-                    mac=wifi_ev.mac,
-                    iface=wifi_ev.iface,
-                    timestamp=ts,
-                    to_band=_infer_band(iface=wifi_ev.iface),
-                )
-                if roam is not None:
-                    wifi_roaming_count += 1
-            ev_row = db.insert_wifi_event(
-                timestamp=ts,
-                iface=wifi_ev.iface,
-                mac=wifi_ev.mac,
-                event_type=wifi_ev.event_type,
-                detail=wifi_ev.detail,
-                raw_line=wifi_ev.raw_line,
-            )
-            if db.get_device(wifi_ev.mac) is not None:
-                desc = (
-                    f"{wifi_ev.iface}: {wifi_ev.detail}"
-                    if wifi_ev.detail
-                    else wifi_ev.iface or "wifi"
-                )
-                db.record_device_event(
-                    wifi_ev.mac, f"wifi_{wifi_ev.event_type}", "", desc, ts
-                )
+        # While the router switches from UDP to batches (app/log_batches.py), it may
+        # send a line both ways.
+        if db.recent_batch_lines:
+            message = bare_syslog_message((parsed or wifi_ev).raw_line)
+            with db.no_transaction_running():
+                already_stored = db.recent_batch_lines.take(message, ts)
+            if already_stored:
+                continue
+        if parsed is not None:
+            alerts_created += len(store_dns_line(db, parsed, ts, **notify))
+        else:
+            alerts, roamed = store_wifi_event(db, wifi_ev, ts, **notify)
+            alerts_created += len(alerts)
+            wifi_roaming_count += roamed
             wifi_ingested += 1
-            ingested += 1
-            latest_ts = _max_iso_ts(latest_ts, ts)
-            alert = evaluate_wifi_event(
-                db,
-                ev_row,
-                webhook_url=webhook_url,
-                webhook_format=webhook_format,
-                sse_hub=sse_hub,
-                read_cache=read_cache,
-            )
-            if alert is not None:
-                alerts_created += 1
+        ingested += 1
+        latest_ts = _max_iso_ts(latest_ts, ts)
 
     if stats is not None and ingested > 0:
         stats.record_syslog(ingested, at=latest_ts)

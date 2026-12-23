@@ -144,6 +144,12 @@ class MaintenanceMixin:
                 (cutoff,),
             ).rowcount
             extra_deleted += self._conn.execute(
+                "DELETE FROM log_gaps WHERE detected_at < ?", (cutoff,)
+            ).rowcount
+            extra_deleted += self._conn.execute(
+                "DELETE FROM log_sources WHERE last_received_at < ?", (cutoff,)
+            ).rowcount
+            extra_deleted += self._conn.execute(
                 "DELETE FROM wireguard_series_raw WHERE timestamp < ?",
                 (wg_raw_cutoff,),
             ).rowcount

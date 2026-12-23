@@ -330,7 +330,7 @@ class AlertsMixin:
                     """
                     UPDATE alerts
                     SET hit_count = hit_count + 1,
-                        last_seen_at = ?,
+                        last_seen_at = MAX(last_seen_at, ?),
                         severity = ?,
                         title = ?,
                         summary = ?,
