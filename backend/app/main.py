@@ -36,6 +36,7 @@ from app.ingest import (
     ingest_router_telemetry,
     ingest_syslog_lines,
 )
+from app.ingest_http import ingest_router
 from app.mcp import create_mcp_router, is_mcp_enabled
 from app.rules import (
     RULE_CATEGORIES,
@@ -91,6 +92,9 @@ from app.version import __version__
 logger = logging.getLogger(__name__)
 
 MAX_TELEMETRY_PAYLOAD_BYTES = 1_048_576
+# Leases may hold 512,000 characters, which JSON escaping can grow to about 3 MB.
+MAX_LEASES_PAYLOAD_BYTES = 4 * 1_048_576
+MAX_SYSLOG_PAYLOAD_BYTES = 4 * 1_048_576
 
 # Cache keys/prefixes for expensive read-only SQLite aggregation endpoints.
 # Admin mutations, maintenance prunes, and low-frequency HTTP ingest endpoints
@@ -317,21 +321,8 @@ def _sanitize_csv_cell(value: Any) -> str:
     return text
 
 
-async def _parse_bounded_telemetry(request: Request) -> TelemetryPayload:
-    cl = request.headers.get("content-length")
-    if cl:
-        try:
-            if int(cl) > MAX_TELEMETRY_PAYLOAD_BYTES:
-                raise HTTPException(
-                    status_code=413, detail="Telemetry payload exceeds 1 MB limit"
-                )
-        except ValueError:
-            pass
-    raw = await request.body()
-    if len(raw) > MAX_TELEMETRY_PAYLOAD_BYTES:
-        raise HTTPException(
-            status_code=413, detail="Telemetry payload exceeds 1 MB limit"
-        )
+async def _parse_telemetry(request: Request) -> TelemetryPayload:
+    raw = await request.body()  # Already read and size-checked by ingest_router()
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -382,7 +373,11 @@ def create_ingest_app(
     def ingest_health() -> dict[str, Any]:
         return {"status": "ok", "role": "ingest"}
 
-    @ingest_app.post("/api/ingest/leases", dependencies=[Depends(_guard_ingest)])
+    leases_router = ingest_router(
+        _guard_ingest, max_body_bytes=MAX_LEASES_PAYLOAD_BYTES, label="Leases"
+    )
+
+    @leases_router.post("/api/ingest/leases")
     def ingest_leases_only(body: LeasesPayload) -> dict[str, Any]:
         return ingest_dhcp_leases(
             db,
@@ -394,7 +389,11 @@ def create_ingest_app(
             read_cache=read_cache,
         )
 
-    @ingest_app.post("/api/ingest/syslog", dependencies=[Depends(_guard_ingest)])
+    syslog_router = ingest_router(
+        _guard_ingest, max_body_bytes=MAX_SYSLOG_PAYLOAD_BYTES, label="Syslog"
+    )
+
+    @syslog_router.post("/api/ingest/syslog")
     def ingest_syslog_only(body: SyslogPayload) -> dict[str, Any]:
         res = ingest_syslog_lines(
             db,
@@ -410,9 +409,13 @@ def create_ingest_app(
             read_cache.clear()
         return res
 
-    @ingest_app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])
+    telemetry_router = ingest_router(
+        _guard_ingest, max_body_bytes=MAX_TELEMETRY_PAYLOAD_BYTES, label="Telemetry"
+    )
+
+    @telemetry_router.post("/api/ingest/telemetry")
     async def ingest_telemetry_only(request: Request) -> dict[str, Any]:
-        payload = await _parse_bounded_telemetry(request)
+        payload = await _parse_telemetry(request)
         return await asyncio.to_thread(
             ingest_router_telemetry,
             db,
@@ -423,6 +426,9 @@ def create_ingest_app(
             sse_hub=sse_hub,
             read_cache=read_cache,
         )
+
+    for router in (leases_router, syslog_router, telemetry_router):
+        ingest_app.include_router(router)
 
     return ingest_app
 
@@ -1530,7 +1536,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             urgency="normal",
         )
 
-    @app.post("/api/ingest/leases", dependencies=[Depends(_guard_ingest)])
+    leases_router = ingest_router(
+        _guard_ingest, max_body_bytes=MAX_LEASES_PAYLOAD_BYTES, label="Leases"
+    )
+
+    @leases_router.post("/api/ingest/leases")
     def ingest_leases_endpoint(body: LeasesPayload) -> dict[str, Any]:
         return ingest_dhcp_leases(
             db,
@@ -1542,7 +1552,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             read_cache=app.state.read_cache,
         )
 
-    @app.post("/api/ingest/syslog", dependencies=[Depends(_guard_ingest)])
+    syslog_router = ingest_router(
+        _guard_ingest, max_body_bytes=MAX_SYSLOG_PAYLOAD_BYTES, label="Syslog"
+    )
+
+    @syslog_router.post("/api/ingest/syslog")
     def ingest_syslog_endpoint(body: SyslogPayload) -> dict[str, Any]:
         res = ingest_syslog_lines(
             db,
@@ -1557,9 +1571,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.read_cache.clear()
         return res
 
-    @app.post("/api/ingest/telemetry", dependencies=[Depends(_guard_ingest)])
+    telemetry_router = ingest_router(
+        _guard_ingest, max_body_bytes=MAX_TELEMETRY_PAYLOAD_BYTES, label="Telemetry"
+    )
+
+    @telemetry_router.post("/api/ingest/telemetry")
     async def ingest_telemetry_endpoint(request: Request) -> dict[str, Any]:
-        payload = await _parse_bounded_telemetry(request)
+        payload = await _parse_telemetry(request)
         return await asyncio.to_thread(
             ingest_router_telemetry,
             db,
@@ -1570,6 +1588,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             sse_hub=app.state.sse_hub,
             read_cache=app.state.read_cache,
         )
+
+    for router in (leases_router, syslog_router, telemetry_router):
+        app.include_router(router)
 
     @app.post("/api/simulate", dependencies=[Depends(_guard_admin)])
     def simulate() -> dict[str, Any]:
