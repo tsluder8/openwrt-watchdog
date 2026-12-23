@@ -16,6 +16,7 @@ data/
 *.db-wal
 *.db-shm
 .ingest_token
+.admin_token*
 .vapid_keys.json
 .env
 .env.*

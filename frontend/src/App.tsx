@@ -29,6 +29,7 @@ import { AdminLoginScreen } from "./components/AdminLoginScreen";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { NetworkHealthCard } from "./components/NetworkHealthCard";
+import { OpenAccessNotice } from "./components/OpenAccessNotice";
 import { NetworkOverviewPanel } from "./components/NetworkOverviewPanel";
 import type { PaletteAction, PaletteTabKey } from "./lib/commandPalette";
 import {
@@ -997,6 +998,8 @@ export default function App() {
       </header>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+        <OpenAccessNotice adminAuthEnabled={adminAuthEnabled} />
+
         {/* Network Health Score */}
         <ErrorBoundary sectionName="Network Health" compact>
           <NetworkHealthCard

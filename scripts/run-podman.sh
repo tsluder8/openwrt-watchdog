@@ -10,6 +10,9 @@ INGEST_PORT="${WATCHDOG_INGEST_PORT:-8081}"
 SYSLOG_PORT="${WATCHDOG_SYSLOG_PORT:-5514}"
 DATA_DIR="${WATCHDOG_DATA_DIR:-$REPO_ROOT/data}"
 TOKEN_FILE="$DATA_DIR/.ingest_token"
+ADMIN_TOKEN_FILE="$DATA_DIR/.admin_token"
+# 1 = let a proxied dashboard on a loopback bind run without sign-in.
+ALLOW_UNAUTHENTICATED_PROXY="${WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY:-0}"
 # Start the container from the user's systemd session so conmon is not tied to
 # the invoking shell/terminal/agent scope (auto | 1 | 0).
 USE_SYSTEMD="${WATCHDOG_USE_SYSTEMD:-auto}"
@@ -36,21 +39,60 @@ case "$USE_SYSTEMD" in
     ;;
 esac
 
-if [[ "$HTTP_BIND" != "127.0.0.1" && "$HTTP_BIND" != "::1" && "$HTTP_BIND" != "localhost" ]]; then
-  if [[ -z "${WATCHDOG_ADMIN_TOKEN:-}" ]]; then
-    echo "ERROR: Refusing to bind dashboard UI/API to ${HTTP_BIND} without WATCHDOG_ADMIN_TOKEN set." >&2
+trim() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "$value"
+}
+
+require_usable_admin_token() {
+  local LC_ALL=C
+  if [[ "$1" == *[![:print:]]* ]]; then
+    echo "ERROR: The admin token in $2 must be a single line of plain ASCII text." >&2
     exit 1
+  fi
+}
+
+# An explicit WATCHDOG_ADMIN_TOKEN wins over the token file. Blank values never
+# count as a token, because the app would treat them as "no sign-in".
+ADMIN_TOKEN="$(trim "${WATCHDOG_ADMIN_TOKEN:-}")"
+ADMIN_TOKEN_SOURCE="WATCHDOG_ADMIN_TOKEN"
+require_usable_admin_token "$ADMIN_TOKEN" "WATCHDOG_ADMIN_TOKEN"
+if [[ -e "$ADMIN_TOKEN_FILE" ]]; then
+  chmod 600 "$ADMIN_TOKEN_FILE"
+  FILE_ADMIN_TOKEN="$(trim "$(< "$ADMIN_TOKEN_FILE")")"
+  if [[ -z "$ADMIN_TOKEN" ]]; then
+    require_usable_admin_token "$FILE_ADMIN_TOKEN" "$ADMIN_TOKEN_FILE"
+    ADMIN_TOKEN="$FILE_ADMIN_TOKEN"
+    ADMIN_TOKEN_SOURCE="$ADMIN_TOKEN_FILE"
+  elif [[ -n "$FILE_ADMIN_TOKEN" && "$FILE_ADMIN_TOKEN" != "$ADMIN_TOKEN" ]]; then
+    echo "WARNING: WATCHDOG_ADMIN_TOKEN overrides a different token in $ADMIN_TOKEN_FILE." >&2
+    echo "         One-click agent launch reads that file, so update or remove it." >&2
+  fi
+fi
+
+# Reachable from other devices without a token: generate one, unless a proxied
+# loopback setup deliberately opted out. The opt-out never covers other binds.
+GENERATE_ADMIN_TOKEN=0
+if [[ -z "$ADMIN_TOKEN" ]]; then
+  if [[ "$HTTP_BIND" != "127.0.0.1" && "$HTTP_BIND" != "::1" && "$HTTP_BIND" != "localhost" ]]; then
+    GENERATE_ADMIN_TOKEN=1
+    if [[ "$ALLOW_UNAUTHENTICATED_PROXY" == "1" ]]; then
+      echo "WARNING: WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY does not apply when the dashboard listens on ${HTTP_BIND}; sign-in will be required." >&2
+    fi
+  elif [[ -n "${WATCHDOG_CORS_ORIGINS:-}" ]]; then
+    if [[ "$ALLOW_UNAUTHENTICATED_PROXY" == "1" ]]; then
+      echo "WARNING: WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY=1: anyone who can reach the proxied address can read and change everything without signing in." >&2
+    else
+      GENERATE_ADMIN_TOKEN=1
+    fi
   fi
 fi
 
 if [[ -z "${WATCHDOG_ALLOWED_INGEST_IPS:-}" ]]; then
   echo "WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set; HTTP ingest (:${INGEST_PORT}) and UDP syslog (:${SYSLOG_PORT}) will accept traffic from any LAN IP." >&2
   echo "         Set WATCHDOG_ALLOWED_INGEST_IPS=\"192.168.1.1\" (your OpenWrt router IP) and optionally WATCHDOG_REQUIRE_INGEST_ALLOWLIST=1." >&2
-fi
-
-if [[ -n "${WATCHDOG_CORS_ORIGINS:-}" && -z "${WATCHDOG_ADMIN_TOKEN:-}" ]]; then
-  echo "WARNING: WATCHDOG_CORS_ORIGINS is set without WATCHDOG_ADMIN_TOKEN; anyone who can reach the proxied origin can access and mutate the dashboard without signing in." >&2
-  echo "         Set WATCHDOG_ADMIN_TOKEN if your reverse proxy or tailnet is shared." >&2
 fi
 
 mkdir -p "$DATA_DIR"
@@ -77,13 +119,26 @@ fi
 echo "==> Building $IMAGE_NAME with Podman..."
 podman build -t "$IMAGE_NAME" -f "$REPO_ROOT/Containerfile" "$REPO_ROOT"
 
+# After the build, so a failed build does not leave a token behind that the
+# running container does not use yet.
+if [[ "$GENERATE_ADMIN_TOKEN" == "1" ]]; then
+  # 128 bits: short enough to type on a phone.
+  ADMIN_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+  ADMIN_TOKEN_SOURCE="$ADMIN_TOKEN_FILE"
+  ADMIN_TOKEN_TMP="$(mktemp "$DATA_DIR/.admin_token.XXXXXX")"  # mktemp creates it 0600
+  printf '%s\n' "$ADMIN_TOKEN" > "$ADMIN_TOKEN_TMP"
+  mv -f "$ADMIN_TOKEN_TMP" "$ADMIN_TOKEN_FILE"
+fi
+
 if podman container exists "$CONTAINER_NAME"; then
   echo "==> Replacing existing container $CONTAINER_NAME..."
   podman rm -f "$CONTAINER_NAME" >/dev/null
 fi
 
 echo "==> Creating $CONTAINER_NAME (UI: http://${HTTP_BIND}:${HTTP_PORT}, Ingest: :${INGEST_PORT}, Syslog UDP: :${SYSLOG_PORT})..."
-podman create \
+# The admin token goes through the environment, not the command line, where other
+# local users could see it.
+WATCHDOG_ADMIN_TOKEN="$ADMIN_TOKEN" podman create \
   --name "$CONTAINER_NAME" \
   --restart unless-stopped \
   --userns=keep-id:uid=1000,gid=1000 \
@@ -114,7 +169,7 @@ podman create \
   -e "WATCHDOG_SYSLOG_TZ=${WATCHDOG_SYSLOG_TZ:-}" \
   -e "WATCHDOG_INGEST_PORT=8081" \
   -e "WATCHDOG_INGEST_TOKEN=${INGEST_TOKEN}" \
-  -e "WATCHDOG_ADMIN_TOKEN=${WATCHDOG_ADMIN_TOKEN:-}" \
+  -e WATCHDOG_ADMIN_TOKEN \
   -e "WATCHDOG_ALLOWED_INGEST_IPS=${WATCHDOG_ALLOWED_INGEST_IPS:-}" \
   -e "WATCHDOG_REQUIRE_INGEST_ALLOWLIST=${WATCHDOG_REQUIRE_INGEST_ALLOWLIST:-0}" \
   -e "WATCHDOG_TRUSTED_PROXIES=${WATCHDOG_TRUSTED_PROXIES-127.0.0.1,::1}" \
@@ -154,3 +209,21 @@ fi
 echo "==> Authenticated OpenWrt Ingest API:    http://<HOST_LAN_IP>:${INGEST_PORT}/api/ingest/{leases,telemetry}"
 echo "==> Ingest token stored at (0600):       $TOKEN_FILE"
 echo "==> Host SQLite DB (read-only for agents): $DATA_DIR/watchdog.db"
+if [[ "$GENERATE_ADMIN_TOKEN" == "1" ]]; then
+  cat <<EOF
+
+==> IMPORTANT: the dashboard now requires sign-in.
+    It can be reached from other devices and had no admin token, so one was
+    created in (0600): $ADMIN_TOKEN_FILE
+    To sign in, show it with the command below and paste it into the dashboard
+    on each browser and phone:
+      cat $(printf '%q' "$ADMIN_TOKEN_FILE")
+    Later runs reuse this file. Scripts that call the API must now send the token.
+EOF
+  if [[ "$HTTP_BIND" == "127.0.0.1" || "$HTTP_BIND" == "::1" || "$HTTP_BIND" == "localhost" ]]; then
+    echo "    If only you can reach the proxied address and you do not want sign-in, delete"
+    echo "    that file and run this again with WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY=1."
+  fi
+elif [[ -n "$ADMIN_TOKEN" ]]; then
+  echo "==> Sign-in required; admin token from:  $ADMIN_TOKEN_SOURCE"
+fi

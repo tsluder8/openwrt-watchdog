@@ -4,16 +4,34 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
-**New**
+**If you open the dashboard through Tailscale Serve or another proxy**
 
-- The router script and its settings now survive an OpenWrt upgrade that keeps settings. Before, the upgrade removed them without a warning: DNS logs kept arriving, but devices and router status stopped updating. New installs get this from `--setup`.
-- The health card now says when logs still arrive but router status has stopped, and what to check.
+- **Sign-in is now required.** If `WATCHDOG_CORS_ORIGINS` is set and you had no admin token, the next `./scripts/run-podman.sh` creates one in `data/.admin_token`. Run `cat data/.admin_token` on the host, then sign in with it on each browser and phone. Notifications and MCP clients keep working. Scripts that call the API must send the token.
+- If only you can reach that address and you do not want sign-in, set `WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY=1`. See [Sign-in](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/remote-access.md#sign-in).
+
+If you only use the dashboard on the host itself, nothing changes.
 
 **If you already run Watchdog**
 
 - Run the [short command in the router guide](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#add-the-files-without-running---setup-again) on the router once, before your next OpenWrt upgrade. It restarts nothing.
 - [Copy the script to the router again](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#update-the-script), so that later `--setup` runs do this too.
 - Router backups will then contain your ingest token, so keep them private.
+
+**New**
+
+- The router script and its settings now survive an OpenWrt upgrade that keeps settings. Before, the upgrade removed them without a warning: DNS logs kept arriving, but devices and router status stopped updating. New installs get this from `--setup`.
+- The health card now says when logs still arrive but router status has stopped, and what to check.
+
+**Changed**
+
+- `run-podman.sh` reads the admin token from `data/.admin_token`, so you no longer have to pass `WATCHDOG_ADMIN_TOKEN` every time. It creates a token for a non-local `WATCHDOG_HTTP_BIND` instead of refusing to start.
+- `setup-tailscale-serve.sh` stops unless the running dashboard requires sign-in.
+- The dashboard shows a notice when it is opened from another address without sign-in.
+
+**Fixed**
+
+- One-click agent launch works when sign-in is on.
+- The admin token no longer appears in the process list while the container is created or an agent is launched.
 
 ## 0.4.0 - 2026-12-23
 

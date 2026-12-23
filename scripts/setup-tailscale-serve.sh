@@ -24,6 +24,9 @@ Options:
 Environment variables:
   WATCHDOG_TAILSCALE_PORT  Tailscale HTTPS port to serve on (default: 443)
   WATCHDOG_HTTP_PORT       Local loopback dashboard port (default: 8080)
+  WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY
+                           1 = expose the dashboard even if it does not require
+                           sign-in (only for a tailnet nobody else uses)
 EOF
 }
 
@@ -105,6 +108,48 @@ if [[ "$MODE" == "off" ]]; then
   exit 0
 fi
 
+# Ask the running dashboard, not this shell's environment: only the dashboard
+# knows whether sign-in is really on.
+dashboard_auth_state() {
+  python3 -c '
+import json, sys, urllib.request
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(sys.argv[1] + "/api/health", timeout=5) as resp:
+        enabled = json.load(resp)["admin_auth_enabled"]
+except Exception:
+    print("unknown")
+else:
+    print("on" if enabled is True else "off")
+' "$TARGET"
+}
+
+if [[ "${WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY:-0}" == "1" ]]; then
+  echo "WARNING: WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY=1: skipping the sign-in check. Without sign-in," >&2
+  echo "         everyone on your tailnet who can reach ${ORIGIN} can read and change everything." >&2
+else
+  AUTH_STATE="$(dashboard_auth_state)"
+  if [[ "$AUTH_STATE" != "on" ]]; then
+    if [[ "$AUTH_STATE" == "off" ]]; then
+      echo "ERROR: The dashboard at ${TARGET} does not require sign-in, so it was not exposed." >&2
+    else
+      echo "ERROR: Could not confirm that the dashboard at ${TARGET} requires sign-in, so it was not exposed. Is it running?" >&2
+    fi
+    cat >&2 <<EOF
+Start it with its tailnet address, together with your other settings. This
+creates an admin token if you do not have one, and tells you where it is:
+  WATCHDOG_CORS_ORIGINS="${ORIGIN}" ./scripts/run-podman.sh
+Then run this script again.
+
+If Tailscale Serve was already on, it still is. Turn it off with --off.
+To expose the dashboard without sign-in on a tailnet only you use, set
+WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY=1 for both scripts.
+EOF
+    exit 1
+  fi
+fi
+
 SERVE_JSON="$(tailscale serve status --json 2>/dev/null || echo '{}')"
 python3 -c '
 import json, sys
@@ -146,9 +191,3 @@ echo "==> Phone / Tailnet URL:       ${ORIGIN}"
 echo "==> Required container origin: WATCHDOG_CORS_ORIGINS=\"${ORIGIN}\""
 echo "    (Pass WATCHDOG_CORS_ORIGINS to scripts/run-podman.sh so POST/PATCH/DELETE"
 echo "     mutations pass CSRF Origin checks behind Tailscale Serve.)"
-if [[ -z "${WATCHDOG_ADMIN_TOKEN:-}" ]]; then
-  echo ""
-  echo "WARNING: WATCHDOG_ADMIN_TOKEN is not set in this shell. When exposing the" >&2
-  echo "         dashboard over Tailscale Serve with WATCHDOG_CORS_ORIGINS, also set" >&2
-  echo "         WATCHDOG_ADMIN_TOKEN if your tailnet has other users or untrusted devices." >&2
-fi

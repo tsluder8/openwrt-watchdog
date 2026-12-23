@@ -6,20 +6,25 @@ The dashboard listens only on the host itself. [Tailscale Serve](https://tailsca
 
 You need Tailscale running on the host, with MagicDNS and HTTPS certificates enabled for your tailnet.
 
-1. Turn on Tailscale Serve. The script prints your dashboard address:
+1. Find your dashboard address. This changes nothing yet:
    ```bash
-   ./scripts/setup-tailscale-serve.sh
+   ./scripts/setup-tailscale-serve.sh --status
    ```
-2. Restart Watchdog with that address, so it accepts changes made from it:
+2. Restart Watchdog with that address, plus any other settings you use:
    ```bash
    WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" \
    WATCHDOG_CORS_ORIGINS="https://<node>.<tailnet>.ts.net" \
-   WATCHDOG_ADMIN_TOKEN="<long random secret>" \
    ./scripts/run-podman.sh
    ```
-3. Open `https://<node>.<tailnet>.ts.net` on your phone.
-
-`WATCHDOG_ADMIN_TOKEN` is optional but recommended. Without it, anyone on your tailnet who can reach the host can read and change everything in the dashboard.
+   This turns on [sign-in](#sign-in) and creates an admin token.
+3. Turn on Tailscale Serve. The script stops if the running dashboard does not require sign-in:
+   ```bash
+   ./scripts/setup-tailscale-serve.sh
+   ```
+4. Show the token on the host, then open `https://<node>.<tailnet>.ts.net` on your phone and sign in with it:
+   ```bash
+   cat data/.admin_token
+   ```
 
 | Option | Effect |
 |---|---|
@@ -27,6 +32,22 @@ You need Tailscale running on the host, with MagicDNS and HTTPS certificates ena
 | `--off` | Turn off this port only |
 | `--force` | Replace something else already using the port |
 | `WATCHDOG_TAILSCALE_PORT=8443` | Use another HTTPS port. Include it in `WATCHDOG_CORS_ORIGINS`. |
+
+## Sign-in
+
+Anyone who can open the dashboard can read your DNS history and change settings. When you set `WATCHDOG_CORS_ORIGINS`, or a `WATCHDOG_HTTP_BIND` other than this computer, the start script therefore makes sure there is an admin token. It uses the first of these:
+
+1. `WATCHDOG_ADMIN_TOKEN`, if you set it.
+2. The file `.admin_token` in your data folder, normally `data/.admin_token`.
+3. A new random token, saved in that file. The script prints where it is, but not the token.
+
+Sign-in then applies on the host too, and lasts 12 hours or until Watchdog restarts. Save the token in your phone's password manager. To change it, delete the file and run the start script again.
+
+**Updating a setup that had no token:** the first restart creates one, and every browser and phone has to sign in. Phones that already get notifications keep getting them. Scripts that call the API must send the token as `Authorization: Bearer <token>`. MCP clients keep using their own token.
+
+**Using it without sign-in:** if nobody else can reach the proxied address, set `WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY=1` for both scripts, and delete `.admin_token` if it exists. The dashboard shows a notice, which you can dismiss in each browser. This works only while the dashboard listens on this computer; any other `WATCHDOG_HTTP_BIND` still gets a token.
+
+If your proxy runs without `WATCHDOG_CORS_ORIGINS`, the start script cannot know about it. Set that, or a token.
 
 ## Install the app and get notifications
 
@@ -39,4 +60,4 @@ Notifications are encrypted for your device and delivered through your browser v
 
 ## Without Tailscale
 
-You can set `WATCHDOG_HTTP_BIND` to a LAN address, but the start script refuses unless `WATCHDOG_ADMIN_TOKEN` is also set. This is plain HTTP, so the token and your DNS history cross the network unencrypted, and phone notifications will not work. A reverse proxy with HTTPS on the same host is a better choice; set `WATCHDOG_CORS_ORIGINS` to its address.
+You can set `WATCHDOG_HTTP_BIND` to a LAN address, and the start script then always requires [sign-in](#sign-in). This is plain HTTP, so the token and your DNS history cross the network unencrypted, and phone notifications will not work. A reverse proxy with HTTPS on the same host is a better choice; set `WATCHDOG_CORS_ORIGINS` to its address.

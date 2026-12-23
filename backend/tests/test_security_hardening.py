@@ -581,6 +581,7 @@ def test_shell_scripts_syntax() -> None:
     for bash_script in (
         REPO_ROOT / "scripts" / "run-podman.sh",
         REPO_ROOT / "scripts" / "setup-tailscale-serve.sh",
+        REPO_ROOT / "scripts" / "omarchy-explain-handler.sh",
     ):
         bash_res = subprocess.run(
             ["bash", "-n", str(bash_script)],

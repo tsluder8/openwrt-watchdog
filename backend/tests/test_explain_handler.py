@@ -519,3 +519,92 @@ def test_security_validates_uri_and_nonce(
     assert proc.returncode != 0
     assert expected_err in proc.stderr
     assert not capture_file.exists()
+
+
+def _launch_with_token_file(
+    tmp_path: Path, *, file_text: str | None, extra: dict[str, str] | None = None
+) -> tuple[subprocess.CompletedProcess[str], list[dict[str, Any]], Path]:
+    """Run the real handler and its terminal command, recording python3 and agent state."""
+    bin_dir = tmp_path / "bin"
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    if file_text is not None:
+        (data_dir / ".admin_token").write_text(file_text, encoding="utf-8")
+    real_python = shutil.which("python3")
+    _write_executable(
+        bin_dir / "python3",
+        f'#!/bin/bash\nprintf "%s\\n" "$@" >> "{tmp_path}/python_argv"\nexec "{real_python}" "$@"\n',
+    )
+    # Run the command as a terminal would, so the login shell and agent really start.
+    _write_executable(bin_dir / "xdg-terminal-exec", '#!/bin/bash\nshift\nexec "$@"\n')
+    agent = _write_executable(
+        bin_dir / "test-agent",
+        f'#!/bin/bash\nenv > "{tmp_path}/agent.tmp"\nprintf "%s\\n" "$@" >> "{tmp_path}/agent.tmp"\n'
+        f'mv "{tmp_path}/agent.tmp" "{tmp_path}/agent"\n',
+    )
+
+    store = ExplainNonceStore()
+    nonce = store.issue("slice", "filtered", {"markdown": "# Slice\n"})
+    with _MockConsumeServer(nonce_store=store, expected_admin_token=_HANDLER_TOKEN) as srv:
+        env = _isolated_xdg_env(
+            tmp_path,
+            bin_dir=bin_dir,
+            extra={
+                "WATCHDOG_API_BASE_URL": srv.base_url,
+                "WATCHDOG_DATA_DIR": str(data_dir),
+                "WATCHDOG_AGENT_CMD": str(agent),
+                **(extra or {}),
+            },
+        )
+        # A user may export the token from their login profile.
+        (Path(env["HOME"]) / ".bash_profile").write_text(
+            f"export WATCHDOG_ADMIN_TOKEN={_HANDLER_TOKEN}\n", encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [str(HANDLER_SCRIPT), f"openwrt-explain://investigate?type=slice&id=filtered&nonce={nonce}"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    return proc, srv.requests, tmp_path / "agent"
+
+
+_HANDLER_TOKEN = "test-admin-token-0002"
+
+
+@pytest.mark.parametrize(
+    ("file_text", "extra"),
+    [
+        (f"{_HANDLER_TOKEN}\n", {}),
+        (f"{_HANDLER_TOKEN}\n", {"WATCHDOG_ADMIN_TOKEN": "  "}),
+        ("test-stale-token\n", {"WATCHDOG_ADMIN_TOKEN": _HANDLER_TOKEN}),
+        (f"{_HANDLER_TOKEN}\n", {"http_proxy": "http://127.0.0.1:9"}),
+    ],
+)
+def test_admin_token_is_used_but_not_leaked(
+    tmp_path: Path, file_text: str, extra: dict[str, str]
+) -> None:
+    proc, requests, agent_file = _launch_with_token_file(
+        tmp_path, file_text=file_text, extra=extra
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert requests[0]["headers"]["authorization"] == f"Bearer {_HANDLER_TOKEN}"
+    assert _HANDLER_TOKEN not in (tmp_path / "python_argv").read_text(encoding="utf-8")
+
+    agent_state = _wait_for_file(agent_file)
+    assert "# Slice" in agent_state
+    assert "WATCHDOG_ADMIN_TOKEN" not in agent_state
+    assert _HANDLER_TOKEN not in agent_state
+
+
+@pytest.mark.parametrize("file_text", [None, "\n", "test-stale-token\n"])
+def test_missing_or_wrong_admin_token_explains_the_fix(
+    tmp_path: Path, file_text: str | None
+) -> None:
+    proc, _requests, agent_file = _launch_with_token_file(tmp_path, file_text=file_text)
+    assert proc.returncode != 0
+    assert f"{tmp_path}/data/.admin_token" in proc.stderr
+    assert "test-stale-token" not in proc.stderr
+    assert not agent_file.exists()
