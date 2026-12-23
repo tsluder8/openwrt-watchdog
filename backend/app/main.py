@@ -424,6 +424,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     allowed_networks = parse_allowed_networks(cfg.allowed_ingest_ips)
     trusted_proxy_networks = parse_allowed_networks(cfg.trusted_proxies)
     db = WatchdogDB(cfg.db_path)
+    if cfg.enable_wan_probe:
+        db.active_wan_probe_targets = tuple(
+            f"{host}:{port}"
+            for host, port in _parse_probe_targets(cfg.wan_probe_targets)
+        )
     explain_nonces = ExplainNonceStore()
     collector_stats = CollectorStats()
     collector_stats.seed_from_db(db)

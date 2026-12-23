@@ -9,6 +9,7 @@ import type {
 } from "../api";
 import { adblockBadge } from "../lib/adblockStatus";
 import { dnsEncryptionBadge } from "../lib/dnsUpstream";
+import { probeLabel } from "../lib/wanProbe";
 import {
   computeWanThroughputSummary,
   formatBytesCompact,
@@ -631,6 +632,7 @@ export function NetworkOverviewPanel({
                 {probeSummary.targets.map((t) => (
                   <div
                     key={t.target}
+                    title={t.target}
                     className="flex items-center justify-between text-xs px-2.5 py-1.5 rounded-md bg-[var(--bg)] border border-[var(--border)]"
                   >
                     <span className="flex items-center gap-2 mono text-[11px]">
@@ -641,7 +643,7 @@ export function NetworkOverviewPanel({
                             : "bg-[var(--error)]"
                         }`}
                       />
-                      {t.target}
+                      {probeLabel(t.target)}
                     </span>
                     <span className="mono text-[11px] text-[var(--muted)] tabular-nums">
                       {t.latest_success && t.latest_latency_ms != null

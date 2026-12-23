@@ -4,6 +4,7 @@ import type {
   Overview,
   RouterStatusPayload,
 } from "../api";
+import { probeLabel } from "./wanProbe.ts";
 
 export type HealthTone = "ok" | "warn" | "danger";
 
@@ -196,7 +197,7 @@ export function computeNetworkHealthScore(
 
   if (allTargetsFailing) {
     hasDirectWanDown = true;
-    const names = failingTargets.map((t) => t.target).join(", ");
+    const names = failingTargets.map((t) => probeLabel(t.target)).join(", ");
     reasons.push({
       id: "wan_probes_down",
       label: "All WAN probes failing",
@@ -206,7 +207,7 @@ export function computeNetworkHealthScore(
       target: { tab: "router", section: "wan-probes" },
     });
   } else if (failingTargets.length > 0) {
-    const names = failingTargets.map((t) => t.target).join(", ");
+    const names = failingTargets.map((t) => probeLabel(t.target)).join(", ");
     reasons.push({
       id: "wan_probes_partial",
       label: `${failingTargets.length}/${probeTargets.length} WAN probes failing`,

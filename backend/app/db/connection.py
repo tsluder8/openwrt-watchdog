@@ -33,6 +33,9 @@ class ConnectionMixin:
         self._read_uri = (
             "" if self._is_memory_db else f"{self.db_path.resolve().as_uri()}?mode=ro"
         )
+        # ``host:port`` WAN probe targets in use; summaries skip retired ones. Empty
+        # means unknown (probing disabled), which includes every stored target.
+        self.active_wan_probe_targets: tuple[str, ...] = ()
         self._lock = threading.RLock()
         self._read_conns_lock = threading.Lock()
         self._read_local = threading.local()
