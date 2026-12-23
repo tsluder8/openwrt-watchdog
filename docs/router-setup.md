@@ -112,7 +112,25 @@ cat data/.ingest_token
 
 If you pass your own `WATCHDOG_INGEST_TOKEN`, choose a new one there instead. Then put the new token in `/root/.watchdog-env` on the router and run `sh /root/openwrt-shipper.sh --push-all` to test it. Logs from the time between are sent afterwards.
 
-Ports `8081` and `5514` stay open on the host. If no other device uses them, you can remove their firewall rules, which makes [going back](#switch-back-to-plain) one step longer.
+**7. [Close the plain ports](#close-the-plain-ports)** after a day or so. Until then, ports `8081` and `5514` stay open, and anyone on your network can still send forged log lines to `5514`.
+
+### Close the plain ports
+
+Watchdog never closes them by itself. When your router has uploaded encrypted and nothing else has used the plain ports for 24 hours, the dashboard shows a reminder. The **Router Uploads** card on the Router & Wi-Fi tab shows if something still uses them, such as an access point that sends its log there. Turn that off first, or its data stops arriving. The 24 hours start again when Watchdog restarts, and do not count time that the host is asleep.
+
+On the host, start Watchdog with your usual settings and `WATCHDOG_PLAIN_INGEST=0`. For example, if you only use the allowlist:
+
+```bash
+WATCHDOG_PLAIN_INGEST=0 WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
+```
+
+Any other setting you leave out goes back to its default. If you are not sure which ones you use, [list them first](./agent-setup.md#restart-without-losing-settings).
+
+The script prints `Plain ports: CLOSED`. This choice is remembered in `data/.plain_ingest`, so you do not need to repeat it. Check that new DNS lookups still appear.
+
+If the encrypted port cannot be used, the script stops with an error and changes nothing, because your router would have no way to send data.
+
+Optional: if you added firewall rules for `8081/tcp` and `5514/udp` on the host, you can now remove them. [Going back](#switch-back-to-plain) then takes one more step.
 
 ### What changes on the router
 
@@ -138,8 +156,17 @@ Only needed if you delete the key on the host or it leaks. After [creating new f
 
 ### Switch back to plain
 
-1. Make sure that ports `8081/tcp` and `5514/udp` are open for the router in the host's firewall.
-2. On the router, change the mode and run `--setup` again:
+Open the plain ports first. Otherwise the router has nowhere to send its data.
+
+1. If you [closed the plain ports](#close-the-plain-ports), open them again on the host, with your usual settings:
+
+   ```bash
+   WATCHDOG_PLAIN_INGEST=1 WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
+   ```
+
+   It prints `Plain ports: OPEN`, and remembers this too.
+2. Make sure that ports `8081/tcp` and `5514/udp` are open for the router in the host's firewall.
+3. On the router, change the mode and run `--setup` again:
 
    ```sh
    sed -i 's/^WATCHDOG_INGEST_MODE=.*/WATCHDOG_INGEST_MODE=plain/' /root/.watchdog-env

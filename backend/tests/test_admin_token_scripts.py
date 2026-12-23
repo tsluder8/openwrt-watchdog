@@ -31,7 +31,7 @@ ORIGIN = "https://watchdog-host.tail12345.ts.net"
 ENV_TOKEN = "test-admin-token-env"
 FILE_TOKEN = "test-admin-token-file"
 TOOLS = (
-    "bash", "cat", "chmod", "cut", "dirname", "mkdir", "mktemp", "mv", "python3", "tr",
+    "bash", "cat", "chmod", "cut", "dirname", "mkdir", "mktemp", "mv", "python3", "rm", "tr",
 )
 
 

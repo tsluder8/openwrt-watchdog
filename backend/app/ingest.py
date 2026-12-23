@@ -6,6 +6,7 @@ import json
 import logging
 import re
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Sequence
@@ -28,6 +29,7 @@ from app.security import (
     SyslogRateLimiter,
     is_ip_allowed,
 )
+from app.upload_ports import UploadPorts
 
 if TYPE_CHECKING:
     from app.cache import SingleFlightTTLCache
@@ -199,7 +201,7 @@ class CollectorStats:
         self.last_syslog_at: str | None = None
         self.last_lease_sync_at: str | None = None
         self.last_telemetry_at: str | None = None
-        self.syslog_dropped_datagrams: int = 0
+        self.upload_ports = UploadPorts()
         self.syslog_parse_errors: int = 0
         self.syslog_ingested_total: int = 0
 
@@ -232,8 +234,7 @@ class CollectorStats:
                 self.syslog_parse_errors += parse_errors
 
     def record_dropped(self, count: int = 1) -> None:
-        with self._lock:
-            self.syslog_dropped_datagrams += max(0, count)
+        self.upload_ports.rejected("udp", "rate_limited", max(0, count))
 
     def record_leases(self, at: str | None = None) -> None:
         ts = at or utc_now_iso()
@@ -250,7 +251,6 @@ class CollectorStats:
             last_syslog = self.last_syslog_at
             last_leases = self.last_lease_sync_at
             last_telemetry = self.last_telemetry_at
-            dropped = self.syslog_dropped_datagrams
             parse_errors = self.syslog_parse_errors
             ingested_total = self.syslog_ingested_total
 
@@ -277,7 +277,9 @@ class CollectorStats:
             "last_syslog_at": last_syslog,
             "last_lease_sync_at": last_leases,
             "last_telemetry_at": last_telemetry,
-            "syslog_dropped_datagrams": dropped,
+            "syslog_dropped_datagrams": self.upload_ports.rejected_count(
+                "udp", "rate_limited"
+            ),
             "syslog_parse_errors": parse_errors,
             "syslog_ingested_total": ingested_total,
         }
@@ -2109,6 +2111,15 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
         self._rate_limiter = SyslogRateLimiter(max_per_sec=max_per_sec)
         self._dropped_count = 0
         self._rate_limited_count = 0
+        self._last_warning: dict[str, float] = {}
+
+    def _may_warn(self, problem: str) -> bool:
+        """At most once a minute, so that a flood cannot fill the log."""
+        now = time.monotonic()
+        if now - self._last_warning.get(problem, float("-inf")) < 60:
+            return False
+        self._last_warning[problem] = now
+        return True
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         source_ip = addr[0] if addr else ""
@@ -2117,13 +2128,15 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
             self.allowed_networks,
             require_allowlist=self.require_allowlist,
         ):
+            if self.stats is not None:
+                self.stats.upload_ports.rejected("udp", "address")
             logger.debug("Dropped unauthorized syslog UDP datagram from %s", source_ip)
             return
         if not self._rate_limiter.allow(source_ip):
             self._rate_limited_count += 1
             if self.stats is not None:
                 self.stats.record_dropped(1)
-            if self._rate_limited_count == 1 or self._rate_limited_count % 100 == 0:
+            if self._may_warn("rate"):
                 logger.warning(
                     "Syslog UDP rate limit exceeded for %s; dropped %d datagrams",
                     source_ip,
@@ -2136,7 +2149,11 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
                 ln[:MAX_SYSLOG_LINE_CHARS] for ln in text.splitlines() if ln.strip()
             ]
             if not lines:
+                if self.stats is not None:
+                    self.stats.upload_ports.rejected("udp", "malformed")
                 return
+            if self.stats is not None:
+                self.stats.upload_ports.accepted("udp", source_ip)
             if self.queue is not None:
                 try:
                     self.queue.put_nowait(lines)
@@ -2144,7 +2161,7 @@ class SyslogUDPProtocol(asyncio.DatagramProtocol):
                     self._dropped_count += 1
                     if self.stats is not None:
                         self.stats.record_dropped(1)
-                    if self._dropped_count == 1 or self._dropped_count % 100 == 0:
+                    if self._may_warn("queue"):
                         logger.warning(
                             "Syslog ingest queue full; dropped %d datagrams",
                             self._dropped_count,
