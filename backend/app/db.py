@@ -2887,7 +2887,8 @@ class WatchdogDB:
             ).fetchall()
             history_rows = self._conn.execute(
                 """
-                SELECT timestamp, load_1m, load_5m, mem_total_kb, mem_available_kb, temp_c, wan_up
+                SELECT timestamp, load_1m, load_5m, mem_total_kb, mem_available_kb,
+                       temp_c, wan_up, wan_device, interfaces_json
                 FROM router_snapshots
                 WHERE timestamp >= ?
                 ORDER BY id ASC
@@ -3058,6 +3059,68 @@ class WatchdogDB:
             for port_name, cnt in sorted(wired_port_counts.items())
         ]
 
+        # Compute per-interval WAN RX/TX throughput (bps) across consecutive 24h snapshots
+        latest_wan_dev = str((latest or {}).get("wan_device") or "").strip()
+        max_history_rate_gap_sec = 600.0
+        wan_rates: list[tuple[float | None, float | None]] = []
+        prev_ts_dt: datetime | None = None
+        prev_wan_dev = ""
+        prev_rx_bytes: int | None = None
+        prev_tx_bytes: int | None = None
+
+        for r in history_rows:
+            cur_ts_dt = _parse_iso_dt(r["timestamp"])
+            cur_wan_dev = str(r["wan_device"] or "").strip() or latest_wan_dev
+            cur_rx_bytes: int | None = None
+            cur_tx_bytes: int | None = None
+
+            if cur_wan_dev:
+                raw_ifaces = r["interfaces_json"] or "[]"
+                try:
+                    parsed_ifaces = json.loads(raw_ifaces)
+                except json.JSONDecodeError:
+                    parsed_ifaces = []
+                if isinstance(parsed_ifaces, list):
+                    for iface_item in parsed_ifaces:
+                        if (
+                            isinstance(iface_item, dict)
+                            and str(iface_item.get("name") or "").strip() == cur_wan_dev
+                        ):
+                            try:
+                                cur_rx_bytes = int(iface_item.get("rx_bytes") or 0)
+                                cur_tx_bytes = int(iface_item.get("tx_bytes") or 0)
+                            except (TypeError, ValueError):
+                                cur_rx_bytes = None
+                                cur_tx_bytes = None
+                            break
+
+            rx_bps_pt: float | None = None
+            tx_bps_pt: float | None = None
+            if (
+                cur_ts_dt is not None
+                and prev_ts_dt is not None
+                and cur_wan_dev
+                and cur_wan_dev == prev_wan_dev
+                and cur_rx_bytes is not None
+                and prev_rx_bytes is not None
+                and cur_tx_bytes is not None
+                and prev_tx_bytes is not None
+            ):
+                dt_hist = (cur_ts_dt - prev_ts_dt).total_seconds()
+                if 0.0 < dt_hist <= max_history_rate_gap_sec:
+                    d_rx = cur_rx_bytes - prev_rx_bytes
+                    d_tx = cur_tx_bytes - prev_tx_bytes
+                    if d_rx >= 0:
+                        rx_bps_pt = round((d_rx / dt_hist) * 8.0, 1)
+                    if d_tx >= 0:
+                        tx_bps_pt = round((d_tx / dt_hist) * 8.0, 1)
+
+            wan_rates.append((rx_bps_pt, tx_bps_pt))
+            prev_ts_dt = cur_ts_dt
+            prev_wan_dev = cur_wan_dev
+            prev_rx_bytes = cur_rx_bytes
+            prev_tx_bytes = cur_tx_bytes
+
         # Downsample 24h history to at most 120 points for lightweight sparklines
         history: list[dict[str, Any]] = []
         step = max(1, len(history_rows) // 120) if len(history_rows) > 120 else 1
@@ -3070,6 +3133,11 @@ class WatchdogDB:
                 if tot and avail is not None and tot > 0
                 else None
             )
+            bucket_rates = wan_rates[idx : idx + step]
+            rx_vals = [pair[0] for pair in bucket_rates if pair[0] is not None]
+            tx_vals = [pair[1] for pair in bucket_rates if pair[1] is not None]
+            wan_rx_bps = round(sum(rx_vals) / len(rx_vals), 1) if rx_vals else None
+            wan_tx_bps = round(sum(tx_vals) / len(tx_vals), 1) if tx_vals else None
             history.append(
                 {
                     "timestamp": r["timestamp"],
@@ -3080,6 +3148,8 @@ class WatchdogDB:
                     "mem_available_kb": avail,
                     "temp_c": r["temp_c"],
                     "wan_up": None if r["wan_up"] is None else bool(r["wan_up"]),
+                    "wan_rx_bps": wan_rx_bps,
+                    "wan_tx_bps": wan_tx_bps,
                 }
             )
 

@@ -175,6 +175,8 @@ export interface RouterHistoryPoint {
   mem_used_pct: number | null;
   temp_c: number | null;
   wan_up: boolean | null;
+  wan_rx_bps?: number | null;
+  wan_tx_bps?: number | null;
 }
 
 export interface WireGuardPeer {
