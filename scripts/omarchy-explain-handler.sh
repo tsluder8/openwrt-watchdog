@@ -14,7 +14,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_PATH="$REPO_ROOT/scripts/omarchy-explain-handler.sh"
 API_BASE="${WATCHDOG_API_BASE_URL:-http://127.0.0.1:8080}"
 AGENT_CMD="${WATCHDOG_AGENT_CMD:-}"
-ADMIN_TOKEN="${WATCHDOG_ADMIN_TOKEN:-}"
+# Written by run-podman.sh. A handler started by the browser usually has no
+# WATCHDOG_ADMIN_TOKEN in its environment, so this file is the fallback.
+ADMIN_TOKEN_FILE="${WATCHDOG_DATA_DIR:-$REPO_ROOT/data}/.admin_token"
 
 is_safe_desktop_exec_path() {
   [[ "$1" =~ ^[A-Za-z0-9._/@:+-]+$ ]]
@@ -142,10 +144,10 @@ handle_uri() {
   LAUNCHED=0
   trap cleanup_prompt_file EXIT
 
-  python3 - "$uri" "$API_BASE" "$PROMPT_FILE" "$REPO_ROOT" "$ADMIN_TOKEN" <<'PY'
-import json, os, re, sys, urllib.parse, urllib.request
+  python3 - "$uri" "$API_BASE" "$PROMPT_FILE" "$REPO_ROOT" "$ADMIN_TOKEN_FILE" <<'PY'
+import json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
-uri, api_base, out_path, repo_root, admin_token = sys.argv[1:6]
+uri, api_base, out_path, repo_root, token_file = sys.argv[1:6]
 
 base_parsed = urllib.parse.urlparse(api_base)
 if base_parsed.scheme not in ("http", "https") or base_parsed.hostname not in (
@@ -177,6 +179,18 @@ elif kind == "slice" and target != "filtered":
 if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", nonce):
     sys.exit("Missing or invalid one-time launch nonce (click Launch from the local dashboard)")
 
+# The token stays inside this process: never on a command line, where other local
+# users could see it, and never passed on to the agent.
+admin_token = os.environ.get("WATCHDOG_ADMIN_TOKEN", "").strip()
+if not admin_token:
+    try:
+        with open(token_file, encoding="utf-8") as f:
+            admin_token = f.read().strip()
+    except FileNotFoundError:
+        pass
+    except (OSError, UnicodeDecodeError) as exc:
+        sys.exit(f"Cannot read the admin token in {token_file}: {exc}")
+
 headers = {"Content-Type": "application/json", "X-Requested-With": "openwrt-explain-handler"}
 if admin_token:
     headers["Authorization"] = f"Bearer {admin_token}"
@@ -185,8 +199,18 @@ url = f"{api_base.rstrip('/')}/api/explain/consume"
 body = json.dumps({"nonce": nonce, "kind": kind, "target": target}).encode("utf-8")
 req = urllib.request.Request(url, data=body, headers=headers, method="POST")
 
-with urllib.request.urlopen(req, timeout=5) as resp:
-    data = json.loads(resp.read().decode("utf-8"))
+# Ignore http_proxy settings so the token and prompt stay on this computer.
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    with opener.open(req, timeout=5) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+except urllib.error.HTTPError as exc:
+    if exc.code == 401:
+        sys.exit(
+            "The dashboard rejected the admin token. Put its current token in "
+            f"{token_file} (mode 0600), or set WATCHDOG_ADMIN_TOKEN for your desktop session."
+        )
+    raise
 
 markdown = data.get("markdown", "")
 if not markdown:
@@ -200,12 +224,15 @@ with open(out_path, "w", encoding="utf-8") as f:
     f.write(markdown)
 PY
 
+  unset WATCHDOG_ADMIN_TOKEN
+
   local -a AGENT_ARGV=()
   build_agent_argv
 
   local -a runner_cmd=(
     bash -lc
-    'cd "$1" && prompt="$(cat "$2")" && rm -f "$2" && shift 2 && "$@" "$prompt"; exec bash'
+    # The login shell may load the token again from the user's profile.
+    'unset WATCHDOG_ADMIN_TOKEN; cd "$1" && prompt="$(cat "$2")" && rm -f "$2" && shift 2 && "$@" "$prompt"; exec bash'
     _
     "$REPO_ROOT"
     "$PROMPT_FILE"

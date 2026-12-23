@@ -138,7 +138,7 @@ Each can be changed in the [configuration](./docs/configuration.md). Building th
 - **Router logs cross your network unencrypted.** UDP syslog has no encryption or login, and uploads use plain HTTP unless you [add TLS](./docs/router-setup.md#use-https-for-uploads). Use a network you trust, and set the IP allowlist.
 - **Rules are heuristics.** Expect some false alarms, and do not treat a quiet dashboard as proof that nothing is wrong.
 - **It watches; it does not protect.** It never blocks anything by itself.
-- **DNS history is sensitive.** Anyone who can open the dashboard can read it. Set `WATCHDOG_ADMIN_TOKEN` if others can reach it.
+- **DNS history is sensitive.** Anyone who can open the dashboard can read it. On the host itself there is no sign-in by default. [Sign-in](./docs/remote-access.md#sign-in) turns on when you set it up for other devices.
 
 ## Documentation
 

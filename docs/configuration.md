@@ -18,16 +18,17 @@ A few options (webhook, notification level, alert thresholds) can also be change
 | `WATCHDOG_REQUIRE_INGEST_ALLOWLIST` | `0` | `1` rejects all router data while the allowlist is empty |
 | `WATCHDOG_INGEST_TOKEN` | Created in `data/.ingest_token` | Token the router must send to port `8081` |
 | `WATCHDOG_SYSLOG_MAX_PER_SEC` | `250` | Log messages accepted per second from each address. `0` removes the limit. |
-| `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Address the dashboard listens on. The script refuses anything but this computer unless `WATCHDOG_ADMIN_TOKEN` is set. |
-| `WATCHDOG_ADMIN_TOKEN` | Empty: no sign-in | Requires sign-in. Scripts can send it as `Authorization: Bearer` or `X-Watchdog-Token`. |
-| `WATCHDOG_CORS_ORIGINS` | Empty | Other addresses you open the dashboard from, such as `https://<node>.<tailnet>.ts.net` |
+| `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Address the dashboard listens on. Anything but this computer always requires sign-in. |
+| `WATCHDOG_ADMIN_TOKEN` | Read from `data/.admin_token` | Requires [sign-in](./remote-access.md#sign-in). Without a token or that file, there is no sign-in on this computer, and one is created when other devices can reach the dashboard. Scripts can send it as `Authorization: Bearer` or `X-Watchdog-Token`. |
+| `WATCHDOG_CORS_ORIGINS` | Empty | Other addresses you open the dashboard from, such as `https://<node>.<tailnet>.ts.net`. Turns on sign-in. |
+| `WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY` | `0` | `1` lets a [proxied dashboard](./remote-access.md#sign-in) run without sign-in. Ignored if `WATCHDOG_HTTP_BIND` is not this computer. |
 | `WATCHDOG_TRUSTED_PROXIES` | `127.0.0.1,::1` | Proxies whose `X-Forwarded-*` and `X-Real-IP` headers are trusted. Set to `""` to trust none. |
 
 ## Storage and startup
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `WATCHDOG_DATA_DIR` | `./data` | Folder for the database, token, and notification keys |
+| `WATCHDOG_DATA_DIR` | `./data` | Folder for the database, tokens, and notification keys |
 | `WATCHDOG_RETENTION_DAYS` | `14` | Days to keep detailed history. Open alerts are kept, and daily WireGuard totals stay for at least 90 days. |
 | `WATCHDOG_HTTP_PORT` | `8080` | Dashboard port on the host |
 | `WATCHDOG_INGEST_PORT` | `8081` | Upload port on the host. Set the same value on the router. |
@@ -91,7 +92,7 @@ The first command starts containers with a restart policy, which this one has. T
 - a read-only filesystem, apart from the data folder and a 64 MB `/tmp` that cannot run programs
 - all Linux capabilities dropped, and no way to gain new privileges
 - limits of 512 MB of memory and 128 processes
-- the data folder set to `0700`, and the token file to `0600`
+- the data folder set to `0700`, and the token files to `0600`
 
 Ports `8081` and `5514` listen on all of the host's network interfaces. Never forward them from the internet. If the host has a firewall, allow them only from the router.
 

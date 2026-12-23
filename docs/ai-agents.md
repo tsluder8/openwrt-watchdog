@@ -24,14 +24,15 @@ On a Linux desktop running Watchdog, the **⚡ Launch in Omarchy Agent** button 
 |---|---|---|
 | `WATCHDOG_AGENT_CMD` | `agy -i`, or `omarchy-agent --inline --prompt` if only that is installed | Agent to start, for example `claude` or `codex` |
 | `WATCHDOG_API_BASE_URL` | `http://127.0.0.1:8080` | Dashboard address. Must be on this computer. |
-| `WATCHDOG_ADMIN_TOKEN` | Empty | Needed if the dashboard uses an admin token |
+| `WATCHDOG_ADMIN_TOKEN` | Read from `data/.admin_token` | Only needed if the dashboard uses a token that is not in that file |
+| `WATCHDOG_DATA_DIR` | `data` in this repository | Folder with `.admin_token`, if you moved it |
 
-Set these where your desktop session can see them, because the browser starts the handler.
+Most setups need none of these. If you do, set them where your desktop session can see them, because the browser starts the handler. If you use your own admin token, saving it in `data/.admin_token` (mode `0600`) is simpler.
 
 How the handoff is protected:
 
 1. The button uses an `openwrt-explain://` link with a one-time code that expires after 5 minutes.
-2. The handler checks the link and exchanges the code for the prompt, on this computer only.
+2. The handler checks the link and exchanges the code for the prompt, on this computer only. If the dashboard requires sign-in, it sends the admin token, and does not pass the token on to the agent.
 3. It opens the agent in a terminal in this repository. The prompt tells it to open the database read-only and to ask before changing the router. These are instructions, not enforced limits; the agent's own permissions still apply.
 
 The handler points the agent at `data/watchdog.db` in this repository. If you moved the data with `WATCHDOG_DATA_DIR`, tell the agent where it is.

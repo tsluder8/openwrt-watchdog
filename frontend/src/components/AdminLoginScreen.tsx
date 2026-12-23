@@ -16,7 +16,7 @@ export function AdminLoginScreen({ notice, onAuthenticated }: Props) {
     e.preventDefault();
     const trimmed = token.trim();
     if (!trimmed) {
-      setError("Enter the admin token configured in WATCHDOG_ADMIN_TOKEN.");
+      setError("Enter the admin token.");
       return;
     }
 
@@ -51,7 +51,7 @@ export function AdminLoginScreen({ notice, onAuthenticated }: Props) {
               OpenWrt Watchdog
             </h1>
             <p className="text-xs text-[var(--muted)]">
-              Admin authentication is enabled on this dashboard.
+              This dashboard requires sign-in.
             </p>
           </div>
         </div>
@@ -74,7 +74,7 @@ export function AdminLoginScreen({ notice, onAuthenticated }: Props) {
         <form onSubmit={handleSubmit} className="space-y-4">
           <label className="block space-y-1.5 text-xs">
             <span className="text-[var(--muted)]">
-              Admin Token (<code className="mono">WATCHDOG_ADMIN_TOKEN</code>)
+              Admin token
             </span>
             <div className="relative">
               <input
@@ -105,6 +105,14 @@ export function AdminLoginScreen({ notice, onAuthenticated }: Props) {
             {submitting ? "Signing in..." : "Sign In"}
           </button>
         </form>
+
+        <p className="text-xs text-[var(--muted)] leading-relaxed">
+          On the computer running Watchdog, the token is in{" "}
+          <code className="mono">.admin_token</code> in the data folder
+          (normally <code className="mono">data/.admin_token</code>), unless
+          you set your own with{" "}
+          <code className="mono">WATCHDOG_ADMIN_TOKEN</code>.
+        </p>
 
         <p className="text-xs text-[var(--muted)] leading-relaxed">
           Your token is exchanged for an{" "}
