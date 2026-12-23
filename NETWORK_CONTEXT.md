@@ -7,7 +7,15 @@
 This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) and `hostapd` Wi-Fi events over UDP syslog (`:5514`), `/tmp/dhcp.leases` snapshots (`/api/ingest/leases`), passive router/Wi-Fi/WireGuard/ARP/IPv6 telemetry (`/api/ingest/telemetry`), and host-side TCP WAN latency probes into a local **SQLite** database (`./data/watchdog.db`, WAL mode) running inside a Podman container on the host ThinkPad. Because `./data/` is bind-mounted from the host, inspect the SQLite database directly in **read-only mode** (`sqlite3 -readonly data/watchdog.db`).
 
 ### Repository Layout
-- `backend/app/db.py` — SQLite schema, backwards-compatible migrations, WAL config, timeline/DNS analytics aggregation, router/Wi-Fi/WAN probe & outage storage, `query_spike_baselines` persistence, `app_settings`, mute rules, alert roll-up, and retention pruning.
+- `backend/app/db/` — Modular SQLite repository package assembling `WatchdogDB` (re-exporting `WatchdogDB`, `SCHEMA_SQL`, `DEFAULT_APP_SETTINGS`, and time helpers from `app.db` for backwards compatibility):
+  - `backend/app/db/__init__.py` — Assembles `WatchdogDB` from domain mixins and re-exports public constants/helpers.
+  - `backend/app/db/connection.py` — Primary read-write SQLite connection (`WAL` mode) and per-thread read-only connection pool.
+  - `backend/app/db/schema.py` — `SCHEMA_SQL`, defaults (`DEFAULT_APP_SETTINGS`), time helpers, and backwards-compatible migrations.
+  - `backend/app/db/devices.py` — Device inventory, DHCP/neighbor/wired-port/switch detection, device events, and detail queries.
+  - `backend/app/db/dns.py` — DNS query inserts, correlated/paged logs, timeline, overview, analytics, and `query_spike_baselines` persistence.
+  - `backend/app/db/alerts.py` — Alert roll-up/triage, mute rules, `app_settings`, learning mode, and Web Push subscriptions.
+  - `backend/app/db/telemetry.py` — Router snapshots, Ethernet ports, Wi-Fi clients/radios/RSSI/roaming, WireGuard delta/daily history, and WAN probes/outages.
+  - `backend/app/db/maintenance.py` — Retention pruning, stale alert auto-expiry, WAL `TRUNCATE` checkpoint, and conditional `VACUUM`.
 - `backend/app/baselines.py` — Pure-Python `math` 168 hour-of-week `log1p(x)` baseline engine (`SlotStats`, `ClientBaseline`, `QuerySpikeBaselineStore`) with exact Welford warmup transitioning to slow EWMA, collector-offline gap immunity, and periodic/batched SQLite flushing.
 - `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `bridge fdb` / `brctl showmacs`, `/tmp/hosts/odhcpd`, `wg`).
 - `backend/app/oui_data.py` — Offline IEEE OUI vendor prefix table (zero external dependencies).

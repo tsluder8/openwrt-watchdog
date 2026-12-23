@@ -1,0 +1,164 @@
+"""Core SQLite connection management and thread-local read-only WAL pool."""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import weakref
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from app.baselines import QuerySpikeBaselineStore
+from app.db.schema import SCHEMA_SQL
+
+
+class ConnectionMixin:
+    """Manages the primary read-write SQLite connection and per-thread read-only pool."""
+
+    SQLITE_JOURNAL_SIZE_LIMIT = 16_777_216  # 16 MiB WAL size cap
+    SQLITE_CACHE_SIZE_KIB = -8000  # ~8 MB page cache cap
+    SQLITE_READ_CACHE_SIZE_KIB = -4000  # ~4 MB page cache cap per reader thread
+    VACUUM_MIN_FREELIST_RATIO = 0.25
+    VACUUM_MIN_FREELIST_PAGES = 1000
+
+    def __init__(self, db_path: Path | str) -> None:
+        raw_path = str(db_path)
+        self._is_memory_db = raw_path == ":memory:" or raw_path.startswith(
+            "file::memory:"
+        )
+        self.db_path = db_path if isinstance(db_path, Path) else Path(db_path)
+        if not self._is_memory_db:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_uri = (
+            "" if self._is_memory_db else f"{self.db_path.resolve().as_uri()}?mode=ro"
+        )
+        self._lock = threading.RLock()
+        self._read_conns_lock = threading.Lock()
+        self._read_local = threading.local()
+        self._read_conns: dict[
+            int, tuple[weakref.ref[threading.Thread], sqlite3.Connection]
+        ] = {}
+        self._closed = False
+        self._conn = sqlite3.connect(
+            raw_path if self._is_memory_db else str(self.db_path),
+            check_same_thread=False,
+            isolation_level=None,
+            uri=raw_path.startswith("file:"),
+        )
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute(
+                f"PRAGMA journal_size_limit={self.SQLITE_JOURNAL_SIZE_LIMIT};"
+            )
+            self._conn.execute(f"PRAGMA cache_size={self.SQLITE_CACHE_SIZE_KIB};")
+            self._conn.execute("PRAGMA temp_store=MEMORY;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._run_migrations()
+            self._ensure_installed_at()
+        self.query_baselines = QuerySpikeBaselineStore(self)
+
+    def _reap_dead_read_conns_locked(self) -> list[sqlite3.Connection]:
+        """Detach connections owned by threads that have exited.
+
+        Must be called while holding ``self._read_conns_lock``. Returns the
+        detached connections so the caller can close them outside the lock.
+        """
+        stale_conns: list[sqlite3.Connection] = []
+        dead_keys: list[int] = []
+        for key, (thread_ref, conn) in self._read_conns.items():
+            owner = thread_ref()
+            if owner is None or not owner.is_alive():
+                dead_keys.append(key)
+                stale_conns.append(conn)
+        for key in dead_keys:
+            self._read_conns.pop(key, None)
+        return stale_conns
+
+    def _read_conn(self) -> sqlite3.Connection:
+        """Return a thread-local read-only SQLite connection for concurrent WAL reads.
+
+        For ``:memory:`` databases, falls back to ``self._conn`` (callers should
+        use ``_read_connection()`` so ``:memory:`` access is serialized under
+        ``self._lock``).
+        """
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if self._is_memory_db:
+            return self._conn
+
+        read_local = self._read_local
+        conn: sqlite3.Connection | None = getattr(read_local, "conn", None)
+        if conn is not None:
+            return conn
+
+        conn = sqlite3.connect(
+            self._read_uri,
+            uri=True,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only=ON;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute(f"PRAGMA cache_size={self.SQLITE_READ_CACHE_SIZE_KIB};")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+        except Exception:
+            conn.close()
+            raise
+
+        thread_ref = weakref.ref(threading.current_thread())
+        stale_conns: list[sqlite3.Connection] = []
+        with self._read_conns_lock:
+            if self._closed:
+                conn.close()
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            stale_conns = self._reap_dead_read_conns_locked()
+            self._read_conns[id(conn)] = (thread_ref, conn)
+        for stale in stale_conns:
+            try:
+                stale.close()
+            except sqlite3.Error:
+                pass
+
+        read_local.conn = conn
+        return conn
+
+    @contextmanager
+    def _read_connection(self) -> Iterator[sqlite3.Connection]:
+        """Yield a read-only connection without holding ``self._lock`` (except ``:memory:``)."""
+        if self._is_memory_db:
+            with self._lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError(
+                        "Cannot operate on a closed database."
+                    )
+                yield self._conn
+            return
+        yield self._read_conn()
+
+    def close(self) -> None:
+        if not self._closed:
+            try:
+                self.query_baselines.flush()
+            except sqlite3.Error:
+                pass
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            with self._read_conns_lock:
+                read_conns = [conn for _, conn in self._read_conns.values()]
+                self._read_conns.clear()
+                self._read_local = threading.local()
+            for rconn in read_conns:
+                try:
+                    rconn.close()
+                except sqlite3.Error:
+                    pass
+            self._conn.close()
