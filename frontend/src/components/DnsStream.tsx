@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { DnsLogItem, LogFilters, PagedDnsLogs } from "../api";
+import { buildAdblockAllowCmd } from "../lib/adblock";
 
 interface Props {
   paged: PagedDnsLogs;
@@ -11,6 +12,7 @@ interface Props {
   onExport: (format: "csv" | "json") => Promise<void>;
   onExplainLog: (id: number) => void;
   onExplainSlice: () => void;
+  onNotify: (msg: string) => void;
 }
 
 function outcomeLabel(log: DnsLogItem): string {
@@ -18,7 +20,7 @@ function outcomeLabel(log: DnsLogItem): string {
     if (log.outcome.toUpperCase() === "BLOCKED") return "Blocked";
     return log.outcome;
   }
-  if (log.rcode === "NXDOMAIN" || log.rcode === "SERVFAIL" || log.rcode === "REFUSED") {
+  if (["NXDOMAIN", "LOCAL_NXDOMAIN", "SERVFAIL", "REFUSED"].includes(log.rcode)) {
     return log.rcode;
   }
   if (log.action === "blocked" || log.rcode === "BLOCKED") return "Blocked";
@@ -34,6 +36,9 @@ function outcomeStyle(label: string): string {
   }
   if (upper === "BLOCKED") {
     return "bg-[var(--chart-block)]/15 text-[var(--chart-block)] border-[var(--chart-block)]/30";
+  }
+  if (upper === "LOCAL_NXDOMAIN") {
+    return "bg-[var(--bg)] text-[var(--muted)] border-[var(--border)]";
   }
   if (upper === "CACHED") {
     return "bg-[var(--chart-cache)]/15 text-[var(--chart-cache)] border-[var(--chart-cache)]/30";
@@ -51,7 +56,10 @@ export function DnsStream({
   onExport,
   onExplainLog,
   onExplainSlice,
+  onNotify,
 }: Props) {
+  // Row whose allow command is shown inline, so it stays usable without clipboard access.
+  const [allowRowId, setAllowRowId] = useState<number | null>(null);
   const [exporting, setExporting] = useState<"csv" | "json" | null>(null);
   const logs = paged.items;
   const total = paged.total;
@@ -75,6 +83,18 @@ export function DnsStream({
       delete next.until;
     }
     onFiltersChange(next);
+  };
+
+  const showingBlocked = filters.outcome?.toUpperCase() === "BLOCKED";
+
+  const handleAllow = async (id: number, cmd: string) => {
+    setAllowRowId(id);
+    try {
+      await navigator.clipboard.writeText(cmd);
+      onNotify("Copied allow command. Run it on the router");
+    } catch {
+      onNotify("Clipboard unavailable. Select the command shown in the row");
+    }
   };
 
   const handleExport = async (fmt: "csv" | "json") => {
@@ -165,6 +185,28 @@ export function DnsStream({
         </div>
       </div>
 
+      {/* Broken-app help */}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--muted)] px-3 py-2 rounded-md bg-[var(--card)] border border-[var(--border)]">
+        <span className="font-medium text-[var(--fg)]">App or site not working?</span>
+        {showingBlocked ? (
+          <span>
+            Find its domain below, press <strong>Allow</strong>, and run the copied{" "}
+            <code className="mono">service adblock-fast allow &lt;domain&gt;</code> command on
+            the router. Domains you blocked by hand in dnsmasq must be removed there instead.
+          </span>
+        ) : (
+          <>
+            <span>An ad blocker may be blocking a domain it needs.</span>
+            <button
+              onClick={() => onFiltersChange({ ...filters, outcome: "Blocked" })}
+              className="text-[var(--primary)] hover:underline cursor-pointer"
+            >
+              Show blocked queries
+            </button>
+          </>
+        )}
+      </div>
+
       {/* Table */}
       <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg overflow-hidden">
         <div className="overflow-x-auto">
@@ -185,6 +227,8 @@ export function DnsStream({
             <tbody className="divide-y divide-[var(--border)]/60 text-xs">
               {logs.map((l) => {
                 const outcome = outcomeLabel(l);
+                const allowCmd =
+                  outcome === "Blocked" ? buildAdblockAllowCmd(l.domain) : null;
                 const eventCount = l.event_count ?? 1;
                 const upstreamReply = grouped
                   ? l.upstream && l.reply
@@ -243,6 +287,11 @@ export function DnsStream({
                           </button>
                         )}
                       </div>
+                      {allowCmd && allowRowId === l.id && (
+                        <code className="mono block mt-1.5 px-2 py-1 rounded bg-[var(--bg)] border border-[var(--border)] select-all break-all">
+                          {allowCmd}
+                        </code>
+                      )}
                     </td>
                     <td
                       className="py-2.5 px-3 mono text-[var(--muted)] max-w-xs truncate"
@@ -260,7 +309,16 @@ export function DnsStream({
                         {outcome}
                       </button>
                     </td>
-                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap space-x-1.5">
+                      {allowCmd && (
+                        <button
+                          onClick={() => handleAllow(l.id, allowCmd)}
+                          title="Copy the adblock-fast command that allows this domain"
+                          className="px-2.5 py-1 rounded bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer"
+                        >
+                          Allow
+                        </button>
+                      )}
                       <button
                         onClick={() => onExplainLog(l.id)}
                         className="px-2.5 py-1 rounded bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--primary)] cursor-pointer"

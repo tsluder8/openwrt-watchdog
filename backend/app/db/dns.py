@@ -497,7 +497,7 @@ class DnsMixin:
             params.append(client_mac.strip().lower())
         if outcome:
             out_norm = outcome.strip().lower()
-            if out_norm in ("nxdomain", "servfail", "refused"):
+            if out_norm in ("nxdomain", "local_nxdomain", "servfail", "refused"):
                 clauses.append("UPPER(rcode) = ?")
                 params.append(out_norm.upper())
             elif out_norm == "blocked":
@@ -565,10 +565,11 @@ class DnsMixin:
             groups[key].append(row)
 
         rcode_priority = {
-            "BLOCKED": 6,
-            "SERVFAIL": 5,
-            "REFUSED": 4,
-            "NXDOMAIN": 3,
+            "BLOCKED": 7,
+            "SERVFAIL": 6,
+            "REFUSED": 5,
+            "NXDOMAIN": 4,
+            "LOCAL_NXDOMAIN": 3,
             "NODATA": 2,
             "NOERROR": 1,
         }
@@ -622,7 +623,7 @@ class DnsMixin:
             if best_rcode == "BLOCKED" or "blocked" in actions:
                 outcome = "BLOCKED"
                 eff_action = "blocked"
-            elif best_rcode in ("NXDOMAIN", "SERVFAIL", "REFUSED"):
+            elif best_rcode in ("NXDOMAIN", "LOCAL_NXDOMAIN", "SERVFAIL", "REFUSED"):
                 outcome = best_rcode
                 eff_action = "reply"
             elif "cached" in actions:

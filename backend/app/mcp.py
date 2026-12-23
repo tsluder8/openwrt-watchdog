@@ -66,6 +66,7 @@ _VALID_DNS_OUTCOMES = (
     "reply",
     "blocked",
     "nxdomain",
+    "local_nxdomain",
     "servfail",
     "refused",
 )
