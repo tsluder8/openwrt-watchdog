@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**Changed**
+
+- Router uploads with a wrong token or from an address that is not allowed are now refused before their data is read. Uploads that are too large (4 MB for leases and logs, 1 MB for router status) or take longer than 30 seconds are stopped. The router script needs no change.
+
 ## 0.5.0 - 2026-12-23
 
 **If you open the dashboard through Tailscale Serve or another proxy**
