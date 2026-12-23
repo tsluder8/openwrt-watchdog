@@ -53,6 +53,62 @@ def test_parse_dnsmasq_standard_and_extra() -> None:
     assert blocked.client_ip == "192.168.1.44"
 
 
+def test_local_misses_are_not_parsed_as_blocked() -> None:
+    def parse(domain: str, reply: str = "NXDOMAIN"):
+        parsed = parse_dnsmasq_line(
+            f"<30>Dec 21 19:15:02 OpenWrt dnsmasq[1]: 473 192.168.1.44/41324 config {domain} is {reply}"
+        )
+        assert parsed is not None
+        return parsed.action, parsed.rcode
+
+    for local in (
+        "api.example.com.lan",
+        "lb._dns-sd._udp.lan",
+        "printer",
+        "128.1.168.192.in-addr.arpa",
+        "192.168.1.128",
+        "fd00::1",
+    ):
+        assert parse(local) == ("reply", "LOCAL_NXDOMAIN"), local
+
+    # adblock-fast (`server=/domain/`) and hand-added `address=/domain/` hits
+    assert parse("ads.example.com") == ("blocked", "BLOCKED")
+    assert parse("ads.example.com", "0.0.0.0") == ("blocked", "BLOCKED")
+    # An explicit null address is a deliberate block, even for a LAN name
+    assert parse("tv.lan", "0.0.0.0") == ("blocked", "BLOCKED")
+
+
+def test_local_misses_stay_out_of_blocked_and_error_stats(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        client.patch("/api/settings", json={"learning_mode_hours": 0})
+        lines = []
+        names = [f"host{i}.example.com.lan" for i in range(30)] + ["ads.example.com"]
+        for qid, name in enumerate(names, start=1):
+            prefix = f"<30>Dec 21 19:15:02 OpenWrt dnsmasq[1]: {qid} 192.168.1.44/50000"
+            lines.append(f"{prefix} query[A] {name} from 192.168.1.44")
+            lines.append(f"{prefix} config {name} is NXDOMAIN")
+        res = client.post("/api/ingest/syslog", json={"lines": lines})
+        assert res.json()["ingested"] == len(lines)
+
+        analytics = client.get("/api/analytics?range=24h").json()
+        assert [d["domain"] for d in analytics["top_blocked"]] == ["ads.example.com"]
+        assert analytics["top_nxdomain"] == []
+        timeline = client.get("/api/timeline?range=24h").json()
+        assert sum(b["blocked"] for b in timeline) == 1
+        assert sum(b["error"] for b in timeline) == 0
+        assert client.get("/api/overview").json()["nxdomain_pct"] == 0
+
+        for grouped in ("true", "false"):
+            url = f"/api/logs/paged?grouped={grouped}&outcome="
+            assert client.get(url + "Blocked").json()["total"] == 1
+            local = client.get(url + "LOCAL_NXDOMAIN").json()
+            assert local["total"] == 30
+            assert local["items"][0]["rcode"] == "LOCAL_NXDOMAIN"
+
+        rules = {a["rule_id"] for a in client.get("/api/alerts").json()}
+        assert "nxdomain_burst" not in rules
+
+
 def test_parse_dhcp_leases() -> None:
     leases = parse_dhcp_leases(
         "1799999999 54:e1:ad:42:10:01 192.168.1.20 thinkpad-omarchy *\n"

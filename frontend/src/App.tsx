@@ -1286,6 +1286,7 @@ export default function App() {
 
                   {dnsSubTab === "stream" ? (
                     <DnsStream
+                      onNotify={notify}
                       paged={pagedLogs}
                       filters={logFilters}
                       grouped={logsGrouped}

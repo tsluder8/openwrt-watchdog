@@ -1,13 +1,11 @@
 import type { ExplainPayload } from "../api";
+import { VALID_DOMAIN_RE } from "../lib/adblock";
 
 interface Props {
   payload: ExplainPayload | null;
   onClose: () => void;
   onNotify: (msg: string) => void;
 }
-
-const VALID_DOMAIN_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
 function buildOpenWrtBlockCmd(domain: string): string {
   const clean = domain.trim().toLowerCase().replace(/\.+$/, "");

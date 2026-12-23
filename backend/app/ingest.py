@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.db import WatchdogDB, utc_now, utc_now_iso
+from app.domain_heuristics import is_local_or_reverse_domain
 from app.enrichment import analyze_domain, infer_default_category, lookup_oui_vendor
 from app.rules import (
     evaluate_dns_query,
@@ -314,6 +315,15 @@ def _infer_rcode(action: str, reply: str) -> str:
     return ""
 
 
+def _is_local_lookup(domain: str) -> bool:
+    """True for LAN/reverse names and IP literals (how dnsmasq logs PTR lookups)."""
+    try:
+        ipaddress.ip_address(domain)
+    except ValueError:
+        return is_local_or_reverse_domain(domain)
+    return True
+
+
 def parse_dnsmasq_line(line: str) -> ParsedDnsLine | None:
     raw = line.strip()[:MAX_SYSLOG_LINE_CHARS]
     if not raw or "dnsmasq" not in raw:
@@ -333,12 +343,17 @@ def parse_dnsmasq_line(line: str) -> ParsedDnsLine | None:
     m = BLOCKED_RE.search(raw)
     if m:
         reply = m.group("reply")
+        domain = m.group("domain").lower().rstrip(".")
+        # dnsmasq logs unknown LAN names (`local=/lan/`) and private PTR lookups
+        # (`bogus-priv`) exactly like blocklist hits. A dedicated rcode keeps this
+        # routine noise out of blocked stats, error stats, and `nxdomain_burst`.
+        local_miss = reply == "NXDOMAIN" and _is_local_lookup(domain)
         return ParsedDnsLine(
-            action="blocked",
+            action="reply" if local_miss else "blocked",
             query_id=m.group("qid") or "",
             client_ip=m.group("extra_ip") or "",
-            domain=m.group("domain").lower().rstrip("."),
-            rcode="BLOCKED",
+            domain=domain,
+            rcode="LOCAL_NXDOMAIN" if local_miss else "BLOCKED",
             upstream_or_reply=reply,
             raw_line=raw,
         )
