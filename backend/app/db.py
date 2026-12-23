@@ -4,9 +4,11 @@ import json
 import logging
 import sqlite3
 import threading
+import weakref
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 from app.baselines import QuerySpikeBaselineStore
 from app.enrichment import classify_wan_exposure
@@ -397,18 +399,33 @@ CREATE INDEX IF NOT EXISTS idx_wg_daily_day ON wireguard_series_daily(day DESC);
 class WatchdogDB:
     SQLITE_JOURNAL_SIZE_LIMIT = 16_777_216  # 16 MiB WAL size cap
     SQLITE_CACHE_SIZE_KIB = -8000  # ~8 MB page cache cap
+    SQLITE_READ_CACHE_SIZE_KIB = -4000  # ~4 MB page cache cap per reader thread
     VACUUM_MIN_FREELIST_RATIO = 0.25
     VACUUM_MIN_FREELIST_PAGES = 1000
 
-    def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, db_path: Path | str) -> None:
+        raw_path = str(db_path)
+        self._is_memory_db = raw_path == ":memory:" or raw_path.startswith(
+            "file::memory:"
+        )
+        self.db_path = db_path if isinstance(db_path, Path) else Path(db_path)
+        if not self._is_memory_db:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_uri = (
+            "" if self._is_memory_db else f"{self.db_path.resolve().as_uri()}?mode=ro"
+        )
         self._lock = threading.RLock()
+        self._read_conns_lock = threading.Lock()
+        self._read_local = threading.local()
+        self._read_conns: dict[
+            int, tuple[weakref.ref[threading.Thread], sqlite3.Connection]
+        ] = {}
         self._closed = False
         self._conn = sqlite3.connect(
-            str(self.db_path),
+            raw_path if self._is_memory_db else str(self.db_path),
             check_same_thread=False,
             isolation_level=None,
+            uri=raw_path.startswith("file:"),
         )
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -425,6 +442,86 @@ class WatchdogDB:
             self._run_migrations()
             self._ensure_installed_at()
         self.query_baselines = QuerySpikeBaselineStore(self)
+
+    def _reap_dead_read_conns_locked(self) -> list[sqlite3.Connection]:
+        """Detach connections owned by threads that have exited.
+
+        Must be called while holding ``self._read_conns_lock``. Returns the
+        detached connections so the caller can close them outside the lock.
+        """
+        stale_conns: list[sqlite3.Connection] = []
+        dead_keys: list[int] = []
+        for key, (thread_ref, conn) in self._read_conns.items():
+            owner = thread_ref()
+            if owner is None or not owner.is_alive():
+                dead_keys.append(key)
+                stale_conns.append(conn)
+        for key in dead_keys:
+            self._read_conns.pop(key, None)
+        return stale_conns
+
+    def _read_conn(self) -> sqlite3.Connection:
+        """Return a thread-local read-only SQLite connection for concurrent WAL reads.
+
+        For ``:memory:`` databases, falls back to ``self._conn`` (callers should
+        use ``_read_connection()`` so ``:memory:`` access is serialized under
+        ``self._lock``).
+        """
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+        if self._is_memory_db:
+            return self._conn
+
+        read_local = self._read_local
+        conn: sqlite3.Connection | None = getattr(read_local, "conn", None)
+        if conn is not None:
+            return conn
+
+        conn = sqlite3.connect(
+            self._read_uri,
+            uri=True,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA query_only=ON;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute(f"PRAGMA cache_size={self.SQLITE_READ_CACHE_SIZE_KIB};")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+        except Exception:
+            conn.close()
+            raise
+
+        thread_ref = weakref.ref(threading.current_thread())
+        stale_conns: list[sqlite3.Connection] = []
+        with self._read_conns_lock:
+            if self._closed:
+                conn.close()
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            stale_conns = self._reap_dead_read_conns_locked()
+            self._read_conns[id(conn)] = (thread_ref, conn)
+        for stale in stale_conns:
+            try:
+                stale.close()
+            except sqlite3.Error:
+                pass
+
+        read_local.conn = conn
+        return conn
+
+    @contextmanager
+    def _read_connection(self) -> Iterator[sqlite3.Connection]:
+        """Yield a read-only connection without holding ``self._lock`` (except ``:memory:``)."""
+        if self._is_memory_db:
+            with self._lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError(
+                        "Cannot operate on a closed database."
+                    )
+                yield self._conn
+            return
+        yield self._read_conn()
 
     def _run_migrations(self) -> None:
         """Backwards-compatible column additions for existing watchdog.db files."""
@@ -523,8 +620,8 @@ class WatchdogDB:
         )
 
     def get_installed_at(self) -> str:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 "SELECT value_json FROM app_settings WHERE key = 'installed_at'"
             ).fetchone()
             if row is not None:
@@ -534,6 +631,7 @@ class WatchdogDB:
                         return val
                 except json.JSONDecodeError:
                     pass
+        with self._lock:
             self._ensure_installed_at()
             row = self._conn.execute(
                 "SELECT value_json FROM app_settings WHERE key = 'installed_at'"
@@ -632,9 +730,19 @@ class WatchdogDB:
             except sqlite3.Error:
                 pass
         with self._lock:
-            if not self._closed:
-                self._closed = True
-                self._conn.close()
+            if self._closed:
+                return
+            self._closed = True
+            with self._read_conns_lock:
+                read_conns = [conn for _, conn in self._read_conns.values()]
+                self._read_conns.clear()
+                self._read_local = threading.local()
+            for rconn in read_conns:
+                try:
+                    rconn.close()
+                except sqlite3.Error:
+                    pass
+            self._conn.close()
 
     def record_device_event(
         self,
@@ -789,8 +897,8 @@ class WatchdogDB:
         if not ip:
             return None
         clean = ip.strip()
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 "SELECT mac FROM devices WHERE ip = ? OR ipv6 = ? ORDER BY last_seen DESC LIMIT 1",
                 (clean, clean),
             ).fetchone()
@@ -801,8 +909,8 @@ class WatchdogDB:
             return None
         clean = hostname.strip().lower()
         short = clean.split(".", 1)[0]
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 """
                 SELECT mac FROM devices
                 WHERE LOWER(hostname) = ? OR LOWER(hostname) = ?
@@ -825,8 +933,8 @@ class WatchdogDB:
         return deleted
 
     def get_device(self, mac: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 "SELECT * FROM devices WHERE mac = ?", (mac.strip().lower(),)
             ).fetchone()
             return dict(row) if row else None
@@ -953,9 +1061,9 @@ class WatchdogDB:
     def count_recent_queries(
         self, *, client_mac: str | None, client_ip: str, since_iso: str
     ) -> int:
-        with self._lock:
+        with self._read_connection() as conn:
             if client_mac:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE action = 'query' AND (client_mac = ? OR client_ip = ?) AND timestamp >= ?
@@ -963,7 +1071,7 @@ class WatchdogDB:
                     (client_mac, client_ip, since_iso),
                 ).fetchone()
             else:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE action = 'query' AND client_ip = ? AND timestamp >= ?
@@ -980,9 +1088,9 @@ class WatchdogDB:
         client_mac: str | None = None,
         client_ip: str | None = None,
     ) -> int:
-        with self._lock:
+        with self._read_connection() as conn:
             if client_mac:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE rcode = ? AND (client_mac = ? OR client_ip = ?) AND timestamp >= ?
@@ -990,7 +1098,7 @@ class WatchdogDB:
                     (rcode, client_mac, client_ip or "", since_iso),
                 ).fetchone()
             elif client_ip:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE rcode = ? AND client_ip = ? AND timestamp >= ?
@@ -998,7 +1106,7 @@ class WatchdogDB:
                     (rcode, client_ip, since_iso),
                 ).fetchone()
             else:
-                row = self._conn.execute(
+                row = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM dns_queries WHERE rcode = ? AND timestamp >= ?",
                     (rcode, since_iso),
                 ).fetchone()
@@ -1021,9 +1129,9 @@ class WatchdogDB:
         """
         upper_clause = " AND timestamp < ?" if before_iso else ""
         upper_params: tuple[Any, ...] = (before_iso,) if before_iso else ()
-        with self._lock:
+        with self._read_connection() as conn:
             if client_mac:
-                row = self._conn.execute(
+                row = conn.execute(
                     f"""
                     SELECT COUNT(*) AS cnt, MIN(timestamp) AS first_ts, MAX(timestamp) AS last_ts
                     FROM dns_queries
@@ -1032,7 +1140,7 @@ class WatchdogDB:
                     (client_mac, client_ip, since_iso, *upper_params),
                 ).fetchone()
             else:
-                row = self._conn.execute(
+                row = conn.execute(
                     f"""
                     SELECT COUNT(*) AS cnt, MIN(timestamp) AS first_ts, MAX(timestamp) AS last_ts
                     FROM dns_queries
@@ -1044,7 +1152,7 @@ class WatchdogDB:
                 return 0.0
             first_ts = str(row["first_ts"])
             last_ts = str(row["last_ts"])
-            active_row = self._conn.execute(
+            active_row = conn.execute(
                 """
                 SELECT COUNT(*) AS active_buckets FROM (
                     SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket
@@ -1083,9 +1191,9 @@ class WatchdogDB:
         max_bucket: int | None = None,
     ) -> dict[int, int]:
         """Return ``{bucket_id: query_count}`` for a client over ``[since_iso, before_iso)``."""
-        with self._lock:
+        with self._read_connection() as conn:
             if client_mac:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket,
                            COUNT(*) AS cnt
@@ -1099,7 +1207,7 @@ class WatchdogDB:
                     (client_mac, client_ip, since_iso, before_iso),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket,
                            COUNT(*) AS cnt
@@ -1133,8 +1241,8 @@ class WatchdogDB:
         max_bucket: int | None = None,
     ) -> set[int]:
         """Return 5-minute epoch buckets where the collector received router activity."""
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket
                 FROM dns_queries
@@ -1161,8 +1269,8 @@ class WatchdogDB:
         return buckets
 
     def load_query_spike_baseline(self, client_key: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 """
                 SELECT client_key, slots_json, last_bucket, updated_at
                 FROM query_spike_baselines
@@ -1204,8 +1312,8 @@ class WatchdogDB:
         return len(payload)
 
     def list_query_spike_baselines(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT client_key, slots_json, last_bucket, updated_at
                 FROM query_spike_baselines
@@ -1216,25 +1324,25 @@ class WatchdogDB:
 
     def get_last_activity_timestamps(self) -> dict[str, str | None]:
         """Return latest stored timestamps for syslog, DHCP leases, and router telemetry."""
-        with self._lock:
-            dns_ts = self._conn.execute(
+        with self._read_connection() as conn:
+            dns_ts = conn.execute(
                 "SELECT MAX(timestamp) AS ts FROM dns_queries"
             ).fetchone()["ts"]
-            wifi_ts = self._conn.execute(
+            wifi_ts = conn.execute(
                 "SELECT MAX(timestamp) AS ts FROM wifi_events"
             ).fetchone()["ts"]
             last_syslog = max(
                 (t for t in (dns_ts, wifi_ts) if t),
                 default=None,
             )
-            lease_ts = self._conn.execute(
+            lease_ts = conn.execute(
                 "SELECT MAX(last_seen) AS ts FROM devices WHERE discovery_source = 'dhcp'"
             ).fetchone()["ts"]
             if not lease_ts:
-                lease_ts = self._conn.execute(
+                lease_ts = conn.execute(
                     "SELECT MAX(last_seen) AS ts FROM devices"
                 ).fetchone()["ts"]
-            tele_ts = self._conn.execute(
+            tele_ts = conn.execute(
                 "SELECT MAX(timestamp) AS ts FROM router_snapshots"
             ).fetchone()["ts"]
         return {
@@ -1244,8 +1352,8 @@ class WatchdogDB:
         }
 
     def get_recent_new_domains(self, client_key: str, since_iso: str) -> list[str]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT domain FROM device_domains
                 WHERE client_key = ? AND first_seen >= ?
@@ -1261,8 +1369,8 @@ class WatchdogDB:
         apex = apex_domain.strip().lower().rstrip(".")
         if not client_key or not apex:
             return []
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT domain FROM device_domains
                 WHERE client_key = ? AND first_seen >= ? AND domain LIKE ?
@@ -1278,8 +1386,8 @@ class WatchdogDB:
         apex = apex_domain.strip().lower().rstrip(".")
         if not client_key or not apex:
             return 0
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt FROM device_domains
                 WHERE client_key = ? AND first_seen >= ? AND domain LIKE ?
@@ -1302,9 +1410,9 @@ class WatchdogDB:
         if not qtypes:
             return 0
         placeholders = ",".join("?" for _ in qtypes)
-        with self._lock:
+        with self._read_connection() as conn:
             if client_mac:
-                row = self._conn.execute(
+                row = conn.execute(
                     f"""
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE action = 'query'
@@ -1315,7 +1423,7 @@ class WatchdogDB:
                     (*qtypes, client_mac, client_ip, since_iso),
                 ).fetchone()
             else:
-                row = self._conn.execute(
+                row = conn.execute(
                     f"""
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE action = 'query'
@@ -1330,13 +1438,13 @@ class WatchdogDB:
     # --- Mute / Allowlist Rules ---
     def list_mute_rules(self, include_expired: bool = False) -> list[dict[str, Any]]:
         now_iso = utc_now_iso()
-        with self._lock:
+        with self._read_connection() as conn:
             if include_expired:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     "SELECT * FROM mute_rules ORDER BY id DESC"
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT * FROM mute_rules
                     WHERE expires_at IS NULL OR expires_at > ?
@@ -1391,8 +1499,8 @@ class WatchdogDB:
         now_iso = utc_now_iso()
         mac_norm = (client_mac or "").strip().lower()
         dom_norm = (domain or "").strip().lower().rstrip(".")
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT * FROM mute_rules
                 WHERE (rule_id = ? OR rule_id = '*')
@@ -1595,8 +1703,8 @@ class WatchdogDB:
         return d
 
     def get_alert(self, alert_id: int) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 "SELECT * FROM alerts WHERE id = ?", (alert_id,)
             ).fetchone()
             return self._hydrate_alert(row) if row else None
@@ -1623,8 +1731,8 @@ class WatchdogDB:
             clauses.append(f"{col} >= ?")
             params.append(since_iso)
         where = " AND ".join(clauses)
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 f"SELECT * FROM alerts WHERE {where} ORDER BY {col} DESC, id DESC LIMIT 1",
                 params,
             ).fetchone()
@@ -1651,8 +1759,8 @@ class WatchdogDB:
             params.append(client_mac.strip().lower())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM alerts {where} ORDER BY last_seen_at DESC, id DESC LIMIT ?",
                 params,
             ).fetchall()
@@ -1711,8 +1819,11 @@ class WatchdogDB:
             return int(cur.rowcount)
 
     # --- Devices & Details ---
-    def _get_wired_port_counts_locked(self) -> dict[str, int]:
-        rows = self._conn.execute(
+    def _get_wired_port_counts_locked(
+        self, conn: sqlite3.Connection | None = None
+    ) -> dict[str, int]:
+        active_conn = conn if conn is not None else self._conn
+        rows = active_conn.execute(
             """
             SELECT wired_port, COUNT(*) AS cnt
             FROM devices
@@ -1756,9 +1867,9 @@ class WatchdogDB:
         if category and category != "all":
             where = "WHERE d.category = ?"
             params.append(category.strip().lower())
-        with self._lock:
-            port_counts = self._get_wired_port_counts_locked()
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            port_counts = self._get_wired_port_counts_locked(conn)
+            rows = conn.execute(
                 f"""
                 SELECT
                     d.*,
@@ -1811,9 +1922,9 @@ class WatchdogDB:
         mac_norm = mac.strip().lower()
         now = utc_now()
         since_24h = (now - timedelta(hours=24)).isoformat()
-        with self._lock:
-            port_counts = self._get_wired_port_counts_locked()
-            dev_row = self._conn.execute(
+        with self._read_connection() as conn:
+            port_counts = self._get_wired_port_counts_locked(conn)
+            dev_row = conn.execute(
                 """
                 SELECT
                     d.*,
@@ -1842,7 +1953,7 @@ class WatchdogDB:
 
             top_domains = [
                 dict(r)
-                for r in self._conn.execute(
+                for r in conn.execute(
                     """
                     SELECT domain, COUNT(*) AS hits, MAX(timestamp) AS last_seen
                     FROM dns_queries
@@ -1858,7 +1969,7 @@ class WatchdogDB:
             ]
             new_domains = [
                 dict(r)
-                for r in self._conn.execute(
+                for r in conn.execute(
                     """
                     SELECT domain, query_count, first_seen, last_seen
                     FROM device_domains
@@ -1871,7 +1982,7 @@ class WatchdogDB:
             ]
             recent_queries = [
                 dict(r)
-                for r in self._conn.execute(
+                for r in conn.execute(
                     """
                     SELECT * FROM dns_queries
                     WHERE client_mac = ? OR (client_mac IS NULL AND client_ip = ?)
@@ -1883,7 +1994,7 @@ class WatchdogDB:
             ]
             events = [
                 dict(r)
-                for r in self._conn.execute(
+                for r in conn.execute(
                     "SELECT * FROM device_events WHERE mac = ? ORDER BY id DESC LIMIT 20",
                     (mac_norm,),
                 ).fetchall()
@@ -1908,8 +2019,8 @@ class WatchdogDB:
 
     # --- Logs, Timeline & Overview ---
     def get_dns_log(self, log_id: int) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 "SELECT * FROM dns_queries WHERE id = ?", (log_id,)
             ).fetchone()
             return dict(row) if row else None
@@ -1981,8 +2092,8 @@ class WatchdogDB:
             until=until,
         )
         params.append(limit)
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ?",
                 params,
             ).fetchall()
@@ -2124,14 +2235,14 @@ class WatchdogDB:
             since=since,
             until=until,
         )
-        with self._lock:
+        with self._read_connection() as conn:
             if not grouped:
                 total = int(
-                    self._conn.execute(
+                    conn.execute(
                         f"SELECT COUNT(*) FROM dns_queries {where}", params
                     ).fetchone()[0]
                 )
-                rows = self._conn.execute(
+                rows = conn.execute(
                     f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ? OFFSET ?",
                     [*params, limit, offset],
                 ).fetchall()
@@ -2144,7 +2255,7 @@ class WatchdogDB:
                 }
 
             total = int(
-                self._conn.execute(
+                conn.execute(
                     f"""
                     SELECT COUNT(*) FROM (
                         SELECT 1 FROM dns_queries {where}
@@ -2158,7 +2269,7 @@ class WatchdogDB:
                 ).fetchone()[0]
             )
             fetch_limit = min(max((offset + limit) * 4, 400), 6000)
-            rows = self._conn.execute(
+            rows = conn.execute(
                 f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ?",
                 [*params, fetch_limit],
             ).fetchall()
@@ -2208,8 +2319,8 @@ class WatchdogDB:
         start_epoch = start.timestamp()
         bucket_secs = (total_minutes * 60.0) / bucket_count
 
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT
                     CAST((CAST(strftime('%s', timestamp) AS REAL) - ?) / ? AS INTEGER) AS bucket_idx,
@@ -2259,7 +2370,7 @@ class WatchdogDB:
                 """,
                 (start_epoch, bucket_secs, start.isoformat()),
             ).fetchall()
-            online_rows = self._conn.execute(
+            online_rows = conn.execute(
                 """
                 SELECT DISTINCT bucket_idx FROM (
                     SELECT CAST((CAST(strftime('%s', timestamp) AS REAL) - ?) / ? AS INTEGER) AS bucket_idx
@@ -2326,8 +2437,8 @@ class WatchdogDB:
             "router_high_memory",
             "servfail_spike",
         }
-        with self._lock:
-            dev_rows = self._conn.execute(
+        with self._read_connection() as conn:
+            dev_rows = conn.execute(
                 """
                 SELECT d.lease_expires_at, d.last_neighbor_at, d.last_seen,
                        w.updated_at AS _wifi_updated_at
@@ -2342,59 +2453,59 @@ class WatchdogDB:
                 if _is_device_online(dict(r), r["_wifi_updated_at"], now)
             )
             random_mac_count = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(*) FROM devices WHERE vendor LIKE 'Randomized%'"
                 ).fetchone()[0]
             )
             queries_24h = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(*) FROM dns_queries WHERE action = 'query' AND timestamp >= ?",
                     (since_24h,),
                 ).fetchone()[0]
             )
             total_events_24h = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(*) FROM dns_queries WHERE timestamp >= ?",
                     (since_24h,),
                 ).fetchone()[0]
             )
             forwarded_24h = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(*) FROM dns_queries WHERE action = 'forwarded' AND timestamp >= ?",
                     (since_24h,),
                 ).fetchone()[0]
             )
             cached_24h = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(*) FROM dns_queries WHERE action = 'cached' AND timestamp >= ?",
                     (since_24h,),
                 ).fetchone()[0]
             )
             blocked_24h = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(*) FROM dns_queries WHERE (action = 'blocked' OR rcode = 'BLOCKED') AND timestamp >= ?",
                     (since_24h,),
                 ).fetchone()[0]
             )
             nxdomain_24h = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(*) FROM dns_queries WHERE rcode = 'NXDOMAIN' AND timestamp >= ?",
                     (since_24h,),
                 ).fetchone()[0]
             )
             servfail_24h = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(*) FROM dns_queries WHERE rcode = 'SERVFAIL' AND timestamp >= ?",
                     (since_24h,),
                 ).fetchone()[0]
             )
             unique_domains_24h = int(
-                self._conn.execute(
+                conn.execute(
                     "SELECT COUNT(DISTINCT domain) FROM dns_queries WHERE timestamp >= ?",
                     (since_24h,),
                 ).fetchone()[0]
             )
-            open_alert_rows = self._conn.execute(
+            open_alert_rows = conn.execute(
                 """
                 SELECT severity, rule_id, last_seen_at, created_at
                 FROM alerts
@@ -2464,10 +2575,10 @@ class WatchdogDB:
             delta = timedelta(hours=24)
         since_iso = (now - delta).isoformat()
 
-        with self._lock:
+        with self._read_connection() as conn:
             has_query_rows = (
                 int(
-                    self._conn.execute(
+                    conn.execute(
                         "SELECT COUNT(*) FROM dns_queries WHERE action = 'query' AND timestamp >= ?",
                         (since_iso,),
                     ).fetchone()[0]
@@ -2482,7 +2593,7 @@ class WatchdogDB:
                     "hits": int(r["hits"]),
                     "tag": str(r["tag"] or ""),
                 }
-                for r in self._conn.execute(
+                for r in conn.execute(
                     f"""
                     SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
                     FROM dns_queries
@@ -2501,7 +2612,7 @@ class WatchdogDB:
                     "hits": int(r["hits"]),
                     "tag": str(r["tag"] or ""),
                 }
-                for r in self._conn.execute(
+                for r in conn.execute(
                     """
                     SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
                     FROM dns_queries
@@ -2522,7 +2633,7 @@ class WatchdogDB:
                     "hits": int(r["hits"]),
                     "tag": str(r["tag"] or ""),
                 }
-                for r in self._conn.execute(
+                for r in conn.execute(
                     """
                     SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
                     FROM dns_queries
@@ -2537,7 +2648,7 @@ class WatchdogDB:
                 ).fetchall()
             ]
 
-            talker_rows = self._conn.execute(
+            talker_rows = conn.execute(
                 f"""
                 SELECT
                     COALESCE(NULLIF(q.client_mac, ''), q.client_ip) AS client_key,
@@ -2578,7 +2689,7 @@ class WatchdogDB:
 
             query_types = [
                 {"query_type": str(r["query_type"]), "count": int(r["cnt"])}
-                for r in self._conn.execute(
+                for r in conn.execute(
                     f"""
                     SELECT UPPER(query_type) AS query_type, COUNT(*) AS cnt
                     FROM dns_queries
@@ -2593,7 +2704,7 @@ class WatchdogDB:
 
             domain_tags = [
                 {"tag": str(r["domain_tag"]), "count": int(r["cnt"])}
-                for r in self._conn.execute(
+                for r in conn.execute(
                     f"""
                     SELECT domain_tag, COUNT(*) AS cnt
                     FROM dns_queries
@@ -2606,7 +2717,7 @@ class WatchdogDB:
                 ).fetchall()
             ]
 
-            upstream_rows = self._conn.execute(
+            upstream_rows = conn.execute(
                 """
                 SELECT upstream_or_reply AS upstream, COUNT(*) AS cnt
                 FROM dns_queries
@@ -2619,7 +2730,7 @@ class WatchdogDB:
             ).fetchall()
 
             # Estimate upstream latency by matching query_id between forwarded -> reply
-            latency_rows = self._conn.execute(
+            latency_rows = conn.execute(
                 """
                 SELECT query_id, domain, action, upstream_or_reply, timestamp
                 FROM dns_queries
@@ -2857,9 +2968,9 @@ class WatchdogDB:
     def get_recent_router_snapshots(
         self, *, limit: int = 5, since_iso: str | None = None
     ) -> list[dict[str, Any]]:
-        with self._lock:
+        with self._read_connection() as conn:
             if since_iso:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT * FROM router_snapshots
                     WHERE timestamp >= ?
@@ -2869,7 +2980,7 @@ class WatchdogDB:
                     (since_iso, max(1, int(limit))),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT * FROM router_snapshots
                     ORDER BY timestamp DESC, id DESC
@@ -2881,11 +2992,11 @@ class WatchdogDB:
 
     def get_router_status(self) -> dict[str, Any]:
         since_24h = (utc_now() - timedelta(hours=24)).isoformat()
-        with self._lock:
-            recent_two = self._conn.execute(
+        with self._read_connection() as conn:
+            recent_two = conn.execute(
                 "SELECT * FROM router_snapshots ORDER BY id DESC LIMIT 2"
             ).fetchall()
-            history_rows = self._conn.execute(
+            history_rows = conn.execute(
                 """
                 SELECT timestamp, load_1m, load_5m, mem_total_kb, mem_available_kb,
                        temp_c, wan_up, wan_device, interfaces_json
@@ -2895,7 +3006,7 @@ class WatchdogDB:
                 """,
                 (since_24h,),
             ).fetchall()
-            wg_rows = self._conn.execute(
+            wg_rows = conn.execute(
                 "SELECT * FROM wireguard_peers ORDER BY iface ASC, peer_key ASC"
             ).fetchall()
 
@@ -2997,8 +3108,8 @@ class WatchdogDB:
             prev_max_speeds: dict[str, int] = {}
             latest_id = latest.get("id")
             if latest_id is not None and latest.get("eth_ports"):
-                with self._lock:
-                    prior_eth_rows = self._conn.execute(
+                with self._read_connection() as conn:
+                    prior_eth_rows = conn.execute(
                         """
                         SELECT eth_ports_json
                         FROM router_snapshots
@@ -3039,16 +3150,16 @@ class WatchdogDB:
             eth_ports_out = self._enrich_eth_ports(
                 latest.get("eth_ports", []), prev_max_speeds
             )
-            with self._lock:
-                wired_port_counts = self._get_wired_port_counts_locked()
+            with self._read_connection() as conn:
+                wired_port_counts = self._get_wired_port_counts_locked(conn)
             for ep in eth_ports_out:
                 wcnt = wired_port_counts.get(str(ep.get("name") or ""), 0)
                 ep["wired_device_count"] = wcnt
                 ep["is_switch"] = wcnt > 1
             latest["eth_ports"] = eth_ports_out
         else:
-            with self._lock:
-                wired_port_counts = self._get_wired_port_counts_locked()
+            with self._read_connection() as conn:
+                wired_port_counts = self._get_wired_port_counts_locked(conn)
 
         wired_ports_summary = [
             {
@@ -3586,11 +3697,11 @@ class WatchdogDB:
         return len(cleaned)
 
     def list_wifi_radios(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 "SELECT * FROM wifi_radios ORDER BY iface ASC"
             ).fetchall()
-            count_rows = self._conn.execute(
+            count_rows = conn.execute(
                 "SELECT iface, COUNT(*) AS cnt FROM wifi_clients WHERE iface != '' GROUP BY iface"
             ).fetchall()
         counts = {str(r["iface"]): int(r["cnt"]) for r in count_rows}
@@ -3615,8 +3726,8 @@ class WatchdogDB:
     ) -> list[dict[str, Any]]:
         mac_norm = mac.strip().lower()
         since_iso = (utc_now() - timedelta(hours=max(1, hours))).isoformat()
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT timestamp, iface, band, signal_dbm
                 FROM wifi_signal_history
@@ -3647,9 +3758,9 @@ class WatchdogDB:
         self, *, mac: str | None = None, limit: int = 50
     ) -> list[dict[str, Any]]:
         lim = max(1, min(int(limit), 500))
-        with self._lock:
+        with self._read_connection() as conn:
             if mac:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT r.*, d.custom_name, d.hostname
                     FROM wifi_roaming_events r
@@ -3661,7 +3772,7 @@ class WatchdogDB:
                     (mac.strip().lower(), lim),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT r.*, d.custom_name, d.hostname
                     FROM wifi_roaming_events r
@@ -3894,8 +4005,8 @@ class WatchdogDB:
 
     def get_active_wifi_ifaces(self) -> set[str]:
         """Return lowercased wireless AP interface names currently known in SQLite."""
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT DISTINCT iface FROM wifi_clients WHERE iface != ''
                 UNION
@@ -3981,8 +4092,8 @@ class WatchdogDB:
             return mapped
 
     def get_wifi_clients_for_rules(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM wifi_clients").fetchall()
+        with self._read_connection() as conn:
+            rows = conn.execute("SELECT * FROM wifi_clients").fetchall()
         result: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)
@@ -4030,9 +4141,9 @@ class WatchdogDB:
         if not types:
             return 0
         placeholders = ",".join("?" for _ in types)
-        with self._lock:
+        with self._read_connection() as conn:
             if mac:
-                row = self._conn.execute(
+                row = conn.execute(
                     f"""
                     SELECT COUNT(*) AS cnt FROM wifi_events
                     WHERE event_type IN ({placeholders}) AND mac = ? AND timestamp >= ?
@@ -4040,7 +4151,7 @@ class WatchdogDB:
                     (*types, mac.strip().lower(), since_iso),
                 ).fetchone()
             else:
-                row = self._conn.execute(
+                row = conn.execute(
                     f"""
                     SELECT COUNT(*) AS cnt FROM wifi_events
                     WHERE event_type IN ({placeholders}) AND timestamp >= ?
@@ -4050,8 +4161,8 @@ class WatchdogDB:
             return int(row["cnt"]) if row else 0
 
     def list_wifi_status(self, event_limit: int = 50) -> dict[str, Any]:
-        with self._lock:
-            client_rows = self._conn.execute(
+        with self._read_connection() as conn:
+            client_rows = conn.execute(
                 """
                 SELECT
                     w.*,
@@ -4066,7 +4177,7 @@ class WatchdogDB:
                 ORDER BY w.signal_dbm DESC, w.mac ASC
                 """
             ).fetchall()
-            event_rows = self._conn.execute(
+            event_rows = conn.execute(
                 """
                 SELECT
                     e.*,
@@ -4283,8 +4394,8 @@ class WatchdogDB:
         split_ts = f"{split_day}T00:00:00+00:00"
         since_30d_day = (now_dt - timedelta(days=30)).strftime("%Y-%m-%d")
 
-        with self._lock:
-            rows_24h = self._conn.execute(
+        with self._read_connection() as conn:
+            rows_24h = conn.execute(
                 """
                 SELECT iface, peer_key,
                        COALESCE(SUM(d_rx), 0) AS d_rx,
@@ -4295,7 +4406,7 @@ class WatchdogDB:
                 """,
                 (since_24h,),
             ).fetchall()
-            rows_7d = self._conn.execute(
+            rows_7d = conn.execute(
                 """
                 SELECT iface, peer_key,
                        COALESCE(SUM(d_rx), 0) AS d_rx,
@@ -4306,7 +4417,7 @@ class WatchdogDB:
                 """,
                 (since_7d,),
             ).fetchall()
-            rows_raw_recent = self._conn.execute(
+            rows_raw_recent = conn.execute(
                 """
                 SELECT iface, peer_key,
                        COALESCE(SUM(d_rx), 0) AS d_rx,
@@ -4317,7 +4428,7 @@ class WatchdogDB:
                 """,
                 (split_ts,),
             ).fetchall()
-            rows_daily_recent = self._conn.execute(
+            rows_daily_recent = conn.execute(
                 """
                 SELECT iface, peer_key,
                        COALESCE(SUM(d_rx), 0) AS d_rx,
@@ -4328,7 +4439,7 @@ class WatchdogDB:
                 """,
                 (split_day,),
             ).fetchall()
-            rows_daily_older = self._conn.execute(
+            rows_daily_older = conn.execute(
                 """
                 SELECT iface, peer_key,
                        COALESCE(SUM(d_rx), 0) AS d_rx,
@@ -4413,14 +4524,14 @@ class WatchdogDB:
 
         totals_by_key = self.get_wireguard_peer_totals(now=now_dt)
 
-        with self._lock:
-            active_rows = self._conn.execute(
+        with self._read_connection() as conn:
+            active_rows = conn.execute(
                 "SELECT * FROM wireguard_peers ORDER BY iface ASC, peer_key ASC"
             ).fetchall()
 
             series_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
             if range_key == "24h":
-                s_rows = self._conn.execute(
+                s_rows = conn.execute(
                     """
                     SELECT iface, peer_key,
                            substr(timestamp, 1, 13) || ':00:00+00:00' AS bucket,
@@ -4446,7 +4557,7 @@ class WatchdogDB:
                         }
                     )
             elif range_key == "7d":
-                s_rows = self._conn.execute(
+                s_rows = conn.execute(
                     """
                     SELECT iface, peer_key,
                            substr(timestamp, 1, 10) AS bucket,
@@ -4472,7 +4583,7 @@ class WatchdogDB:
                         }
                     )
             else:
-                daily_rows = self._conn.execute(
+                daily_rows = conn.execute(
                     """
                     SELECT iface, peer_key, day AS bucket,
                            d_rx, d_tx, reset_count AS resets
@@ -4482,7 +4593,7 @@ class WatchdogDB:
                     """,
                     (since_30d_day,),
                 ).fetchall()
-                raw_recent_rows = self._conn.execute(
+                raw_recent_rows = conn.execute(
                     """
                     SELECT iface, peer_key,
                            substr(timestamp, 1, 10) AS bucket,
@@ -4588,8 +4699,8 @@ class WatchdogDB:
 
     def get_wan_probe_summary(self, hours: int = 24) -> dict[str, Any]:
         since_iso = (utc_now() - timedelta(hours=hours)).isoformat()
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT * FROM wan_probes
                 WHERE timestamp >= ?
@@ -4749,8 +4860,8 @@ class WatchdogDB:
             return self._hydrate_wan_outage(row) if row else None
 
     def get_open_wan_outage(self) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 "SELECT * FROM wan_outages WHERE ended_at IS NULL ORDER BY id DESC LIMIT 1"
             ).fetchone()
             return self._hydrate_wan_outage(row) if row else None
@@ -4758,9 +4869,9 @@ class WatchdogDB:
     def get_latest_failed_wan_probe_timestamp(
         self, *, since_iso: str | None = None
     ) -> str | None:
-        with self._lock:
+        with self._read_connection() as conn:
             if since_iso:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT MAX(timestamp) AS ts FROM wan_probes
                     WHERE success = 0 AND timestamp >= ?
@@ -4768,7 +4879,7 @@ class WatchdogDB:
                     (since_iso,),
                 ).fetchone()
             else:
-                row = self._conn.execute(
+                row = conn.execute(
                     "SELECT MAX(timestamp) AS ts FROM wan_probes WHERE success = 0"
                 ).fetchone()
             return str(row["ts"]) if row and row["ts"] else None
@@ -4777,8 +4888,8 @@ class WatchdogDB:
         self, *, since_iso: str, cluster_gap_seconds: float = 5.0
     ) -> int:
         """Count distinct failed probe sweeps since ``since_iso`` by timestamp clusters."""
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT timestamp FROM wan_probes
                 WHERE success = 0 AND timestamp >= ?
@@ -4798,8 +4909,8 @@ class WatchdogDB:
         return sweeps
 
     def list_wan_outages(self, limit: int = 20) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 """
                 SELECT * FROM wan_outages
                 ORDER BY (ended_at IS NULL) DESC, started_at DESC, id DESC
@@ -4813,8 +4924,8 @@ class WatchdogDB:
         self, hours: int = 24, limit: int = 20
     ) -> dict[str, Any]:
         since_iso = (utc_now() - timedelta(hours=hours)).isoformat()
-        with self._lock:
-            count_row = self._conn.execute(
+        with self._read_connection() as conn:
+            count_row = conn.execute(
                 """
                 SELECT COUNT(*) AS cnt
                 FROM wan_outages
@@ -4822,7 +4933,7 @@ class WatchdogDB:
                 """,
                 (since_iso, since_iso),
             ).fetchone()
-            rows = self._conn.execute(
+            rows = conn.execute(
                 """
                 SELECT * FROM wan_outages
                 ORDER BY (ended_at IS NULL) DESC, started_at DESC, id DESC
@@ -4840,8 +4951,8 @@ class WatchdogDB:
             k: (dict(v) if isinstance(v, dict) else v)
             for k, v in DEFAULT_APP_SETTINGS.items()
         }
-        with self._lock:
-            rows = self._conn.execute("SELECT key, value_json FROM app_settings").fetchall()
+        with self._read_connection() as conn:
+            rows = conn.execute("SELECT key, value_json FROM app_settings").fetchall()
         for r in rows:
             key = str(r["key"])
             if key not in DEFAULT_APP_SETTINGS:
@@ -4948,15 +5059,15 @@ class WatchdogDB:
             return cur.rowcount > 0
 
     def list_push_subscriptions(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_connection() as conn:
+            rows = conn.execute(
                 "SELECT * FROM push_subscriptions ORDER BY id DESC"
             ).fetchall()
         return [dict(r) for r in rows]
 
     def count_push_subscriptions(self) -> int:
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_connection() as conn:
+            row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM push_subscriptions"
             ).fetchone()
         return int(row["cnt"]) if row else 0
