@@ -19,7 +19,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WATCHDOG_SYSLOG_HOST=0.0.0.0 \
     WATCHDOG_SYSLOG_PORT=5514 \
     WATCHDOG_INGEST_HOST=0.0.0.0 \
-    WATCHDOG_INGEST_PORT=8081
+    WATCHDOG_INGEST_PORT=8081 \
+    WATCHDOG_INGEST_TLS_PORT=8443
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.12 /uv /usr/local/bin/uv
 COPY backend/pyproject.toml backend/uv.lock /app/backend/
@@ -38,7 +39,7 @@ RUN groupadd -g 1000 watchdog \
 
 VOLUME ["/app/data"]
 
-EXPOSE 8080/tcp 8081/tcp 5514/udp
+EXPOSE 8080/tcp 8081/tcp 8443/tcp 5514/udp
 
 USER 1000:1000
 WORKDIR /app/backend

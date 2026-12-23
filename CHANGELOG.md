@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**New**
+
+- Watchdog now also accepts router uploads over HTTPS, on port `8443`. **The router does not use this port yet:** the script and the steps for it come in a later release, and until then nothing changes on the router. On first start, Watchdog creates `ingest-tls.key` and `ingest-tls.crt` in the data folder. If port `8443` is already in use, the start script prints a warning and starts without it. Set `WATCHDOG_INGEST_TLS_PORT` to use another port, or `0` to turn it off. See [Encrypted upload port](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/configuration.md#encrypted-upload-port).
+
 **Changed**
 
 - Router uploads with a wrong token or from an address that is not allowed are now refused before their data is read. Uploads that are too large (4 MB for leases and logs, 1 MB for router status) or take longer than 30 seconds are stopped. The router script needs no change.

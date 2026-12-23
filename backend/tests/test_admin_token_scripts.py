@@ -84,6 +84,8 @@ if args[0] == "create":
                 "WATCHDOG_DATA_DIR": str(self.data),
                 "WATCHDOG_INGEST_TOKEN": "test-ingest-token",
                 "WATCHDOG_ALLOWED_INGEST_IPS": "192.168.1.1",
+                # The script tests whether this port is free on the real host.
+                "WATCHDOG_INGEST_TLS_PORT": "0",
                 **env,
             },
             capture_output=True,

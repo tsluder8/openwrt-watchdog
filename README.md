@@ -117,6 +117,7 @@ Also included: WireGuard transfer history for 24 hours, 7 days, and 30 days, WAN
 |---|---|---|---|
 | `8080/tcp` | This computer only | Cross-site request checks, optional admin token | Dashboard and API |
 | `8081/tcp` | Local network | Token, plus an IP allowlist if set | Router leases and status |
+| `8443/tcp` | Local network | HTTPS, and the same as `8081` | Encrypted uploads. [Not used by the router yet.](./docs/configuration.md#encrypted-upload-port) |
 | `5514/udp` | Local network | IP allowlist if set, rate limit | Router DNS and Wi-Fi logs |
 
 ### What leaves your network
