@@ -40,7 +40,7 @@ const UPDATING_STATUSES = new Set([
   "waiting",
 ]);
 
-function formatAge(iso: string | null, nowMs: number): string {
+export function formatAge(iso: string | null, nowMs: number): string {
   const then = iso ? Date.parse(iso) : NaN;
   if (!Number.isFinite(then)) return "";
   const s = Math.max(0, Math.floor((nowMs - then) / 1000));

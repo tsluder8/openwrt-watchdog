@@ -348,7 +348,7 @@
       <text x="451" y="12.5" text-anchor="middle" class="mono table-chip" fill="#c9d1d9">app_settings</text>
     </g>
 
-    <text x="426" y="810" class="sans body">20 tables · 14d raw / 90d WG rollup retention · Safe <tspan class="mono" fill="#56d364">sqlite3 -readonly</tspan> inspection</text>
+    <text x="426" y="810" class="sans body">21 tables · 14d raw / 90d WG rollup retention · Safe <tspan class="mono" fill="#56d364">sqlite3 -readonly</tspan> inspection</text>
   </g>
 
   <!-- ==================== COLUMN 3: OPERATOR UI & AI-AGENT WORKFLOW ==================== -->

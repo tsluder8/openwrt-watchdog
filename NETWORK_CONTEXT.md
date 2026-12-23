@@ -23,6 +23,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/doh.py` — Validates the `https-dns-proxy` listener map, names DoH upstreams (`127.0.0.1#5053` → `Cloudflare`, `doh`), and classifies recent forwarded queries for `dns_encryption`.
 - `backend/app/domain_heuristics.py` — Pure, zero-dependency benign cloud/CDN/streaming/OS/ad-tech parent suffix tables, local/reverse-DNS filters (`.lan`, `.local`, `.arpa`), token-level DGA/entropy inspection, DNS tunneling label-encoding checks, and parent-domain burst deduplication helpers.
 - `backend/app/wan_probe.py` — Zero-router-load ThinkPad-side TCP connect WAN latency/reachability probe and `WanOutageTracker` discrete outage episode state machine (no raw ICMP sockets; compatible with rootless Podman `--cap-drop=ALL`).
+- `backend/app/service_checks.py` — Opt-in, display-only HTTPS reachability checks for popular services (`WATCHDOG_ENABLE_SERVICE_CHECKS`), with their own table, loop, and sleep/resume handling. Connects only to validated public addresses.
 - `backend/app/rules.py` — 13 deterministic anomaly & health detection rules + `app_settings` threshold loading + mute/allowlist checks + global/per-category/per-rule webhook notification levels (`none`, `urgent`, `all`) + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`) + opt-in native Web Push dispatch.
 - `backend/app/webpush.py` — Native Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID ES256) keypair persistence (`data/.vapid_keys.json`, mode `0600`), alert `tag` deduplication, push notification severity filtering (`push_notify_level`), and automatic HTTP `404`/`410` subscription cleanup.
 - `backend/app/explain.py` — Generates Markdown investigation prompts & `openwrt-explain://` URIs (alerts, devices, logs, filtered slices).
@@ -247,6 +248,24 @@ Discrete WAN outage episodes derived on the host from consecutive failed `wan_pr
 | `duration_s` | INTEGER | Outage duration in whole seconds once closed (`NULL` while ongoing) |
 | `targets_down` | TEXT | Comma-separated sorted list of failing `host:port` targets (hydrated to a string list in `/api/router/status`) |
 
+### `service_checks`
+Host-side HTTPS checks from `backend/app/service_checks.py`, written only while `WATCHDOG_ENABLE_SERVICE_CHECKS=1` (pruned by `WATCHDOG_RETENTION_DAYS`). `/api/router/status` and the MCP `router_status` tool then include a 24h `service_checks` summary for the services configured now; the field is absent when disabled. These rows are display only: no anomaly rule, health score, WAN probe, or outage uses them. Sweeps interrupted by host sleep are not stored.
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment ID |
+| `timestamp` | TEXT | ISO-8601 UTC start of the check |
+| `name` / `hostname` | TEXT | Configured display name and the hostname checked on port `443`. Summaries group by `hostname` |
+| `success` | INTEGER | `1` for any HTTP status below `500` (including redirects, `403`, `405`, and `429`), else `0` |
+| `step` | TEXT | Step that failed: `dns`, `connect`, `tls`, or `http`; empty on success |
+| `reason` | TEXT | `dns`: `no_address` (NXDOMAIN or no records), `null_address` (`0.0.0.0` / `::`), `non_public_address`, `timeout`, `resolver_error` (e.g. SERVFAIL). `connect`: `timeout`, `refused`, `unreachable`, `error`. `tls`: `certificate`, `timeout`, `error`. `http`: `server_error` (5xx), `timeout`, `closed`, `invalid_response` |
+| `status_code` | INTEGER | HTTP status (nullable) |
+| `response_ms` | REAL | DNS + connect + TLS + first response in milliseconds (nullable). Not comparable with `wan_probes.latency_ms` |
+| `error` | TEXT | Extra detail, such as the resolver message |
+
+- **Own DNS lookups:** the checked hostnames (by default `www.netflix.com`, `www.youtube.com`, `www.facebook.com`, `www.instagram.com`) appear in `dns_queries` as regular `A`/`AAAA` lookups from the Watchdog host. They are not evidence that someone used the service. The DNS rules evaluate them like any other query, so three or more services answered with `NXDOMAIN` can raise `nxdomain_burst` for that host.
+- **"Possibly blocked" is a guess:** the first three `dns` reasons match how ad blockers answer, but the resolver cannot tell a block from a missing name. Check `dns_queries` for `rcode = 'BLOCKED'` on that hostname to confirm.
+- **Failures during a WAN outage:** compare `timestamp` with `wan_outages` before blaming a service.
+
 ### `app_settings`
 Runtime-configurable rule thresholds, alert hygiene controls, webhook overrides, notification granularity, and internal lifecycle metadata (`installed_at`, persisted on first DB init or inferred from earliest `devices.first_seen` / `dns_queries.timestamp` when upgrading an existing DB) managed via the Settings UI (`GET`/`PATCH /api/settings`).
 | Column | Type | Description |
@@ -395,6 +414,14 @@ SELECT timestamp, target, error
 FROM wan_probes
 WHERE success = 0
 ORDER BY timestamp DESC LIMIT 20;
+
+-- Popular services: checks, successes, and failing step (last 24h)
+SELECT hostname, step, reason, COUNT(*) AS checks,
+       ROUND(AVG(response_ms)) AS avg_response_ms, MAX(timestamp) AS latest
+FROM service_checks
+WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
+GROUP BY hostname, step, reason
+ORDER BY hostname, checks DESC;
 
 -- Discrete WAN outage episodes (recent & ongoing)
 SELECT id, started_at, COALESCE(ended_at, 'ONGOING') AS ended_at,

@@ -17,6 +17,7 @@ import {
   formatRateBps,
   formatUptimeBrief,
 } from "../lib/topology";
+import { PopularServicesPanel } from "./PopularServicesPanel";
 
 interface Props {
   overview: Overview | null;
@@ -671,6 +672,10 @@ export function NetworkOverviewPanel({
           </div>
         </section>
       </div>
+
+      {routerStatus?.service_checks && (
+        <PopularServicesPanel summary={routerStatus.service_checks} />
+      )}
 
       {/* Row 2: Router Hardware Vitals + Physical Ethernet Ports */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

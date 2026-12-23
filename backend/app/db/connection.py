@@ -36,6 +36,9 @@ class ConnectionMixin:
         # ``host:port`` WAN probe targets in use; summaries skip retired ones. Empty
         # means unknown (probing disabled), which includes every stored target.
         self.active_wan_probe_targets: tuple[str, ...] = ()
+        # ``(name, hostname)`` service checks in use; empty means disabled.
+        self.active_service_checks: tuple[tuple[str, str], ...] = ()
+        self.service_check_interval_seconds: int = 300
         self._lock = threading.RLock()
         self._read_conns_lock = threading.Lock()
         self._read_local = threading.local()

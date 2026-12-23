@@ -134,6 +134,9 @@ class MaintenanceMixin:
                 "DELETE FROM wan_probes WHERE timestamp < ?", (cutoff,)
             ).rowcount
             extra_deleted += self._conn.execute(
+                "DELETE FROM service_checks WHERE timestamp < ?", (cutoff,)
+            ).rowcount
+            extra_deleted += self._conn.execute(
                 "DELETE FROM wan_outages WHERE ended_at IS NOT NULL AND ended_at < ?",
                 (cutoff,),
             ).rowcount
