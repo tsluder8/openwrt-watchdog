@@ -18,7 +18,7 @@ describe("extractInitialAssetsFromHtml", () => {
       <html>
         <head>
           <link rel="manifest" href="/manifest.webmanifest" />
-          <link rel="icon" href="/icons/watchdog.svg" type="image/svg+xml" />
+          <link rel="icon" href="/icons/watchdog-192.png" type="image/png" />
           <script type="module" crossorigin src="/assets/index-abc123.js?v=1"></script>
           <link rel="modulepreload" href="/assets/vendor-def456.js" />
           <link crossorigin href="/assets/index-xyz789.css" rel="stylesheet" />

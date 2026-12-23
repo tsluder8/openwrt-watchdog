@@ -45,9 +45,7 @@ export function AdminLoginScreen({ notice, onAuthenticated }: Props) {
     <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)] flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-[var(--card)] border border-[var(--border)] rounded-xl p-6 space-y-5 shadow-2xl">
         <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-[var(--bg)] border border-[var(--border)] flex items-center justify-center shrink-0 text-[var(--primary)] font-bold text-xs">
-            OW
-          </div>
+          <img src="/icons/watchdog-192.png" alt="" className="w-10 h-10 shrink-0" />
           <div className="min-w-0">
             <h1 className="text-sm font-semibold tracking-tight">
               OpenWrt Watchdog
