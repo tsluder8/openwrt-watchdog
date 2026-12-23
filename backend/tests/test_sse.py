@@ -640,12 +640,12 @@ def test_dedicated_ingest_subapp_and_wan_probe_share_sse_hub(tmp_path: Path) -> 
         # WAN probe sweep -> telemetry event (+ alert on consecutive all-target failures)
         tracker = WanOutageTracker(db, probe_interval_seconds=60)
         fail_sweep_1 = [
-            {"timestamp": "2026-12-22T20:00:00+00:00", "target": "1.1.1.1:53", "success": False, "latency_ms": None, "error": "timeout"},
-            {"timestamp": "2026-12-22T20:00:00+00:00", "target": "9.9.9.9:53", "success": False, "latency_ms": None, "error": "timeout"},
+            {"timestamp": "2026-12-22T20:00:00+00:00", "target": "104.16.132.229:443", "success": False, "latency_ms": None, "error": "timeout"},
+            {"timestamp": "2026-12-22T20:00:00+00:00", "target": "151.101.1.69:443", "success": False, "latency_ms": None, "error": "timeout"},
         ]
         fail_sweep_2 = [
-            {"timestamp": "2026-12-22T20:01:00+00:00", "target": "1.1.1.1:53", "success": False, "latency_ms": None, "error": "timeout"},
-            {"timestamp": "2026-12-22T20:01:00+00:00", "target": "9.9.9.9:53", "success": False, "latency_ms": None, "error": "timeout"},
+            {"timestamp": "2026-12-22T20:01:00+00:00", "target": "104.16.132.229:443", "success": False, "latency_ms": None, "error": "timeout"},
+            {"timestamp": "2026-12-22T20:01:00+00:00", "target": "151.101.1.69:443", "success": False, "latency_ms": None, "error": "timeout"},
         ]
 
         process_wan_probe_sweep(db, tracker, fail_sweep_1, sse_hub=hub, read_cache=cache)

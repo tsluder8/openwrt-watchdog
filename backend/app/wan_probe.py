@@ -12,13 +12,17 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from app.config import DEFAULT_WAN_PROBE_TARGETS as _DEFAULT_TARGETS
+
 if TYPE_CHECKING:
     from app.db import WatchdogDB
 
-DEFAULT_WAN_PROBE_TARGETS: tuple[tuple[str, int], ...] = (
-    ("1.1.1.1", 53),
-    ("9.9.9.9", 53),
+DEFAULT_WAN_PROBE_TARGETS: tuple[tuple[str, int], ...] = tuple(
+    (host, int(port))
+    for host, port in (target.rsplit(":", 1) for target in _DEFAULT_TARGETS)
 )
+# Ports a DNS-enforcing router typically redirects to itself or rejects.
+DNS_PROBE_PORTS = frozenset({53, 853})
 
 SLEEP_RESUME_JUMP_THRESHOLD_S: float = 30.0
 SLEEP_RESUME_GRACE_SECONDS: float = 15.0

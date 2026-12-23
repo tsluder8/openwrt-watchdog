@@ -275,28 +275,28 @@ def run_simulation(db: WatchdogDB) -> dict[str, Any]:
         [
             {
                 "timestamp": ts_prev,
-                "target": "1.1.1.1:53",
+                "target": "104.16.132.229:443",
                 "success": True,
                 "latency_ms": 11.4,
                 "error": "",
             },
             {
                 "timestamp": ts_prev,
-                "target": "9.9.9.9:53",
+                "target": "151.101.1.69:443",
                 "success": True,
                 "latency_ms": 16.8,
                 "error": "",
             },
             {
                 "timestamp": ts,
-                "target": "1.1.1.1:53",
+                "target": "104.16.132.229:443",
                 "success": True,
                 "latency_ms": 12.1,
                 "error": "",
             },
             {
                 "timestamp": ts,
-                "target": "9.9.9.9:53",
+                "target": "151.101.1.69:443",
                 "success": True,
                 "latency_ms": 15.9,
                 "error": "",

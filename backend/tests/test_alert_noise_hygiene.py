@@ -201,8 +201,8 @@ def test_learning_mode_suppresses_onboarding_noise_while_keeping_critical_rules_
                 db,
                 tracker,
                 [
-                    {"timestamp": sweep_ts, "target": "1.1.1.1:53", "success": False, "latency_ms": None, "error": "timeout"},
-                    {"timestamp": sweep_ts, "target": "9.9.9.9:53", "success": False, "latency_ms": None, "error": "timeout"},
+                    {"timestamp": sweep_ts, "target": "104.16.132.229:443", "success": False, "latency_ms": None, "error": "timeout"},
+                    {"timestamp": sweep_ts, "target": "151.101.1.69:443", "success": False, "latency_ms": None, "error": "timeout"},
                 ],
             )
         #    3e. router_high_temp & router_high_memory (2 sustained samples)

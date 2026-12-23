@@ -180,7 +180,8 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "name": "dns_analytics",
         "description": (
             "Get global DNS analytics over 1h, 24h, or 7d: top queried domains, "
-            "blocked domains, NXDOMAIN hotspots, top talkers, query types, tags, and upstreams."
+            "blocked domains, NXDOMAIN hotspots, top talkers, query types, tags, and upstreams "
+            "(raw address, plus DoH provider and transport when known)."
         ),
         "inputSchema": {
             "type": "object",
@@ -268,7 +269,7 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
         "name": "router_status",
         "description": (
             "Get passive OpenWrt router health status: latest CPU/RAM/temp/WAN/interfaces, "
-            "optional 24h history, WireGuard peer status, WAN probes/outages, and release status."
+            "optional 24h history, WireGuard peer status, WAN probes/outages, encrypted-DNS state, and release status."
         ),
         "inputSchema": {
             "type": "object",

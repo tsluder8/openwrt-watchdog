@@ -4,6 +4,14 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+# Anycast HTTPS endpoints on two independent CDN networks (Cloudflare, Fastly).
+# Never use port 53/853 or public DNS resolver IPs: a router that enforces its own
+# DNS answers or rejects those itself, which hides real latency and WAN outages.
+DEFAULT_WAN_PROBE_TARGETS: tuple[str, ...] = (
+    "104.16.132.229:443",
+    "151.101.1.69:443",
+)
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -32,7 +40,7 @@ class Settings:
     allow_private_webhooks: bool = False
     enable_wan_probe: bool = False
     wan_probe_interval_seconds: int = 60
-    wan_probe_targets: tuple[str, ...] = ("1.1.1.1:53", "9.9.9.9:53")
+    wan_probe_targets: tuple[str, ...] = DEFAULT_WAN_PROBE_TARGETS
     syslog_tz: str = ""
     enable_release_check: bool = False
     release_check_cache_ttl_seconds: int = 24 * 3600
@@ -88,12 +96,10 @@ class Settings:
         allow_private_webhooks = os.environ.get(
             "WATCHDOG_ALLOW_PRIVATE_WEBHOOKS", "0"
         ).strip().lower() in ("1", "true", "yes", "on")
-        raw_probe_targets = os.environ.get(
-            "WATCHDOG_WAN_PROBE_TARGETS", "1.1.1.1:53,9.9.9.9:53"
-        )
+        raw_probe_targets = os.environ.get("WATCHDOG_WAN_PROBE_TARGETS", "")
         wan_probe_targets = tuple(
             item.strip() for item in raw_probe_targets.split(",") if item.strip()
-        ) or ("1.1.1.1:53", "9.9.9.9:53")
+        ) or DEFAULT_WAN_PROBE_TARGETS
         wan_probe_interval = max(
             10, int(os.environ.get("WATCHDOG_WAN_PROBE_INTERVAL_SECONDS", "60"))
         )

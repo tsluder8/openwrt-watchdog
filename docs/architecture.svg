@@ -191,7 +191,7 @@
     <text x="444" y="207" class="sans body-bright">Bearer LAN API (:8081) + IP-allowlisted UDP syslog (:5514)</text>
     <text x="444" y="225" class="sans body">Correlates dnsmasq, hostapd, DHCP, Eth links, FDB switches, Wi-Fi &amp; WG history</text>
     <text x="444" y="243" class="sans body">Offline IEEE OUI · Private-MAC · WAN exposure (Public / CGNAT / Double-NAT)</text>
-    <text x="444" y="261" class="sans body">Host TCP WAN probes (1.1.1.1:53, 9.9.9.9:53) + discrete outage episode tracker</text>
+    <text x="444" y="261" class="sans body">Host TCP WAN probes (104.16.132.229:443, 151.101.1.69:443) + discrete outage episode tracker</text>
 
     <!-- Stage 2: Quiet-by-Default Signal Engine (13 Rules) -->
     <rect x="426" y="294" width="488" height="142" rx="10" fill="#121721" stroke="#263042" stroke-width="1.2" />

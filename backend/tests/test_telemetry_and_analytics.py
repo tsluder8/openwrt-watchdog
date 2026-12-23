@@ -1323,26 +1323,26 @@ def test_pruning_removes_old_telemetry_wifi_events_and_wan_probes(
 
         db.insert_wan_probes(
             [
-                {"timestamp": old_ts, "target": "1.1.1.1:53", "success": True, "latency_ms": 10.0, "error": ""},
-                {"timestamp": recent_ts, "target": "1.1.1.1:53", "success": True, "latency_ms": 12.0, "error": ""},
+                {"timestamp": old_ts, "target": "104.16.132.229:443", "success": True, "latency_ms": 10.0, "error": ""},
+                {"timestamp": recent_ts, "target": "104.16.132.229:443", "success": True, "latency_ms": 12.0, "error": ""},
             ]
         )
 
         old_outage = db.open_wan_outage(
             started_at=(utc_now() - timedelta(days=20, minutes=5)).isoformat(),
-            targets_down=["1.1.1.1:53", "9.9.9.9:53"],
+            targets_down=["104.16.132.229:443", "151.101.1.69:443"],
         )
         db.close_wan_outage(old_outage["id"], ended_at=old_ts)
 
         recent_outage = db.open_wan_outage(
             started_at=(utc_now() - timedelta(days=1, minutes=3)).isoformat(),
-            targets_down=["1.1.1.1:53", "9.9.9.9:53"],
+            targets_down=["104.16.132.229:443", "151.101.1.69:443"],
         )
         db.close_wan_outage(recent_outage["id"], ended_at=recent_ts)
 
         open_outage = db.open_wan_outage(
             started_at=old_ts,
-            targets_down=["1.1.1.1:53", "9.9.9.9:53"],
+            targets_down=["104.16.132.229:443", "151.101.1.69:443"],
         )
 
         db.prune_old_records(14)
@@ -1374,14 +1374,14 @@ def test_wan_outage_lifecycle_and_router_status_payload(tmp_path: Path) -> None:
             return [
                 {
                     "timestamp": ts,
-                    "target": "1.1.1.1:53",
+                    "target": "104.16.132.229:443",
                     "success": s1,
                     "latency_ms": 11.0 if s1 else None,
                     "error": "" if s1 else "timeout",
                 },
                 {
                     "timestamp": ts,
-                    "target": "9.9.9.9:53",
+                    "target": "151.101.1.69:443",
                     "success": s2,
                     "latency_ms": 14.0 if s2 else None,
                     "error": "" if s2 else "timeout",
@@ -1392,7 +1392,7 @@ def test_wan_outage_lifecycle_and_router_status_payload(tmp_path: Path) -> None:
         old_start = (now - timedelta(hours=36)).isoformat()
         old_end = (now - timedelta(hours=35, minutes=57)).isoformat()
         old_row = db.open_wan_outage(
-            started_at=old_start, targets_down=["1.1.1.1:53", "9.9.9.9:53"]
+            started_at=old_start, targets_down=["104.16.132.229:443", "151.101.1.69:443"]
         )
         db.close_wan_outage(old_row["id"], ended_at=old_end)
 
@@ -1406,7 +1406,7 @@ def test_wan_outage_lifecycle_and_router_status_payload(tmp_path: Path) -> None:
         assert opened is not None
         assert opened["ended_at"] is None
         assert opened["duration_s"] is None
-        assert opened["targets_down"] == ["1.1.1.1:53", "9.9.9.9:53"]
+        assert opened["targets_down"] == ["104.16.132.229:443", "151.101.1.69:443"]
 
         still_open = tracker.process_sweep(_sweep(-420, False, False))
         assert still_open is not None
@@ -1436,7 +1436,7 @@ def test_wan_outage_lifecycle_and_router_status_payload(tmp_path: Path) -> None:
         assert outages[0]["id"] == ongoing["id"]
         assert outages[0]["ended_at"] is None
         assert outages[0]["duration_s"] is None
-        assert outages[0]["targets_down"] == ["1.1.1.1:53", "9.9.9.9:53"]
+        assert outages[0]["targets_down"] == ["104.16.132.229:443", "151.101.1.69:443"]
         assert outages[1]["id"] == closed["id"]
         assert outages[1]["duration_s"] == 120
         assert outages[2]["id"] == old_row["id"]

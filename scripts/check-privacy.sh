@@ -82,6 +82,8 @@ ALLOWED_PUBLIC_IPS = {
     "9.9.9.9",
     "8.8.8.8",
     "8.8.4.4",
+    "104.16.132.229",  # default WAN probe target (Cloudflare CDN anycast)
+    "151.101.1.69",    # default WAN probe target (Fastly anycast)
     "93.184.216.34",  # example.com
 }
 ALLOWED_PUBLIC_NETS = [

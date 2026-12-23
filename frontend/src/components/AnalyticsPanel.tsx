@@ -1,4 +1,5 @@
 import type { AnalyticsPayload } from "../api";
+import { upstreamLabel } from "../lib/dnsUpstream";
 
 interface Props {
   analytics: AnalyticsPayload | null;
@@ -336,7 +337,13 @@ export function AnalyticsPanel({
               {upstreams.map((u) => (
                 <div key={u.upstream} className="space-y-1">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="mono font-medium truncate">{u.upstream}</span>
+                    <span className="mono font-medium truncate" title={u.upstream}>
+                      {upstreamLabel(
+                        u.upstream,
+                        u.upstream_provider,
+                        u.upstream_transport
+                      )}
+                    </span>
                     <div className="flex items-center gap-2 shrink-0">
                       {u.avg_latency_ms != null && (
                         <span className="px-1.5 py-0.5 rounded bg-[var(--bg)] border border-[var(--border)] mono text-[11px] text-[var(--success)]">

@@ -230,14 +230,14 @@ def test_mcp_protocol_methods_and_all_eight_readonly_tools(tmp_path: Path) -> No
             [
                 {
                     "timestamp": "2026-12-22T10:00:00+00:00",
-                    "target": "1.1.1.1:53",
+                    "target": "104.16.132.229:443",
                     "success": True,
                     "latency_ms": 11.4,
                     "error": "",
                 },
                 {
                     "timestamp": "2026-12-22T10:00:00+00:00",
-                    "target": "9.9.9.9:53",
+                    "target": "151.101.1.69:443",
                     "success": False,
                     "latency_ms": None,
                     "error": "timeout",
@@ -246,7 +246,7 @@ def test_mcp_protocol_methods_and_all_eight_readonly_tools(tmp_path: Path) -> No
         )
         outage = db.open_wan_outage(
             started_at="2026-12-22T09:50:00+00:00",
-            targets_down=["1.1.1.1:53", "9.9.9.9:53"],
+            targets_down=["104.16.132.229:443", "151.101.1.69:443"],
         )
         db.close_wan_outage(outage["id"], ended_at="2026-12-22T09:53:00+00:00")
 

@@ -8,6 +8,7 @@ import type {
   WifiStatusPayload,
 } from "../api";
 import { adblockBadge } from "../lib/adblockStatus";
+import { dnsEncryptionBadge } from "../lib/dnsUpstream";
 import {
   computeWanThroughputSummary,
   formatBytesCompact,
@@ -397,6 +398,7 @@ export function NetworkOverviewPanel({
 }: Props) {
   const latest = routerStatus?.latest ?? null;
   const adblock = adblockBadge(routerStatus);
+  const encryption = dnsEncryptionBadge(routerStatus);
   const history = routerStatus?.history_24h ?? [];
   const wanSummary = useMemo(
     () => computeWanThroughputSummary(routerStatus),
@@ -1031,6 +1033,30 @@ export function NetworkOverviewPanel({
                 )}
                 {adblock.reason && (
                   <p className="text-[11px] text-[var(--muted)]">{adblock.reason}</p>
+                )}
+              </div>
+            )}
+
+            {encryption && (
+              <div
+                title={encryption.hint}
+                className="rounded-lg bg-[var(--bg)] border border-[var(--border)] p-3 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-[var(--muted)]">Upstream DNS</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[11px] font-medium border shrink-0 ${encryption.cls}`}
+                  >
+                    {encryption.label}
+                  </span>
+                </div>
+                {encryption.providers && (
+                  <p className="text-[11px] text-[var(--muted)]">
+                    {encryption.providers} (DoH)
+                  </p>
+                )}
+                {encryption.reason && (
+                  <p className="text-[11px] text-[var(--muted)]">{encryption.reason}</p>
                 )}
               </div>
             )}

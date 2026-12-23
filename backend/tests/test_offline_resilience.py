@@ -329,14 +329,14 @@ def _wan_sweep(ts: datetime, ok: bool) -> list[dict[str, Any]]:
     return [
         {
             "timestamp": iso,
-            "target": "1.1.1.1:53",
+            "target": "104.16.132.229:443",
             "success": ok,
             "latency_ms": 10.5 if ok else None,
             "error": "" if ok else "timeout",
         },
         {
             "timestamp": iso,
-            "target": "9.9.9.9:53",
+            "target": "151.101.1.69:443",
             "success": ok,
             "latency_ms": 15.2 if ok else None,
             "error": "" if ok else "timeout",
@@ -499,4 +499,4 @@ def test_wan_probe_lifespan_loop_tracks_outage_in_router_status(
         assert status["wan_outages_24h_count"] == 1
         assert len(status["wan_outages"]) == 1
         assert status["wan_outages"][0]["ended_at"] is None
-        assert status["wan_outages"][0]["targets_down"] == ["1.1.1.1:53", "9.9.9.9:53"]
+        assert status["wan_outages"][0]["targets_down"] == ["104.16.132.229:443", "151.101.1.69:443"]
