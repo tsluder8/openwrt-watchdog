@@ -338,12 +338,27 @@ The dashboard's composite Network Health Score (`0â€“100`; `>= 85` Healthy, `60â
 
 ---
 
-## 5. Read-Only Investigation Queries
+## 5. Investigating Filtered & Encrypted DNS
+
+These apply when the router runs `adblock-fast` and/or `https-dns-proxy`. Check the latest `router_snapshots.adblock_json` and `doh_listeners_json` first; an empty value means not installed or not reported.
+
+- **A site or app is broken:** look for `rcode = 'BLOCKED'` rows from that client around the failure, including third-party domains the page needs. If one looks responsible, recommend `service adblock-fast allow <domain>` on the router for the user to run. That does not lift a domain blocked by hand in the `dnsmasq` config (`address=/<domain>/`); it must be removed there.
+- **Blocked lookups are normal:** ads and telemetry are retried often, so many `BLOCKED` rows are not by themselves a sign of compromise. Judge the domain, the client, and any related alert. `new_domain_burst`, `query_spike`, and `doh_canary` look at queries whether or not they were then blocked, so check the outcome before treating one as contact with the domain.
+- **`LOCAL_NXDOMAIN` is not a block:** it is an unknown LAN name or private reverse lookup.
+- **Loopback upstreams such as `127.0.0.1#5053`:** a listener in `doh_listeners_json` is the router's own encrypted DNS proxy, not a suspicious service. Rows forwarded straight to a public IP (e.g. `1.1.1.1`) went out unencrypted, and may simply predate a switch to DoH.
+- **DNS failures with a healthy WAN:** default WAN probes test TCP to CDN addresses, not DNS. `SERVFAIL` or unanswered forwards while probes succeed point to the DNS proxy or its provider; compare upstreams below.
+- **Clients that bypass `dnsmasq`:** a device using its own DoH or a VPN leaves no rows here, so missing lookups do not prove it was idle.
+
+---
+
+## 6. Read-Only Investigation Queries
 
 Always open read-only so you never lock the live collector:
 ```bash
 sqlite3 -readonly -header -column data/watchdog.db "<SQL>"
 ```
+
+Stored timestamps look like `2026-01-31T12:00:00+00:00`. Build time filters with `strftime('%Y-%m-%dT%H:%M:%S', 'now', ...)`: `datetime('now', ...)` uses a space instead of `T`, so comparing against it silently matches extra rows from earlier that day.
 
 ```sql
 -- Open alerts with roll-up counts
@@ -354,7 +369,7 @@ FROM alerts WHERE status = 'open' ORDER BY last_seen_at DESC LIMIT 20;
 SELECT domain, rcode, domain_tag, COUNT(*) AS hits
 FROM dns_queries
 WHERE (client_mac = 'aa:bb:cc:dd:ee:ff' OR client_ip = '192.168.1.119')
-  AND timestamp >= datetime('now', '-24 hours')
+  AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 GROUP BY domain, rcode, domain_tag
 ORDER BY hits DESC LIMIT 30;
 
@@ -372,7 +387,7 @@ SELECT target,
        ROUND(AVG(CASE WHEN success = 1 THEN latency_ms END), 2) AS avg_ms,
        ROUND(MAX(CASE WHEN success = 1 THEN latency_ms END), 2) AS max_ms
 FROM wan_probes
-WHERE timestamp >= datetime('now', '-24 hours')
+WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 GROUP BY target;
 
 -- Recent failed WAN probes
@@ -418,7 +433,7 @@ ORDER BY r.timestamp DESC LIMIT 30;
 -- Per-client RSSI history over the last 24h
 SELECT timestamp, iface, band, signal_dbm
 FROM wifi_signal_history
-WHERE mac = 'aa:bb:cc:dd:ee:ff' AND timestamp >= datetime('now', '-24 hours')
+WHERE mac = 'aa:bb:cc:dd:ee:ff' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 ORDER BY timestamp ASC;
 
 -- Passive Wi-Fi radio metadata (channel, width, noise floor, TX power)
@@ -443,18 +458,41 @@ ORDER BY (rx_30d + tx_30d) DESC;
 -- Global DNS analytics: top queried domains (24h)
 SELECT domain, domain_tag, COUNT(*) AS queries, COUNT(DISTINCT COALESCE(client_mac, client_ip)) AS clients
 FROM dns_queries
-WHERE action = 'query' AND timestamp >= datetime('now', '-24 hours')
+WHERE action = 'query' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 GROUP BY domain, domain_tag
 ORDER BY queries DESC LIMIT 25;
 
 -- Global DNS analytics: rcode distribution & top NXDOMAIN clients (24h)
 SELECT rcode, COUNT(*) AS hits
 FROM dns_queries
-WHERE rcode != '' AND timestamp >= datetime('now', '-24 hours')
+WHERE rcode != '' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 GROUP BY rcode ORDER BY hits DESC;
 
 SELECT COALESCE(client_mac, client_ip) AS client, COUNT(*) AS nxdomains
 FROM dns_queries
-WHERE rcode = 'NXDOMAIN' AND timestamp >= datetime('now', '-24 hours')
+WHERE rcode = 'NXDOMAIN' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 GROUP BY client ORDER BY nxdomains DESC LIMIT 15;
+
+-- Top blocked domains (24h)
+SELECT domain, COUNT(*) AS hits, COUNT(DISTINCT client_ip) AS clients
+FROM dns_queries
+WHERE rcode = 'BLOCKED' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
+GROUP BY domain ORDER BY hits DESC LIMIT 25;
+
+-- Recent blocked lookups for one device (broken site or app)
+SELECT timestamp, domain, query_type
+FROM dns_queries
+WHERE client_ip = '192.168.1.119' AND rcode = 'BLOCKED'
+  AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 minutes')
+ORDER BY timestamp DESC LIMIT 50;
+
+-- DNS upstreams in use over 1h (match loopback ports to doh_listeners_json below)
+SELECT upstream_or_reply AS upstream, COUNT(*) AS forwards, MAX(timestamp) AS last_used
+FROM dns_queries
+WHERE action = 'forwarded' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-1 hours')
+GROUP BY upstream_or_reply ORDER BY forwards DESC;
+
+-- Latest reported ad blocking status and encrypted DNS listeners
+SELECT timestamp, adblock_json, doh_listeners_json
+FROM router_snapshots ORDER BY id DESC LIMIT 1;
 ```
