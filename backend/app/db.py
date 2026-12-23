@@ -2092,6 +2092,14 @@ class WatchdogDB:
     def get_overview(self) -> dict[str, Any]:
         now = utc_now()
         since_24h = (now - timedelta(hours=24)).isoformat()
+        active_alert_window_hours = 6
+        active_alert_cutoff = now - timedelta(hours=active_alert_window_hours)
+        infra_alert_rules = {
+            "wan_down",
+            "router_high_temp",
+            "router_high_memory",
+            "servfail_spike",
+        }
         with self._lock:
             dev_rows = self._conn.execute(
                 """
@@ -2160,21 +2168,36 @@ class WatchdogDB:
                     (since_24h,),
                 ).fetchone()[0]
             )
-            open_alerts = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM alerts WHERE status = 'open'"
-                ).fetchone()[0]
-            )
-            suspicious_open = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM alerts WHERE status = 'open' AND severity = 'suspicious'"
-                ).fetchone()[0]
-            )
-            worth_a_look_open = int(
-                self._conn.execute(
-                    "SELECT COUNT(*) FROM alerts WHERE status = 'open' AND severity = 'worth_a_look'"
-                ).fetchone()[0]
-            )
+            open_alert_rows = self._conn.execute(
+                """
+                SELECT severity, rule_id, last_seen_at, created_at
+                FROM alerts
+                WHERE status = 'open'
+                """
+            ).fetchall()
+            open_alerts = len(open_alert_rows)
+            suspicious_open = 0
+            worth_a_look_open = 0
+            recent_suspicious_open = 0
+            recent_worth_a_look_open = 0
+            recent_infra_suspicious_open = 0
+            for alert_row in open_alert_rows:
+                sev = alert_row["severity"]
+                rule_id = alert_row["rule_id"]
+                seen_dt = _parse_iso_dt(alert_row["last_seen_at"]) or _parse_iso_dt(
+                    alert_row["created_at"]
+                )
+                is_recent = seen_dt is not None and seen_dt >= active_alert_cutoff
+                if sev == "suspicious":
+                    suspicious_open += 1
+                    if is_recent:
+                        recent_suspicious_open += 1
+                        if rule_id in infra_alert_rules:
+                            recent_infra_suspicious_open += 1
+                elif sev == "worth_a_look":
+                    worth_a_look_open += 1
+                    if is_recent:
+                        recent_worth_a_look_open += 1
             outcome_denom = (
                 queries_24h
                 if queries_24h > 0
@@ -2198,6 +2221,10 @@ class WatchdogDB:
                 "open_alerts": open_alerts,
                 "suspicious_open": suspicious_open,
                 "worth_a_look_open": worth_a_look_open,
+                "recent_suspicious_open": recent_suspicious_open,
+                "recent_worth_a_look_open": recent_worth_a_look_open,
+                "recent_infra_suspicious_open": recent_infra_suspicious_open,
+                "active_alert_window_hours": active_alert_window_hours,
             }
 
     def get_analytics(self, range_key: str = "24h") -> dict[str, Any]:

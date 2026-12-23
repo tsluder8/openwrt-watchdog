@@ -29,6 +29,10 @@ export interface Overview {
   open_alerts: number;
   suspicious_open: number;
   worth_a_look_open: number;
+  recent_suspicious_open?: number;
+  recent_worth_a_look_open?: number;
+  recent_infra_suspicious_open?: number;
+  active_alert_window_hours?: number;
   collector_status?: "live" | "stale" | "idle";
   last_syslog_at?: string | null;
   last_lease_sync_at?: string | null;

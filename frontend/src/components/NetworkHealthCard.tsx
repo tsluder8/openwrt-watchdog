@@ -187,6 +187,40 @@ export function NetworkHealthCard({ result, onSelectReason }: Props) {
             All checks nominal
           </span>
         ) : null}
+        {result.hasData && result.staleOpenAlerts > 0 && (
+          <button
+            type="button"
+            onClick={() =>
+              onSelectReason({
+                id: "alerts_stale_inbox",
+                label: `+${result.staleOpenAlerts} older unacked ${
+                  result.staleOpenAlerts === 1 ? "alert" : "alerts"
+                }`,
+                detail: `${result.staleOpenAlerts} open ${
+                  result.staleOpenAlerts === 1 ? "alert" : "alerts"
+                } last seen more than ${result.activeAlertWindowHours}h ago (not penalized in live score).`,
+                penalty: 0,
+                tone: "warn",
+                target: { tab: "alerts", alertFilter: "all" },
+              })
+            }
+            title={`${result.staleOpenAlerts} open ${
+              result.staleOpenAlerts === 1 ? "alert" : "alerts"
+            } last seen more than ${result.activeAlertWindowHours}h ago — not penalized in live network health. Jump to Alerts`}
+            aria-label={`${result.staleOpenAlerts} older unacknowledged ${
+              result.staleOpenAlerts === 1 ? "alert" : "alerts"
+            }, not affecting live score. Jump to Alerts`}
+            className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full border border-[var(--border)] bg-[var(--bg)] text-[var(--muted)] hover:text-[var(--fg)] hover:border-[var(--muted)]/50 transition cursor-pointer"
+          >
+            <span className="whitespace-nowrap">
+              +{result.staleOpenAlerts} older unacked{" "}
+              {result.staleOpenAlerts === 1 ? "alert" : "alerts"}
+            </span>
+            <span aria-hidden="true" className="text-[11px] opacity-70">
+              →
+            </span>
+          </button>
+        )}
       </div>
     </section>
   );

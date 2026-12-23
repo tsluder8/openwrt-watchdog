@@ -80,7 +80,7 @@ Parsed `dnsmasq` transactions (`log-queries=extra` attributes `client_ip`/`clien
 Tracks `(client_key, domain)` first/last seen and `query_count` to detect newly seen domains and subdomain fanout cheaply.
 
 ### `alerts`
-Deterministic anomalies with automatic 30-minute roll-up (`hit_count`, `last_seen_at`).
+Deterministic anomalies with automatic 30-minute roll-up (`hit_count`, `last_seen_at`). `/api/overview` returns both total open counts (`open_alerts`, `suspicious_open`, `worth_a_look_open`) and recently active open counts within the 6-hour live window (`recent_suspicious_open`, `recent_worth_a_look_open`, `recent_infra_suspicious_open`, `active_alert_window_hours = 6`), where infrastructure rules are `wan_down`, `router_high_temp`, `router_high_memory`, and `servfail_spike`.
 | Column | Type | Description |
 |---|---|---|
 | `id` | INTEGER PK | Auto-increment ID |
@@ -304,6 +304,12 @@ When one or more browser/PWA devices are subscribed via Settings (`/api/push/sub
 11. **`router_high_temp` (`worth_a_look` / `suspicious`)**: Router SoC temperature remains at or above `70.0 °C` (`router_high_temp_warn_c`) or `80.0 °C` (`router_high_temp_suspicious_c`) across ≥ 2 consecutive telemetry snapshots within 30 minutes (`router_health_sustained_samples`; rolls up on `client_ip='router'` and escalates severity cleanly).
 12. **`router_high_memory` (`worth_a_look`)**: Router available RAM stays below `10.0%` free / >90% used (`router_min_free_mem_pct`) across ≥ 2 consecutive telemetry snapshots within 30 minutes (`router_health_sustained_samples`; rolls up on `client_ip='router'`).
 13. **`weak_wifi_signal` (`normal` / `worth_a_look`)**: Associated Wi-Fi client stays below `-75 dBm` (`weak_wifi_signal_dbm`; `worth_a_look` when `<= threshold - 7 dBm`, i.e. `<= -82 dBm`) across ≥ 3 consecutive telemetry readings within 60 minutes (`weak_wifi_sustained_samples`), rate-limited to at most one alert per 24 hours per client MAC (still supporting 30-min roll-up while open).
+
+### Network Health Score Calibration (`frontend/src/lib/healthScore.ts`)
+The dashboard's composite Network Health Score (`0–100`; `>= 85` Healthy, `60–84` Degraded, `< 60` Critical) prioritizes **infrastructure availability and router vitals** over noisy DNS/advisory alert backlogs:
+- **Direct infrastructure & hardware penalties:** WAN link down (`-45`), all host WAN probes failing (`-42`), partial WAN probe failure (`-16`), 24h WAN uptime `< 95%` / `< 99%` (`-18` / `-8`), stale telemetry (`-16`) or stale collector (`-12`), and router RAM/CPU/temperature warn/critical thresholds (`-7` to `-16` each).
+- **Time-decayed active alert window (6 hours):** Alert penalties use `recent_suspicious_open`, `recent_worth_a_look_open`, and `recent_infra_suspicious_open` from `/api/overview` (open alerts with `last_seen_at` within the last `active_alert_window_hours = 6` hours, gracefully falling back to filtering `alerts` by `last_seen_at` if those fields are absent). Older unacknowledged alerts (`> 6h`) do not deduct from live network health and are surfaced as non-penalizing stale-inbox context (`+N older unacked alerts`).
+- **Bounded DNS/advisory vs. infrastructure alert weights:** Active infrastructure `suspicious` alerts (`wan_down`, `router_high_temp`, `router_high_memory`, `servfail_spike`) not already captured by direct WAN/vital checks deduct `-14` each (capped at `-28`, `danger` chip). Active DNS/advisory `suspicious` alerts deduct `-6` each (capped at `-18`, `warn` chip) and active `worth_a_look` alerts deduct `-2` each (capped at `-6`, `warn` chip), capping DNS/advisory alert impact at `-24` (`76`, amber Degraded) so noisy DNS alerts alone cannot push a healthy network into Red (`Critical`).
 
 ---
 
