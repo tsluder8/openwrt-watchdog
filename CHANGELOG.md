@@ -4,6 +4,16 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-23
+
+The router can now send everything to Watchdog encrypted, so other devices on your network cannot read it. You can then close the unencrypted ports, so they cannot send forged log lines either.
+
+**If you already run Watchdog**
+
+- You do not have to change anything. Your router keeps working as before, also with the script it has now.
+- To use encryption, update Watchdog first, then follow [Switch to encrypted](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#switch-to-encrypted). You copy the script and a certificate to the router, allow port `8443` in the host's firewall if it has one, replace the ingest token, and close the unencrypted ports at the end.
+- A later release will make encrypted mode the default for new installs. Existing setups will not be switched.
+
 **New**
 
 - **Setup help from your AI agent:** point it at [`docs/agent-setup.md`](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/agent-setup.md). It covers the install, how to find the broken step, and what each error means.
@@ -16,6 +26,11 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 - Log lines that arrive late or out of order no longer count toward bursts and spikes at a later time, and no longer set a device's "last seen" back.
 - Router uploads with a wrong token or from an address that is not allowed are now refused before their data is read. Uploads that are too large (4 MB for leases and logs, 1 MB for router status) or take longer than 30 seconds are stopped. Plain mode needs no change on the router.
+- When too many UDP logs arrive at once, Watchdog writes at most one warning a minute to its own log.
+
+**Fixed**
+
+- The "No Router Telemetry Yet" message shows the right path of the router script.
 
 ## 0.5.0 - 2026-12-23
 
