@@ -35,6 +35,7 @@ If you only use the dashboard on the host itself, nothing changes.
 - One-click agent launch works when sign-in is on.
 - Phone notifications no longer stop without a message when the browser renews them while you are signed out. The phone tells you, and opening the dashboard repairs them. If a phone already stopped getting them, use **Re-sync Push Subscription** in Settings once.
 - If signing out fails, for example because Watchdog is unreachable, the dashboard says so instead of showing you as signed out.
+- The DNS history no longer shows lookups of domains called `query` and `reply`, which were really status messages from the router. Entries already stored are kept until they expire.
 - The admin token no longer appears in the process list while the container is created or an agent is launched.
 
 ## 0.4.0 - 2026-12-23

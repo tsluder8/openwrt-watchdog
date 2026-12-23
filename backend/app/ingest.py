@@ -52,6 +52,11 @@ FORWARDED_RE = re.compile(
 CACHED_OR_REPLY_RE = re.compile(
     rf"dnsmasq(?:\[\d+\])?:\s+{EXTRA_PREFIX}(?P<action>cached|reply)\s+(?P<domain>\S+)\s+is\s+(?P<reply>\S+)"
 )
+# Status messages with no domain, which otherwise look like replies for `query` or `reply`.
+# Anchored so that real hosts with those names still match CACHED_OR_REPLY_RE.
+STATUS_RE = re.compile(
+    rf"dnsmasq(?:\[\d+\])?:\s+{EXTRA_PREFIX}(?:cached|reply)\s+(?:query is duplicate|reply is truncated)$"
+)
 BLOCKED_RE = re.compile(
     rf"dnsmasq(?:\[\d+\])?:\s+{EXTRA_PREFIX}(?:config|/\S+)\s+(?P<domain>\S+)\s+is\s+(?P<reply>0\.0\.0\.0|::|NXDOMAIN)"
 )
@@ -328,6 +333,9 @@ def _is_local_lookup(domain: str) -> bool:
 def parse_dnsmasq_line(line: str) -> ParsedDnsLine | None:
     raw = line.strip()[:MAX_SYSLOG_LINE_CHARS]
     if not raw or "dnsmasq" not in raw:
+        return None
+
+    if STATUS_RE.search(raw):
         return None
 
     m = QUERY_RE.search(raw)
