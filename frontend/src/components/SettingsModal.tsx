@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   ApiError,
   api,
+  type HealthStatus,
   type NotifyCategory,
   type NotifyLevel,
   type PushStatusResponse,
@@ -43,6 +44,9 @@ type NumericSettingKey = keyof Pick<
   | "router_health_sustained_samples"
   | "weak_wifi_signal_dbm"
   | "weak_wifi_sustained_samples"
+  | "learning_mode_hours"
+  | "alert_rollup_window_hours"
+  | "alert_auto_expire_hours"
 >;
 
 interface ThresholdFieldDef {
@@ -53,6 +57,27 @@ interface ThresholdFieldDef {
   max: number;
   isFloat?: boolean;
 }
+
+const ALERT_HYGIENE_FIELDS: ThresholdFieldDef[] = [
+  {
+    key: "learning_mode_hours",
+    label: "First-Run Learning Mode (hours, 0 disables)",
+    min: 0,
+    max: 168,
+  },
+  {
+    key: "alert_rollup_window_hours",
+    label: "Open-Alert Dedup Roll-up Window (hours)",
+    min: 1,
+    max: 168,
+  },
+  {
+    key: "alert_auto_expire_hours",
+    label: "Auto-Expire Low-Severity Alerts (hours, 0 disables)",
+    min: 0,
+    max: 720,
+  },
+];
 
 const DNS_THRESHOLD_FIELDS: ThresholdFieldDef[] = [
   { key: "new_domain_burst_threshold", label: "New Domain Burst (Worth a Look)", min: 1, max: 1000 },
@@ -169,6 +194,7 @@ const RULE_OVERRIDE_DEFS: { id: string; label: string; category: NotifyCategory 
 
 export function SettingsModal({ open, onClose, onNotify }: Props) {
   const [form, setForm] = useState<WatchdogSettings | null>(null);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -224,17 +250,21 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
     setTestResult(null);
     setPushError(null);
     setPushTestResult(null);
-    api
-      .getSettings()
-      .then((s) =>
+    Promise.all([api.getSettings(), api.getHealth().catch(() => null)])
+      .then(([s, h]) => {
         setForm({
           ...s,
+          learning_mode_hours: s.learning_mode_hours ?? 24,
+          alert_rollup_window_hours: s.alert_rollup_window_hours ?? 24,
+          alert_auto_expire_hours: s.alert_auto_expire_hours ?? 24,
+          doh_canary_alerts_enabled: s.doh_canary_alerts_enabled ?? true,
           notify_level: s.notify_level || "all",
           notify_categories: s.notify_categories || {},
           notify_rules: s.notify_rules || {},
           push_notify_level: s.push_notify_level || "urgent",
-        })
-      )
+        });
+        setHealth(h);
+      })
       .catch((e) => {
         if (e instanceof ApiError && e.status === 401) {
           onClose();
@@ -301,6 +331,10 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
         router_health_sustained_samples: form.router_health_sustained_samples,
         weak_wifi_signal_dbm: form.weak_wifi_signal_dbm,
         weak_wifi_sustained_samples: form.weak_wifi_sustained_samples,
+        learning_mode_hours: form.learning_mode_hours ?? 24,
+        alert_rollup_window_hours: form.alert_rollup_window_hours ?? 24,
+        alert_auto_expire_hours: form.alert_auto_expire_hours ?? 24,
+        doh_canary_alerts_enabled: form.doh_canary_alerts_enabled ?? true,
         webhook_url: form.webhook_url,
         webhook_format: form.webhook_format || "generic",
         notify_level: form.notify_level || "all",
@@ -461,6 +495,95 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
           {form && !loading && (
             <>
               <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">
+                    Alert Hygiene &amp; Quiet Defaults
+                  </h4>
+                  {health && (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] border ${
+                        health.learning_mode_active
+                          ? "bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30"
+                          : "bg-[var(--bg)] text-[var(--muted)] border-[var(--border)]"
+                      }`}
+                    >
+                      {health.learning_mode_active
+                        ? "Learning mode active"
+                        : (form.learning_mode_hours ?? 24) === 0
+                        ? "Learning mode disabled"
+                        : "Learning mode complete"}
+                    </span>
+                  )}
+                </div>
+
+                {health?.learning_mode_active && (
+                  <div className="p-2.5 rounded-md bg-[var(--warning)]/10 border border-[var(--warning)]/30 text-[11px] text-[var(--fg)] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-[var(--warning)]">
+                        First-run learning mode active
+                        {health.learning_mode_until
+                          ? ` until ${new Date(health.learning_mode_until).toLocaleString()}`
+                          : ""}
+                      </div>
+                      <div className="text-[var(--muted)] mt-0.5">
+                        Silently seeding LAN devices and warming DNS baselines (
+                        <span className="mono">new_device</span>,{" "}
+                        <span className="mono">new_domain_burst</span>,{" "}
+                        <span className="mono">query_spike</span> suppressed). Security and router
+                        health alerts remain active.
+                      </div>
+                    </div>
+                    {(form.learning_mode_hours ?? 24) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setForm({ ...form, learning_mode_hours: 0 })}
+                        className="shrink-0 text-[11px] px-2.5 py-1 rounded border border-[var(--warning)]/40 text-[var(--warning)] hover:bg-[var(--warning)]/15 transition cursor-pointer"
+                      >
+                        End Early (set 0h)
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  {ALERT_HYGIENE_FIELDS.map((f) => (
+                    <label key={f.key} className="space-y-1">
+                      <span className="text-[var(--muted)]">{f.label}</span>
+                      <input
+                        type="number"
+                        step={f.step ?? "1"}
+                        min={f.min}
+                        max={f.max}
+                        value={form[f.key] ?? 0}
+                        onChange={(e) => updateNumber(f.key, e.target.value, !!f.isFloat)}
+                        className="w-full px-2.5 py-1.5 rounded bg-[var(--bg)] border border-[var(--border)] text-[var(--fg)] mono focus:outline-none focus:border-[var(--primary)]"
+                      />
+                    </label>
+                  ))}
+                </div>
+
+                <label className="flex items-start gap-2.5 p-2.5 rounded-md bg-[var(--bg)] border border-[var(--border)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={form.doh_canary_alerts_enabled ?? true}
+                    onChange={(e) =>
+                      setForm({ ...form, doh_canary_alerts_enabled: e.target.checked })
+                    }
+                    className="mt-0.5 accent-[var(--primary)] cursor-pointer"
+                  />
+                  <span className="text-[11px] leading-relaxed">
+                    <span className="font-medium text-[var(--fg)] block">
+                      Enable DoH / Private Relay canary alerts
+                    </span>
+                    <span className="text-[var(--muted)]">
+                      Logged at informational (<span className="mono">normal</span>) severity and
+                      rate-limited to at most once every 7 days per client.
+                    </span>
+                  </span>
+                </label>
+              </div>
+
+              <div className="space-y-3 pt-4 border-t border-[var(--border)]">
                 <h4 className="text-xs font-semibold text-[var(--muted)] uppercase tracking-wider">
                   DNS &amp; Wi-Fi Auth Rule Thresholds
                 </h4>

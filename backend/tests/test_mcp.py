@@ -219,6 +219,8 @@ def test_mcp_protocol_methods_and_all_eight_readonly_tools(tmp_path: Path) -> No
         mcp_token=TEST_MCP_TOKEN,
     )
     with TestClient(app) as client:
+        # Disable first-run learning mode so simulator alerts fire immediately
+        app.state.db.update_settings({"learning_mode_hours": 0})
         # Seed realistic synthetic data via simulator + WAN probes/outages
         sim = client.post("/api/simulate")
         assert sim.status_code == 200

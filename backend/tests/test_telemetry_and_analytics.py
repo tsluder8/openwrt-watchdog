@@ -683,8 +683,10 @@ def test_webhook_formats_and_doh_canary_query_spike_notifications(
 
         captured.clear()
 
-        # Lower query_spike_floor to 5 so we can trigger query_spike cleanly
-        client.patch("/api/settings", json={"query_spike_floor": 5})
+        # Lower query_spike_floor to 5 and disable learning mode so query_spike fires immediately
+        client.patch(
+            "/api/settings", json={"query_spike_floor": 5, "learning_mode_hours": 0}
+        )
 
         # 1. doh_canary triggers webhook notification
         client.post(
@@ -1131,6 +1133,7 @@ def test_hostapd_syslog_parsing_and_auth_failure_burst(tmp_path: Path) -> None:
 
 def test_lease_expiry_online_presence_device_delete_and_ack_all(tmp_path: Path) -> None:
     with _make_client(tmp_path) as client:
+        client.patch("/api/settings", json={"learning_mode_hours": 0})
         now = utc_now()
         future_epoch = int((now + timedelta(hours=4)).timestamp())
         past_epoch = int((now - timedelta(hours=2)).timestamp())

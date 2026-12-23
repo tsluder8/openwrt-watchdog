@@ -8,6 +8,9 @@ export interface HealthStatus {
   simulator_enabled: boolean;
   wan_probe_enabled: boolean;
   release_check_enabled?: boolean;
+  mcp_enabled?: boolean;
+  learning_mode_active?: boolean;
+  learning_mode_until?: string | null;
   last_syslog_at: string | null;
   last_lease_sync_at: string | null;
   last_telemetry_at: string | null;
@@ -464,6 +467,10 @@ export interface WatchdogSettings {
   router_health_sustained_samples: number;
   weak_wifi_signal_dbm: number;
   weak_wifi_sustained_samples: number;
+  learning_mode_hours?: number;
+  alert_rollup_window_hours?: number;
+  alert_auto_expire_hours?: number;
+  doh_canary_alerts_enabled?: boolean;
   webhook_url: string;
   webhook_format: "" | "generic" | "ntfy" | "discord" | "slack";
   notify_level: NotifyLevel;

@@ -636,7 +636,7 @@ def test_weak_wifi_signal_persistence_severity_24h_rate_limit_and_mute(
         assert len(db.list_alerts(status="all")) == 1
         assert db.list_alerts(status="open") == []
 
-        # 6. Outside 30m rollup window (2h later) is ALSO rate-limited within 24h
+        # 6. Reopened open alert 2h later rolls up cleanly within the 24h dedup window (still 1 row)
         db.set_alert_status(a1["id"], "open")
         for offset in (120, 121, 122):
             _send_wifi(
@@ -651,7 +651,9 @@ def test_weak_wifi_signal_persistence_severity_24h_rate_limit_and_mute(
                     }
                 ],
             )
-        assert len(db.list_alerts(status="all")) == 1
+        all_garage = db.list_alerts(status="all", client_mac="30:ae:a4:18:77:09")
+        assert len(all_garage) == 1
+        assert all_garage[0]["hit_count"] == 3
 
         # 7. A second client with severely weak signal (<= -82 dBm) alerts independently as worth_a_look
         for offset in (125, 126, 127):
@@ -671,8 +673,8 @@ def test_weak_wifi_signal_persistence_severity_24h_rate_limit_and_mute(
         assert len(patio_alerts) == 1
         assert patio_alerts[0]["severity"] == "worth_a_look"
 
-        # 8. After 24h + 5m, garage-plug is eligible for a fresh daily weak_wifi_signal alert
-        t_next_day = t0 + timedelta(hours=24, minutes=15)
+        # 8. After > 24h past last_seen_at, garage-plug is eligible for a fresh daily weak_wifi_signal alert
+        t_next_day = t0 + timedelta(hours=26, minutes=15)
         for i in range(3):
             _send_wifi(
                 t_next_day + timedelta(minutes=i),
