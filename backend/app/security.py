@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import secrets
+import socket
 import threading
 import time
 import urllib.parse
@@ -13,6 +14,26 @@ from fastapi import HTTPException, Request
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 ADMIN_SESSION_COOKIE = "watchdog_session"
 DEFAULT_ADMIN_SESSION_TTL_SECONDS = 12 * 3600
+
+_WEBHOOK_UNSPECIFIED_V4 = ipaddress.ip_network("0.0.0.0/8")
+_WEBHOOK_ALWAYS_BLOCKED_NETS: tuple[IPNetwork, ...] = (
+    _WEBHOOK_UNSPECIFIED_V4,
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+_WEBHOOK_PRIVATE_NETS: tuple[IPNetwork, ...] = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),  # RFC 6598 CGNAT / Tailscale  # privacy-ok
+    ipaddress.ip_network("fc00::/7"),
+)
 
 
 class AdminSessionStore:
@@ -326,3 +347,128 @@ def enforce_csrf_protection(
                 raise HTTPException(
                     status_code=403, detail="Cross-origin referer blocked"
                 )
+
+
+def _validate_webhook_ip(
+    raw_addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool,
+) -> None:
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address = raw_addr
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+
+    if addr.is_loopback:
+        raise ValueError(
+            f"Webhook target resolves to blocked loopback address: {addr}"
+        )
+    if addr.is_link_local:
+        raise ValueError(
+            f"Webhook target resolves to blocked link-local/metadata address: {addr}"
+        )
+    if addr.is_unspecified or (
+        addr.version == 4 and addr in _WEBHOOK_UNSPECIFIED_V4
+    ):
+        raise ValueError(
+            f"Webhook target resolves to blocked unspecified address: {addr}"
+        )
+    if addr.is_multicast:
+        raise ValueError(
+            f"Webhook target resolves to blocked multicast address: {addr}"
+        )
+    if addr.is_reserved or any(
+        addr.version == net.version and addr in net
+        for net in _WEBHOOK_ALWAYS_BLOCKED_NETS
+    ):
+        raise ValueError(
+            f"Webhook target resolves to blocked reserved address: {addr}"
+        )
+
+    if not allow_private and any(
+        addr.version == net.version and addr in net
+        for net in _WEBHOOK_PRIVATE_NETS
+    ):
+        raise ValueError(
+            f"Webhook target resolves to private/LAN address ({addr}); "
+            "set WATCHDOG_ALLOW_PRIVATE_WEBHOOKS=1 to allow private webhooks"
+        )
+
+
+def validate_webhook_url(url: str, *, allow_private: bool = False) -> str:
+    """Validate a webhook URL against SSRF targets and unsafe URL syntax.
+
+    Enforces ``http://`` or ``https://``, a valid hostname, and no embedded
+    credentials, then resolves the hostname via ``socket.getaddrinfo()`` (or
+    parses literal IPv4/IPv6 addresses) and validates every resolved IP address
+    (including unwrapped IPv4-mapped IPv6 addresses).
+
+    Always blocks loopback, link-local/metadata, unspecified, multicast, and
+    reserved ranges. Blocks RFC 1918, RFC 6598 CGNAT/Tailscale, and IPv6 ULA
+    ranges unless ``allow_private=True``.
+    """
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("Webhook URL is required")
+    if len(cleaned) > 2048:
+        raise ValueError("Webhook URL is too long")
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("Webhook URL contains invalid whitespace or control characters")
+
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Webhook URL must use http:// or https://")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Webhook URL must not include embedded credentials")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Webhook URL has an invalid port: {exc}") from exc
+
+    raw_host = (parsed.hostname or "").strip().rstrip(".")
+    if not raw_host:
+        raise ValueError("Webhook URL must include a valid hostname")
+
+    addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    host_no_scope = raw_host.split("%", 1)[0]
+    try:
+        addresses.append(ipaddress.ip_address(host_no_scope))
+    except ValueError:
+        resolve_port = port or (443 if scheme == "https" else 80)
+        try:
+            infos = socket.getaddrinfo(
+                raw_host, resolve_port, type=socket.SOCK_STREAM
+            )
+        except OSError as exc:
+            raise ValueError(
+                f"Webhook hostname could not be resolved: {raw_host}"
+            ) from exc
+        if not infos:
+            raise ValueError(
+                f"Webhook hostname resolved to no addresses: {raw_host}"
+            )
+        seen: set[str] = set()
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            ip_str = str(sockaddr[0]).split("%", 1)[0]
+            if ip_str in seen:
+                continue
+            seen.add(ip_str)
+            try:
+                addresses.append(ipaddress.ip_address(ip_str))
+            except ValueError as exc:
+                raise ValueError(
+                    f"Webhook hostname resolved to invalid IP address: {ip_str}"
+                ) from exc
+        if not addresses:
+            raise ValueError(
+                f"Webhook hostname resolved to no valid addresses: {raw_host}"
+            )
+
+    for addr in addresses:
+        _validate_webhook_ip(addr, allow_private=allow_private)
+
+    return cleaned

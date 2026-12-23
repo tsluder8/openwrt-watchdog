@@ -667,6 +667,16 @@ def test_webhook_formats_and_doh_canary_query_spike_notifications(
         "submit",
         lambda fn, *args, **kwargs: fn(*args, **kwargs),
     )
+    import socket
+    import app.security as security_mod
+
+    monkeypatch.setattr(
+        security_mod.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", port))
+        ],
+    )
 
     with _make_client(
         tmp_path,

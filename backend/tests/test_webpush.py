@@ -508,6 +508,16 @@ def test_rules_dispatch_webpush_for_suspicious_and_leave_webhooks_intact(
             "submit",
             lambda fn, *args, **kwargs: fn(*args, **kwargs),
         )
+        import socket
+        import app.security as security_mod
+
+        monkeypatch.setattr(
+            security_mod.socket,
+            "getaddrinfo",
+            lambda host, port, type=0: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.10", port))
+            ],
+        )
 
         wh = "https://hooks.example.test/alerts"
         db.update_settings({"learning_mode_hours": 0})
