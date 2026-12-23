@@ -14,6 +14,13 @@ import {
   HEALTH_SCORE_WEIGHTS,
 } from "../src/lib/healthScore.ts";
 
+const NOW_ISO = "2026-01-01T12:00:00Z";
+const NOW_MS = Date.parse(NOW_ISO);
+
+function hoursAgoIso(hours: number): string {
+  return new Date(NOW_MS - hours * 3600 * 1000).toISOString();
+}
+
 function makeOverview(overrides: Partial<Overview> = {}): Overview {
   return {
     device_count: 10,
@@ -43,9 +50,9 @@ function makeHealth(overrides: Partial<HealthStatus> = {}): HealthStatus {
     admin_auth_enabled: false,
     simulator_enabled: false,
     wan_probe_enabled: true,
-    last_syslog_at: "2026-01-01T12:00:00Z",
-    last_lease_sync_at: "2026-01-01T12:00:00Z",
-    last_telemetry_at: "2026-01-01T12:00:00Z",
+    last_syslog_at: NOW_ISO,
+    last_lease_sync_at: NOW_ISO,
+    last_telemetry_at: NOW_ISO,
     collector_status: "live",
     syslog_dropped_datagrams: 0,
     db_size_bytes: 1024 * 1024,
@@ -55,7 +62,7 @@ function makeHealth(overrides: Partial<HealthStatus> = {}): HealthStatus {
 
 function makeSnapshot(overrides: Partial<RouterSnapshot> = {}): RouterSnapshot {
   return {
-    timestamp: "2026-01-01T12:00:00Z",
+    timestamp: NOW_ISO,
     router_name: "openwrt-lab",
     openwrt_version: "OpenWrt 24.10",
     uptime_seconds: 86400,
@@ -86,7 +93,7 @@ function makeProbeTarget(
     avg_latency_ms: 12.4,
     latest_success: true,
     latest_latency_ms: 11.8,
-    latest_timestamp: "2026-01-01T12:00:00Z",
+    latest_timestamp: NOW_ISO,
     sample_count: 120,
     ...overrides,
   };
@@ -118,8 +125,8 @@ function makeRouterStatus(
 function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
   return {
     id: 1,
-    created_at: "2026-01-01T11:55:00Z",
-    last_seen_at: "2026-01-01T12:00:00Z",
+    created_at: hoursAgoIso(0.2),
+    last_seen_at: hoursAgoIso(0.1),
     hit_count: 1,
     severity: "worth_a_look",
     rule_id: "new_device",
@@ -136,10 +143,16 @@ function makeAlert(overrides: Partial<AlertItem> = {}): AlertItem {
 describe("computeNetworkHealthScore", () => {
   it("returns 100 ok with no reasons for a healthy baseline", () => {
     const res = computeNetworkHealthScore({
-      overview: makeOverview(),
+      overview: makeOverview({
+        recent_suspicious_open: 0,
+        recent_worth_a_look_open: 0,
+        recent_infra_suspicious_open: 0,
+        active_alert_window_hours: 6,
+      }),
       routerStatus: makeRouterStatus(),
       health: makeHealth(),
       alerts: [],
+      nowMs: NOW_MS,
     });
 
     assert.equal(res.score, 100);
@@ -147,6 +160,8 @@ describe("computeNetworkHealthScore", () => {
     assert.equal(res.label, "Healthy");
     assert.equal(res.totalPenalty, 0);
     assert.equal(res.hasData, true);
+    assert.equal(res.staleOpenAlerts, 0);
+    assert.equal(res.activeAlertWindowHours, 6);
     assert.deepEqual(res.reasons, []);
   });
 
@@ -155,6 +170,7 @@ describe("computeNetworkHealthScore", () => {
     assert.equal(res.score, 100);
     assert.equal(res.tone, "ok");
     assert.equal(res.hasData, false);
+    assert.equal(res.staleOpenAlerts, 0);
     assert.deepEqual(res.reasons, []);
   });
 
@@ -165,6 +181,7 @@ describe("computeNetworkHealthScore", () => {
         latest: makeSnapshot({ wan_up: false, wan_device: "eth1" }),
       }),
       health: makeHealth(),
+      nowMs: NOW_MS,
     });
 
     assert.equal(res.score, 100 - HEALTH_SCORE_WEIGHTS.wanDown);
@@ -189,6 +206,7 @@ describe("computeNetworkHealthScore", () => {
           recent: [],
         },
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(allDown.score, 100 - HEALTH_SCORE_WEIGHTS.wanAllProbesFailing);
     assert.equal(allDown.tone, "danger");
@@ -210,6 +228,7 @@ describe("computeNetworkHealthScore", () => {
           recent: [],
         },
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(
       partialDown.score,
@@ -227,6 +246,7 @@ describe("computeNetworkHealthScore", () => {
           recent: [],
         },
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(
       degradedUptime.score,
@@ -243,6 +263,7 @@ describe("computeNetworkHealthScore", () => {
           recent: [],
         },
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(
       criticalUptime.score,
@@ -258,6 +279,7 @@ describe("computeNetworkHealthScore", () => {
         telemetry_stale: true,
         telemetry_age_seconds: 900,
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(byFlag.score, 100 - HEALTH_SCORE_WEIGHTS.telemetryStale);
     assert.equal(byFlag.tone, "warn");
@@ -269,6 +291,7 @@ describe("computeNetworkHealthScore", () => {
         telemetry_stale: undefined,
         telemetry_age_seconds: HEALTH_SCORE_THRESHOLDS.telemetryStaleSeconds + 1,
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(byAge.score, 100 - HEALTH_SCORE_WEIGHTS.telemetryStale);
     assert.equal(byAge.reasons[0].id, "telemetry_stale");
@@ -278,18 +301,20 @@ describe("computeNetworkHealthScore", () => {
         telemetry_stale: false,
         telemetry_age_seconds: HEALTH_SCORE_THRESHOLDS.telemetryStaleSeconds,
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(atBoundary.score, 100);
     assert.equal(atBoundary.reasons.length, 0);
 
     const collectorStale = computeNetworkHealthScore({
       health: makeHealth({ collector_status: "stale" }),
+      nowMs: NOW_MS,
     });
     assert.equal(collectorStale.score, 100 - HEALTH_SCORE_WEIGHTS.collectorStale);
     assert.equal(collectorStale.reasons[0].id, "collector_stale");
   });
 
-  it("penalizes router RAM pressure, high 1m load average, and elevated SoC temperature", () => {
+  it("penalizes router RAM pressure, high 1m load average, and elevated SoC temperature into danger", () => {
     const warnVitals = computeNetworkHealthScore({
       routerStatus: makeRouterStatus({
         latest: makeSnapshot({
@@ -298,6 +323,7 @@ describe("computeNetworkHealthScore", () => {
           temp_c: 64.5,
         }),
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(
       warnVitals.score,
@@ -320,6 +346,7 @@ describe("computeNetworkHealthScore", () => {
           temp_c: 79.0,
         }),
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(
       criticalVitals.score,
@@ -329,64 +356,349 @@ describe("computeNetworkHealthScore", () => {
         HEALTH_SCORE_WEIGHTS.tempCritical
     );
     assert.equal(criticalVitals.tone, "danger");
+    assert.equal(criticalVitals.label, "Critical");
     assert.deepEqual(
       criticalVitals.reasons.map((r) => r.id).sort(),
       ["router_load_critical", "router_mem_critical", "router_temp_critical"]
     );
   });
 
-  it("weights open suspicious and worth_a_look alerts with caps and filter targets", () => {
-    const oneSuspicious = computeNetworkHealthScore({
-      overview: makeOverview({ suspicious_open: 1, open_alerts: 1 }),
-    });
-    assert.equal(
-      oneSuspicious.score,
-      100 - HEALTH_SCORE_WEIGHTS.suspiciousAlertEach
-    );
-    assert.equal(oneSuspicious.tone, "warn");
-    assert.equal(oneSuspicious.reasons[0].id, "alerts_suspicious");
-    assert.equal(oneSuspicious.reasons[0].label, "1 suspicious alert");
-    assert.deepEqual(oneSuspicious.reasons[0].target, {
-      tab: "alerts",
-      alertFilter: "suspicious",
+  it("caps noisy DNS/advisory alerts so they alone cannot turn a healthy network Red", () => {
+    const floodedDns = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 35,
+        suspicious_open: 15,
+        worth_a_look_open: 20,
+        recent_suspicious_open: 15,
+        recent_worth_a_look_open: 20,
+        recent_infra_suspicious_open: 0,
+        active_alert_window_hours: 6,
+      }),
+      routerStatus: makeRouterStatus(),
+      health: makeHealth(),
+      nowMs: NOW_MS,
     });
 
-    const manyAlerts = computeNetworkHealthScore({
-      overview: makeOverview({
-        suspicious_open: 5,
-        worth_a_look_open: 8,
-        open_alerts: 13,
-      }),
-    });
+    // Max DNS/advisory penalty: -18 (suspicious cap) - 6 (worth_a_look cap) = -24 -> 76 (Degraded)
     assert.equal(
-      manyAlerts.score,
+      floodedDns.score,
       100 -
         HEALTH_SCORE_WEIGHTS.suspiciousAlertMax -
         HEALTH_SCORE_WEIGHTS.worthALookAlertMax
     );
-    assert.equal(manyAlerts.tone, "danger");
-    assert.equal(manyAlerts.reasons[0].id, "alerts_suspicious");
-    assert.equal(manyAlerts.reasons[1].id, "alerts_worth_a_look");
-    assert.deepEqual(manyAlerts.reasons[1].target, {
+    assert.equal(floodedDns.score, 76);
+    assert.ok(floodedDns.score >= HEALTH_SCORE_THRESHOLDS.warnMin);
+    assert.equal(floodedDns.tone, "warn");
+    assert.equal(floodedDns.label, "Degraded");
+    assert.equal(floodedDns.reasons.length, 2);
+    assert.equal(floodedDns.reasons[0].id, "alerts_suspicious");
+    assert.equal(floodedDns.reasons[0].tone, "warn");
+    assert.equal(floodedDns.reasons[0].penalty, HEALTH_SCORE_WEIGHTS.suspiciousAlertMax);
+    assert.deepEqual(floodedDns.reasons[0].target, {
+      tab: "alerts",
+      alertFilter: "suspicious",
+    });
+    assert.equal(floodedDns.reasons[1].id, "alerts_worth_a_look");
+    assert.equal(floodedDns.reasons[1].tone, "warn");
+    assert.equal(floodedDns.reasons[1].penalty, HEALTH_SCORE_WEIGHTS.worthALookAlertMax);
+    assert.deepEqual(floodedDns.reasons[1].target, {
       tab: "alerts",
       alertFilter: "worth_a_look",
     });
+  });
 
-    // Falls back to alerts list when overview is omitted, ignoring acknowledged alerts
-    const fromAlertsOnly = computeNetworkHealthScore({
-      alerts: [
-        makeAlert({ id: 1, severity: "suspicious", status: "open" }),
-        makeAlert({ id: 2, severity: "suspicious", status: "acknowledged" }),
-        makeAlert({ id: 3, severity: "worth_a_look", status: "open" }),
-      ],
+  it("does not penalize stale open alerts (>6h) and exposes non-penalizing stale inbox count", () => {
+    const staleOnly = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 12,
+        suspicious_open: 5,
+        worth_a_look_open: 7,
+        recent_suspicious_open: 0,
+        recent_worth_a_look_open: 0,
+        recent_infra_suspicious_open: 0,
+        active_alert_window_hours: 6,
+      }),
+      routerStatus: makeRouterStatus(),
+      health: makeHealth(),
+      nowMs: NOW_MS,
     });
+
+    assert.equal(staleOnly.score, 100);
+    assert.equal(staleOnly.tone, "ok");
+    assert.equal(staleOnly.label, "Healthy");
+    assert.equal(staleOnly.totalPenalty, 0);
+    assert.deepEqual(staleOnly.reasons, []);
+    assert.equal(staleOnly.staleOpenAlerts, 12);
+
+    const mixedActiveAndStale = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 9,
+        suspicious_open: 4,
+        worth_a_look_open: 5,
+        recent_suspicious_open: 1,
+        recent_worth_a_look_open: 2,
+        recent_infra_suspicious_open: 0,
+        active_alert_window_hours: 6,
+      }),
+      routerStatus: makeRouterStatus(),
+      health: makeHealth(),
+      nowMs: NOW_MS,
+    });
+
     assert.equal(
-      fromAlertsOnly.score,
+      mixedActiveAndStale.score,
       100 -
         HEALTH_SCORE_WEIGHTS.suspiciousAlertEach -
+        2 * HEALTH_SCORE_WEIGHTS.worthALookAlertEach
+    );
+    assert.equal(mixedActiveAndStale.staleOpenAlerts, 6);
+  });
+
+  it("falls back gracefully to filtering alerts by last_seen_at within 6h when recent_* is absent", () => {
+    const res = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 5,
+        suspicious_open: 3,
+        worth_a_look_open: 2,
+        // recent_* omitted intentionally (older backend compatibility)
+      }),
+      alerts: [
+        makeAlert({
+          id: 1,
+          severity: "suspicious",
+          rule_id: "suspicious_domain",
+          last_seen_at: hoursAgoIso(1),
+        }),
+        makeAlert({
+          id: 2,
+          severity: "suspicious",
+          rule_id: "suspicious_domain",
+          last_seen_at: hoursAgoIso(6), // exact 6h boundary -> active
+        }),
+        makeAlert({
+          id: 3,
+          severity: "suspicious",
+          rule_id: "suspicious_domain",
+          last_seen_at: hoursAgoIso(6.01), // >6h -> stale
+        }),
+        makeAlert({
+          id: 4,
+          severity: "worth_a_look",
+          rule_id: "new_device",
+          last_seen_at: hoursAgoIso(12), // >6h -> stale
+        }),
+        makeAlert({
+          id: 5,
+          severity: "worth_a_look",
+          rule_id: "nxdomain_burst",
+          last_seen_at: hoursAgoIso(2),
+        }),
+        makeAlert({
+          id: 6,
+          severity: "suspicious",
+          rule_id: "suspicious_domain",
+          status: "acknowledged",
+          last_seen_at: hoursAgoIso(0.5),
+        }),
+      ],
+      routerStatus: makeRouterStatus(),
+      nowMs: NOW_MS,
+    });
+
+    // 2 recent DNS suspicious (-12) + 1 recent worth_a_look (-2) = -14 -> 86
+    assert.equal(
+      res.score,
+      100 -
+        2 * HEALTH_SCORE_WEIGHTS.suspiciousAlertEach -
         HEALTH_SCORE_WEIGHTS.worthALookAlertEach
     );
-    assert.equal(fromAlertsOnly.reasons.length, 2);
+    assert.equal(res.staleOpenAlerts, 2);
+
+    // Alerts missing timestamps fall back conservatively to counting as active
+    const missingTimestamps = computeNetworkHealthScore({
+      alerts: [
+        makeAlert({
+          id: 10,
+          severity: "suspicious",
+          rule_id: "suspicious_domain",
+          created_at: "",
+          last_seen_at: "",
+        }),
+      ],
+      nowMs: NOW_MS,
+    });
+    assert.equal(
+      missingTimestamps.score,
+      100 - HEALTH_SCORE_WEIGHTS.suspiciousAlertEach
+    );
+    assert.equal(missingTimestamps.staleOpenAlerts, 0);
+
+    // Legacy overview without recent_* and without alerts list falls back to totals
+    const legacyOverviewOnly = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 4,
+        suspicious_open: 2,
+        worth_a_look_open: 2,
+      }),
+      nowMs: NOW_MS,
+    });
+    assert.equal(
+      legacyOverviewOnly.score,
+      100 -
+        2 * HEALTH_SCORE_WEIGHTS.suspiciousAlertEach -
+        2 * HEALTH_SCORE_WEIGHTS.worthALookAlertEach
+    );
+    assert.equal(legacyOverviewOnly.staleOpenAlerts, 0);
+  });
+
+  it("penalizes active infrastructure suspicious alerts strongly and avoids double-counting direct checks", () => {
+    // Active servfail_spike (not covered by direct WAN/vital checks) carries -14 danger penalty
+    const servfailActive = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 2,
+        suspicious_open: 2,
+        recent_suspicious_open: 2,
+        recent_infra_suspicious_open: 1,
+        recent_worth_a_look_open: 0,
+      }),
+      alerts: [
+        makeAlert({
+          id: 1,
+          severity: "suspicious",
+          rule_id: "servfail_spike",
+          last_seen_at: hoursAgoIso(0.5),
+        }),
+        makeAlert({
+          id: 2,
+          severity: "suspicious",
+          rule_id: "suspicious_domain",
+          last_seen_at: hoursAgoIso(0.5),
+        }),
+      ],
+      routerStatus: makeRouterStatus(),
+      nowMs: NOW_MS,
+    });
+    assert.equal(
+      servfailActive.score,
+      100 -
+        HEALTH_SCORE_WEIGHTS.infraSuspiciousAlertEach -
+        HEALTH_SCORE_WEIGHTS.suspiciousAlertEach
+    );
+    assert.equal(servfailActive.reasons[0].id, "alerts_infra_suspicious");
+    assert.equal(servfailActive.reasons[0].tone, "danger");
+    assert.equal(servfailActive.reasons[1].id, "alerts_suspicious");
+    assert.equal(servfailActive.reasons[1].tone, "warn");
+
+    // 3 uncovered infra alerts cap at infraSuspiciousAlertMax (-28)
+    const infraCap = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 3,
+        suspicious_open: 3,
+        recent_suspicious_open: 3,
+        recent_infra_suspicious_open: 3,
+        recent_worth_a_look_open: 0,
+      }),
+      routerStatus: makeRouterStatus(),
+      nowMs: NOW_MS,
+    });
+    assert.equal(
+      infraCap.score,
+      100 - HEALTH_SCORE_WEIGHTS.infraSuspiciousAlertMax
+    );
+    assert.equal(infraCap.reasons.length, 1);
+    assert.equal(infraCap.reasons[0].id, "alerts_infra_suspicious");
+    assert.equal(infraCap.reasons[0].tone, "danger");
+
+    // Direct WAN down already deducts -45; a simultaneous wan_down alert must NOT double-penalize
+    const wanDirectAndAlert = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 1,
+        suspicious_open: 1,
+        recent_suspicious_open: 1,
+        recent_infra_suspicious_open: 1,
+        recent_worth_a_look_open: 0,
+      }),
+      alerts: [
+        makeAlert({
+          id: 1,
+          severity: "suspicious",
+          rule_id: "wan_down",
+          last_seen_at: hoursAgoIso(0.2),
+        }),
+      ],
+      routerStatus: makeRouterStatus({
+        latest: makeSnapshot({ wan_up: false }),
+      }),
+      nowMs: NOW_MS,
+    });
+    assert.equal(wanDirectAndAlert.score, 100 - HEALTH_SCORE_WEIGHTS.wanDown);
+    assert.equal(wanDirectAndAlert.tone, "danger");
+    assert.deepEqual(
+      wanDirectAndAlert.reasons.map((r) => r.id),
+      ["wan_down"]
+    );
+
+    // Same deduplication when alerts array is filtered/omitted
+    const wanDirectFilteredAlerts = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 1,
+        suspicious_open: 1,
+        recent_suspicious_open: 1,
+        recent_infra_suspicious_open: 1,
+        recent_worth_a_look_open: 0,
+      }),
+      routerStatus: makeRouterStatus({
+        latest: makeSnapshot({ wan_up: false }),
+      }),
+      nowMs: NOW_MS,
+    });
+    assert.equal(
+      wanDirectFilteredAlerts.score,
+      100 - HEALTH_SCORE_WEIGHTS.wanDown
+    );
+    assert.deepEqual(
+      wanDirectFilteredAlerts.reasons.map((r) => r.id),
+      ["wan_down"]
+    );
+
+    // WAN down + servfail_spike: wan_down is deduplicated, servfail_spike STILL penalizes -14
+    const wanPlusServfail = computeNetworkHealthScore({
+      overview: makeOverview({
+        open_alerts: 2,
+        suspicious_open: 2,
+        recent_suspicious_open: 2,
+        recent_infra_suspicious_open: 2,
+        recent_worth_a_look_open: 0,
+      }),
+      alerts: [
+        makeAlert({
+          id: 1,
+          severity: "suspicious",
+          rule_id: "wan_down",
+          last_seen_at: hoursAgoIso(0.2),
+        }),
+        makeAlert({
+          id: 2,
+          severity: "suspicious",
+          rule_id: "servfail_spike",
+          last_seen_at: hoursAgoIso(0.2),
+        }),
+      ],
+      routerStatus: makeRouterStatus({
+        latest: makeSnapshot({ wan_up: false }),
+      }),
+      nowMs: NOW_MS,
+    });
+    assert.equal(
+      wanPlusServfail.score,
+      100 -
+        HEALTH_SCORE_WEIGHTS.wanDown -
+        HEALTH_SCORE_WEIGHTS.infraSuspiciousAlertEach
+    );
+    assert.deepEqual(
+      wanPlusServfail.reasons.map((r) => r.id),
+      ["wan_down", "alerts_infra_suspicious"]
+    );
   });
 
   it("clamps extreme cumulative penalties to 0 and sorts severe reasons first", () => {
@@ -394,6 +706,9 @@ describe("computeNetworkHealthScore", () => {
       overview: makeOverview({
         suspicious_open: 6,
         worth_a_look_open: 10,
+        recent_suspicious_open: 6,
+        recent_worth_a_look_open: 10,
+        recent_infra_suspicious_open: 1,
         open_alerts: 16,
       }),
       routerStatus: makeRouterStatus({
@@ -414,6 +729,7 @@ describe("computeNetworkHealthScore", () => {
           recent: [],
         },
       }),
+      nowMs: NOW_MS,
     });
 
     assert.equal(meltdown.score, 0);
@@ -429,33 +745,58 @@ describe("computeNetworkHealthScore", () => {
   });
 
   it("respects ok / warn / danger tone thresholds accurately", () => {
-    // 100 - 15 (3 worth_a_look) = 85 -> ok
-    const atOkMin = computeNetworkHealthScore({
-      overview: makeOverview({ worth_a_look_open: 3 }),
+    // 100 - 14 (1 infra alert) = 86 -> ok
+    const aboveOkMin = computeNetworkHealthScore({
+      overview: makeOverview({
+        suspicious_open: 1,
+        recent_suspicious_open: 1,
+        recent_infra_suspicious_open: 1,
+      }),
+      nowMs: NOW_MS,
     });
-    assert.equal(atOkMin.score, 85);
-    assert.equal(atOkMin.tone, "ok");
+    assert.equal(aboveOkMin.score, 86);
+    assert.equal(aboveOkMin.tone, "ok");
 
-    // 100 - 16 (1 suspicious) = 84 -> warn
+    // 100 - 16 (partial WAN probe fail) = 84 -> warn
     const belowOkMin = computeNetworkHealthScore({
-      overview: makeOverview({ suspicious_open: 1 }),
+      routerStatus: makeRouterStatus({
+        wan_probes: {
+          overall_uptime_pct: 99.5,
+          avg_latency_ms: 14,
+          targets: [
+            makeProbeTarget({ target: "1.1.1.1", latest_success: true }),
+            makeProbeTarget({ target: "9.9.9.9", latest_success: false }),
+          ],
+          recent: [],
+        },
+      }),
+      nowMs: NOW_MS,
     });
     assert.equal(belowOkMin.score, 84);
     assert.equal(belowOkMin.tone, "warn");
 
-    // 100 - 32 (2 suspicious) - 8 (RAM warn) = 60 -> warn
+    // 100 - 28 (2 infra alerts) - 12 (2 DNS suspicious) = 60 -> warn
     const atWarnMin = computeNetworkHealthScore({
-      overview: makeOverview({ suspicious_open: 2 }),
-      routerStatus: makeRouterStatus({
-        latest: makeSnapshot({ mem_used_pct: 75 }),
+      overview: makeOverview({
+        suspicious_open: 4,
+        recent_suspicious_open: 4,
+        recent_infra_suspicious_open: 2,
       }),
+      nowMs: NOW_MS,
     });
     assert.equal(atWarnMin.score, 60);
     assert.equal(atWarnMin.tone, "warn");
 
-    // 100 - 42 (3 suspicious) = 58 -> danger
+    // 100 - 28 (2 infra alerts) - 12 (2 DNS suspicious) - 2 (1 worth_a_look) = 58 -> danger
     const belowWarnMin = computeNetworkHealthScore({
-      overview: makeOverview({ suspicious_open: 3 }),
+      overview: makeOverview({
+        suspicious_open: 4,
+        worth_a_look_open: 1,
+        recent_suspicious_open: 4,
+        recent_infra_suspicious_open: 2,
+        recent_worth_a_look_open: 1,
+      }),
+      nowMs: NOW_MS,
     });
     assert.equal(belowWarnMin.score, 58);
     assert.equal(belowWarnMin.tone, "danger");

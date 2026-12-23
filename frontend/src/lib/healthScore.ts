@@ -34,6 +34,7 @@ export interface NetworkHealthInput {
   routerStatus?: RouterStatusPayload | null;
   alerts?: AlertItem[] | null;
   health?: HealthStatus | null;
+  nowMs?: number;
 }
 
 export interface NetworkHealthResult {
@@ -44,12 +45,22 @@ export interface NetworkHealthResult {
   totalPenalty: number;
   reasons: HealthReason[];
   hasData: boolean;
+  staleOpenAlerts: number;
+  activeAlertWindowHours: number;
 }
+
+export const INFRA_ALERT_RULE_IDS: ReadonlySet<string> = new Set([
+  "wan_down",
+  "router_high_temp",
+  "router_high_memory",
+  "servfail_spike",
+]);
 
 export const HEALTH_SCORE_THRESHOLDS = {
   okMin: 85,
   warnMin: 60,
   telemetryStaleSeconds: 600,
+  activeAlertWindowHours: 6,
   wanUptimeWarnPct: 99,
   wanUptimeCriticalPct: 95,
   memWarnPct: 70,
@@ -74,10 +85,12 @@ export const HEALTH_SCORE_WEIGHTS = {
   loadWarn: 8,
   tempCritical: 16,
   tempWarn: 7,
-  suspiciousAlertEach: 16,
-  suspiciousAlertMax: 42,
-  worthALookAlertEach: 5,
-  worthALookAlertMax: 20,
+  infraSuspiciousAlertEach: 14,
+  infraSuspiciousAlertMax: 28,
+  suspiciousAlertEach: 6,
+  suspiciousAlertMax: 18,
+  worthALookAlertEach: 2,
+  worthALookAlertMax: 6,
 } as const;
 
 function formatAgeBrief(seconds: number | null | undefined): string {
@@ -102,19 +115,67 @@ function toneLabel(tone: HealthTone): NetworkHealthResult["label"] {
   return "Critical";
 }
 
+function parseAlertTimestampMs(alert: AlertItem): number | null {
+  const raw = alert.last_seen_at || alert.created_at;
+  if (!raw || typeof raw !== "string") return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function isAlertActiveInWindow(
+  alert: AlertItem,
+  referenceNowMs: number,
+  activeWindowMs: number
+): boolean {
+  const ts = parseAlertTimestampMs(alert);
+  if (ts === null) return true;
+  return referenceNowMs - ts <= activeWindowMs;
+}
+
+interface DirectInfraCoverage {
+  wanDown: boolean;
+  tempCritical: boolean;
+  memCritical: boolean;
+}
+
+function isInfraRuleCoveredByDirectCheck(
+  ruleId: string,
+  coverage: DirectInfraCoverage
+): boolean {
+  if (ruleId === "wan_down") return coverage.wanDown;
+  if (ruleId === "router_high_temp") return coverage.tempCritical;
+  if (ruleId === "router_high_memory") return coverage.memCritical;
+  return false;
+}
+
 export function computeNetworkHealthScore(
   input: NetworkHealthInput
 ): NetworkHealthResult {
-  const { overview, routerStatus, alerts, health } = input;
+  const { overview, routerStatus, alerts, health, nowMs } = input;
   const hasData = Boolean(
     overview || routerStatus || health || (alerts && alerts.length > 0)
   );
 
+  const activeAlertWindowHours =
+    typeof overview?.active_alert_window_hours === "number" &&
+    Number.isFinite(overview.active_alert_window_hours) &&
+    overview.active_alert_window_hours > 0
+      ? overview.active_alert_window_hours
+      : HEALTH_SCORE_THRESHOLDS.activeAlertWindowHours;
+  const activeWindowMs = activeAlertWindowHours * 3600 * 1000;
+  const referenceNowMs =
+    typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+
   const reasons: HealthReason[] = [];
   const latest = routerStatus?.latest ?? null;
 
+  let hasDirectWanDown = false;
+  let hasDirectMemCritical = false;
+  let hasDirectTempCritical = false;
+
   // 1. Router-reported WAN link status
   if (latest && latest.wan_up === false) {
+    hasDirectWanDown = true;
     const ifaceHint = latest.wan_device ? ` (${latest.wan_device})` : "";
     reasons.push({
       id: "wan_down",
@@ -134,6 +195,7 @@ export function computeNetworkHealthScore(
     probeTargets.length > 0 && failingTargets.length === probeTargets.length;
 
   if (allTargetsFailing) {
+    hasDirectWanDown = true;
     const names = failingTargets.map((t) => t.target).join(", ");
     reasons.push({
       id: "wan_probes_down",
@@ -219,6 +281,7 @@ export function computeNetworkHealthScore(
     ) {
       const memPct = latest.mem_used_pct;
       if (memPct >= HEALTH_SCORE_THRESHOLDS.memCriticalPct) {
+        hasDirectMemCritical = true;
         reasons.push({
           id: "router_mem_critical",
           label: `Router RAM ${Math.round(memPct)}%`,
@@ -265,6 +328,7 @@ export function computeNetworkHealthScore(
     if (latest.temp_c != null && Number.isFinite(latest.temp_c)) {
       const tempC = latest.temp_c;
       if (tempC >= HEALTH_SCORE_THRESHOLDS.tempCriticalC) {
+        hasDirectTempCritical = true;
         reasons.push({
           id: "router_temp_critical",
           label: `Router temp ${tempC.toFixed(1)}°C`,
@@ -286,41 +350,166 @@ export function computeNetworkHealthScore(
     }
   }
 
-  // 5. Open alerts (prefer overview totals so active alert filters don't hide open alerts)
+  // 5. Open alerts (time-decayed active window, infrastructure-first split)
   const openAlertsFromList = (alerts ?? []).filter((a) => a.status === "open");
-  const suspiciousOpen =
+  const openSuspiciousFromList = openAlertsFromList.filter(
+    (a) => a.severity === "suspicious"
+  );
+  const openWorthFromList = openAlertsFromList.filter(
+    (a) => a.severity === "worth_a_look"
+  );
+
+  const recentOpenSuspiciousFromList = openSuspiciousFromList.filter((a) =>
+    isAlertActiveInWindow(a, referenceNowMs, activeWindowMs)
+  );
+  const recentOpenWorthFromList = openWorthFromList.filter((a) =>
+    isAlertActiveInWindow(a, referenceNowMs, activeWindowMs)
+  );
+  const visibleRecentInfraSuspicious = recentOpenSuspiciousFromList.filter((a) =>
+    INFRA_ALERT_RULE_IDS.has(a.rule_id)
+  );
+
+  const totalSuspiciousOpen =
     typeof overview?.suspicious_open === "number"
       ? Math.max(0, overview.suspicious_open)
-      : openAlertsFromList.filter((a) => a.severity === "suspicious").length;
-  const worthALookOpen =
+      : openSuspiciousFromList.length;
+  const totalWorthALookOpen =
     typeof overview?.worth_a_look_open === "number"
       ? Math.max(0, overview.worth_a_look_open)
-      : openAlertsFromList.filter((a) => a.severity === "worth_a_look").length;
+      : openWorthFromList.length;
 
-  if (suspiciousOpen > 0) {
+  let recentSuspiciousOpen: number;
+  if (typeof overview?.recent_suspicious_open === "number") {
+    recentSuspiciousOpen = Math.max(0, overview.recent_suspicious_open);
+  } else if (
+    openSuspiciousFromList.length > 0 &&
+    openSuspiciousFromList.some((a) => parseAlertTimestampMs(a) !== null)
+  ) {
+    recentSuspiciousOpen = recentOpenSuspiciousFromList.length;
+  } else {
+    recentSuspiciousOpen = totalSuspiciousOpen;
+  }
+
+  let recentWorthALookOpen: number;
+  if (typeof overview?.recent_worth_a_look_open === "number") {
+    recentWorthALookOpen = Math.max(0, overview.recent_worth_a_look_open);
+  } else if (
+    openWorthFromList.length > 0 &&
+    openWorthFromList.some((a) => parseAlertTimestampMs(a) !== null)
+  ) {
+    recentWorthALookOpen = recentOpenWorthFromList.length;
+  } else {
+    recentWorthALookOpen = totalWorthALookOpen;
+  }
+
+  let recentInfraSuspiciousOpen: number;
+  if (typeof overview?.recent_infra_suspicious_open === "number") {
+    recentInfraSuspiciousOpen = Math.min(
+      recentSuspiciousOpen,
+      Math.max(0, overview.recent_infra_suspicious_open)
+    );
+  } else {
+    recentInfraSuspiciousOpen = Math.min(
+      recentSuspiciousOpen,
+      visibleRecentInfraSuspicious.length
+    );
+  }
+
+  const recentAdvisorySuspiciousOpen = Math.max(
+    0,
+    recentSuspiciousOpen - recentInfraSuspiciousOpen
+  );
+
+  const staleOpenAlerts = Math.max(
+    0,
+    totalSuspiciousOpen +
+      totalWorthALookOpen -
+      (recentSuspiciousOpen + recentWorthALookOpen)
+  );
+
+  // Deduplicate active infra suspicious alerts against direct WAN/vital checks
+  const directCoverage: DirectInfraCoverage = {
+    wanDown: hasDirectWanDown,
+    tempCritical: hasDirectTempCritical,
+    memCritical: hasDirectMemCritical,
+  };
+  const directCoveredSlots =
+    (directCoverage.wanDown ? 1 : 0) +
+    (directCoverage.tempCritical ? 1 : 0) +
+    (directCoverage.memCritical ? 1 : 0);
+
+  let effectiveInfraSuspicious = 0;
+  if (recentInfraSuspiciousOpen > 0) {
+    if (visibleRecentInfraSuspicious.length >= recentInfraSuspiciousOpen) {
+      const uncoveredVisible = visibleRecentInfraSuspicious.filter(
+        (a) => !isInfraRuleCoveredByDirectCheck(a.rule_id, directCoverage)
+      ).length;
+      effectiveInfraSuspicious = Math.min(
+        recentInfraSuspiciousOpen,
+        uncoveredVisible
+      );
+    } else {
+      const coveredRuleTypes = new Set<string>();
+      let uncoveredVisible = 0;
+      for (const alert of visibleRecentInfraSuspicious) {
+        if (isInfraRuleCoveredByDirectCheck(alert.rule_id, directCoverage)) {
+          coveredRuleTypes.add(alert.rule_id);
+        } else {
+          uncoveredVisible += 1;
+        }
+      }
+      const unseenInfra = Math.max(
+        0,
+        recentInfraSuspiciousOpen - visibleRecentInfraSuspicious.length
+      );
+      const remainingDirectSlots = Math.max(
+        0,
+        directCoveredSlots - coveredRuleTypes.size
+      );
+      const uncoveredUnseen = Math.max(0, unseenInfra - remainingDirectSlots);
+      effectiveInfraSuspicious = uncoveredVisible + uncoveredUnseen;
+    }
+  }
+
+  if (effectiveInfraSuspicious > 0) {
     const penalty = Math.min(
-      HEALTH_SCORE_WEIGHTS.suspiciousAlertMax,
-      suspiciousOpen * HEALTH_SCORE_WEIGHTS.suspiciousAlertEach
+      HEALTH_SCORE_WEIGHTS.infraSuspiciousAlertMax,
+      effectiveInfraSuspicious * HEALTH_SCORE_WEIGHTS.infraSuspiciousAlertEach
     );
     reasons.push({
-      id: "alerts_suspicious",
-      label: `${suspiciousOpen} suspicious ${suspiciousOpen === 1 ? "alert" : "alerts"}`,
-      detail: `${suspiciousOpen} open suspicious ${suspiciousOpen === 1 ? "alert needs" : "alerts need"} review.`,
+      id: "alerts_infra_suspicious",
+      label: `${effectiveInfraSuspicious} infra ${effectiveInfraSuspicious === 1 ? "alert" : "alerts"}`,
+      detail: `${effectiveInfraSuspicious} active infrastructure suspicious ${effectiveInfraSuspicious === 1 ? "alert" : "alerts"} in the last ${activeAlertWindowHours}h.`,
       penalty,
       tone: "danger",
       target: { tab: "alerts", alertFilter: "suspicious" },
     });
   }
 
-  if (worthALookOpen > 0) {
+  if (recentAdvisorySuspiciousOpen > 0) {
+    const penalty = Math.min(
+      HEALTH_SCORE_WEIGHTS.suspiciousAlertMax,
+      recentAdvisorySuspiciousOpen * HEALTH_SCORE_WEIGHTS.suspiciousAlertEach
+    );
+    reasons.push({
+      id: "alerts_suspicious",
+      label: `${recentAdvisorySuspiciousOpen} suspicious ${recentAdvisorySuspiciousOpen === 1 ? "alert" : "alerts"}`,
+      detail: `${recentAdvisorySuspiciousOpen} active DNS/advisory suspicious ${recentAdvisorySuspiciousOpen === 1 ? "alert" : "alerts"} in the last ${activeAlertWindowHours}h (capped at -${HEALTH_SCORE_WEIGHTS.suspiciousAlertMax}).`,
+      penalty,
+      tone: "warn",
+      target: { tab: "alerts", alertFilter: "suspicious" },
+    });
+  }
+
+  if (recentWorthALookOpen > 0) {
     const penalty = Math.min(
       HEALTH_SCORE_WEIGHTS.worthALookAlertMax,
-      worthALookOpen * HEALTH_SCORE_WEIGHTS.worthALookAlertEach
+      recentWorthALookOpen * HEALTH_SCORE_WEIGHTS.worthALookAlertEach
     );
     reasons.push({
       id: "alerts_worth_a_look",
-      label: `${worthALookOpen} worth-a-look ${worthALookOpen === 1 ? "alert" : "alerts"}`,
-      detail: `${worthALookOpen} open worth-a-look ${worthALookOpen === 1 ? "alert" : "alerts"}.`,
+      label: `${recentWorthALookOpen} worth-a-look ${recentWorthALookOpen === 1 ? "alert" : "alerts"}`,
+      detail: `${recentWorthALookOpen} active worth-a-look ${recentWorthALookOpen === 1 ? "alert" : "alerts"} in the last ${activeAlertWindowHours}h.`,
       penalty,
       tone: "warn",
       target: { tab: "alerts", alertFilter: "worth_a_look" },
@@ -343,7 +532,9 @@ export function computeNetworkHealthScore(
   const summary = !hasData
     ? "Waiting for router and collector data."
     : reasons.length === 0
-    ? "All monitored WAN, router, and alert signals look healthy."
+    ? staleOpenAlerts > 0
+      ? "Live WAN, router, and recent alert signals look healthy."
+      : "All monitored WAN, router, and alert signals look healthy."
     : `${reasons.length} active ${reasons.length === 1 ? "factor" : "factors"} impacting network health — click a chip to inspect.`;
 
   return {
@@ -354,5 +545,7 @@ export function computeNetworkHealthScore(
     totalPenalty,
     reasons,
     hasData,
+    staleOpenAlerts,
+    activeAlertWindowHours,
   };
 }
