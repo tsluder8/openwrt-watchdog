@@ -29,8 +29,13 @@ WATCHDOG_LOG_SIZE_KB="${WATCHDOG_LOG_SIZE_KB:-}"
 INGEST_BASE_URL="${WATCHDOG_INGEST_SCHEME}://${WATCHDOG_HOST}:${WATCHDOG_INGEST_PORT}"
 
 TMP_PAYLOAD=""
-LOCK_DIR="/tmp/watchdog-shipper.lock"
+LOCK_FILE="${WATCHDOG_LOCK_FILE:-/tmp/watchdog-shipper.lock}"
+LOCK_STALE_MINUTES="${WATCHDOG_LOCK_STALE_MINUTES:-5}"
+case "${LOCK_STALE_MINUTES}" in
+  ''|*[!0-9]*) LOCK_STALE_MINUTES=5 ;;
+esac
 LOCK_HELD=0
+LOCK_MODE=""
 
 cleanup_tmp() {
   if [ -n "${TMP_PAYLOAD}" ]; then
@@ -41,8 +46,15 @@ cleanup_tmp() {
 
 release_lock() {
   if [ "${LOCK_HELD}" = "1" ]; then
-    rm -rf "${LOCK_DIR}"
+    if [ "${LOCK_MODE}" = "flock" ]; then
+      # Remove lockfile while still holding fd 9, then release fd 9.
+      rm -f "${LOCK_FILE}"
+      exec 9>&-
+    else
+      rmdir "${LOCK_FILE}" 2>/dev/null || rm -rf "${LOCK_FILE}"
+    fi
     LOCK_HELD=0
+    LOCK_MODE=""
   fi
 }
 
@@ -53,31 +65,62 @@ cleanup_all() {
 
 trap cleanup_all EXIT INT TERM
 
+is_lock_dir_stale() {
+  [ -d "${LOCK_FILE}" ] || return 1
+  if command -v find >/dev/null 2>&1; then
+    _stale="$(find "${LOCK_FILE}" -prune -mmin "+${LOCK_STALE_MINUTES}" 2>/dev/null || true)"
+    if [ -n "${_stale}" ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+acquire_lock_mkdir() {
+  if mkdir "${LOCK_FILE}" 2>/dev/null; then
+    LOCK_MODE="mkdir"
+    LOCK_HELD=1
+    return 0
+  fi
+  if is_lock_dir_stale; then
+    # Serialize stale-lock recovery with an atomic guard directory and re-check
+    # age inside the guard so two contenders cannot race to delete a fresh lock.
+    _recover_dir="${LOCK_FILE}.recover"
+    if mkdir "${_recover_dir}" 2>/dev/null; then
+      if is_lock_dir_stale; then
+        rm -rf "${LOCK_FILE}"
+        if mkdir "${LOCK_FILE}" 2>/dev/null; then
+          LOCK_MODE="mkdir"
+          LOCK_HELD=1
+          rmdir "${_recover_dir}" 2>/dev/null || true
+          return 0
+        fi
+      fi
+      rmdir "${_recover_dir}" 2>/dev/null || true
+    fi
+  fi
+  # Another cron invocation is already running; skip cleanly instead of piling up.
+  exit 0
+}
+
 acquire_lock() {
   if [ "${LOCK_HELD}" = "1" ]; then
     return 0
   fi
-  if mkdir "${LOCK_DIR}" 2>/dev/null; then
-    printf '%s\n' "$$" > "${LOCK_DIR}/pid"
-    LOCK_HELD=1
-    return 0
-  fi
-  _old_pid=""
-  if [ -r "${LOCK_DIR}/pid" ]; then
-    _old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
-  fi
-  if [ -n "${_old_pid}" ] && kill -0 "${_old_pid}" 2>/dev/null; then
+  # Prefer kernel-enforced non-blocking flock (automatically released on exit,
+  # crash, or SIGKILL with zero stale-lock or PID-reuse hazards).
+  if command -v flock >/dev/null 2>&1 && [ ! -d "${LOCK_FILE}" ]; then
+    exec 9>>"${LOCK_FILE}"
+    if flock -n 9; then
+      LOCK_MODE="flock"
+      LOCK_HELD=1
+      return 0
+    fi
+    exec 9>&-
     # Another cron invocation is already running; skip cleanly instead of piling up.
     exit 0
   fi
-  # Stale lock left behind by a crashed/killed run; clear and retry once.
-  rm -rf "${LOCK_DIR}"
-  if mkdir "${LOCK_DIR}" 2>/dev/null; then
-    printf '%s\n' "$$" > "${LOCK_DIR}/pid"
-    LOCK_HELD=1
-    return 0
-  fi
-  exit 0
+  acquire_lock_mkdir
 }
 
 make_tmp_payload() {
