@@ -528,3 +528,255 @@ Read `{settings.repo_root}/NETWORK_CONTEXT.md` first, and query `{settings.db_pa
         "markdown": markdown,
         "candidate_domains": candidate_domains,
     }
+
+
+def _severity_rank(severity: str) -> int:
+    if severity == "suspicious":
+        return 3
+    if severity == "worth_a_look":
+        return 2
+    return 1
+
+
+def build_alerts_batch_prompt(
+    db: WatchdogDB,
+    settings: Settings,
+    *,
+    status: str = "open",
+    severity: str = "all",
+    rule_id: str | None = None,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Build a batch triage prompt across open/filtered alerts grouped by rule
+    with all extracted domains and batch OpenWrt dnsmasq block/remediation options.
+    """
+    raw_alerts = db.list_alerts(status=status, severity=severity, limit=limit)
+    rule_filter = (rule_id or "").strip()
+    alerts = (
+        [a for a in raw_alerts if a.get("rule_id") == rule_filter]
+        if rule_filter
+        else raw_alerts
+    )
+
+    active_mutes = db.list_mute_rules()
+
+    # Resolve device display labels once per unique MAC
+    device_cache: dict[str, dict[str, Any] | None] = {}
+    for a in alerts:
+        mac = a.get("client_mac")
+        if mac and mac not in device_cache:
+            device_cache[mac] = db.get_device(mac)
+
+    def _client_label(a: dict[str, Any]) -> str:
+        mac = a.get("client_mac")
+        dev = device_cache.get(mac) if mac else None
+        if dev:
+            name = _sanitize_inline(
+                dev.get("custom_name") or dev.get("hostname") or dev.get("ip") or mac,
+                max_len=64,
+            )
+            ip = _sanitize_inline(dev.get("ip") or a.get("client_ip") or "", max_len=40)
+            return f"{name} ({ip})" if ip and ip != name else name
+        return _sanitize_inline(a.get("client_ip") or mac or "router/global", max_len=64)
+
+    # Aggregate alerts by rule and extract batch candidate domains
+    by_rule: dict[str, list[dict[str, Any]]] = {}
+    domain_stats: dict[str, dict[str, Any]] = {}
+    total_hits = 0
+    suspicious_count = 0
+    worth_count = 0
+    unique_clients: set[str] = set()
+
+    for a in alerts:
+        rid = str(a.get("rule_id") or "unknown")
+        by_rule.setdefault(rid, []).append(a)
+        hits = max(1, int(a.get("hit_count") or 1))
+        total_hits += hits
+        sev = str(a.get("severity") or "normal")
+        if sev == "suspicious":
+            suspicious_count += 1
+        elif sev == "worth_a_look":
+            worth_count += 1
+
+        clabel = _client_label(a)
+        unique_clients.add(clabel)
+
+        # Extract candidate domains from this alert's evidence (no per-alert DB fan-out)
+        ev_domains = _extract_alert_candidate_domains(a, [])
+        for dom in ev_domains:
+            entry = domain_stats.setdefault(
+                dom,
+                {
+                    "domain": dom,
+                    "severity": sev,
+                    "rules": set(),
+                    "hits": 0,
+                    "alert_count": 0,
+                    "clients": [],
+                },
+            )
+            if _severity_rank(sev) > _severity_rank(entry["severity"]):
+                entry["severity"] = sev
+            entry["rules"].add(rid)
+            entry["hits"] += hits
+            entry["alert_count"] += 1
+            if clabel not in entry["clients"] and len(entry["clients"]) < 4:
+                entry["clients"].append(clabel)
+
+    # Sort extracted domains: suspicious first, then hits desc, alert_count desc, alpha
+    sorted_domains = sorted(
+        domain_stats.values(),
+        key=lambda d: (
+            -_severity_rank(d["severity"]),
+            -d["hits"],
+            -d["alert_count"],
+            d["domain"],
+        ),
+    )
+    candidate_domains = [d["domain"] for d in sorted_domains[:25]]
+
+    if sorted_domains:
+        domain_rows = [
+            "| Domain | Severity | Rules | Hits | Devices |",
+            "|---|---|---|---|---|",
+        ]
+        for d in sorted_domains[:50]:
+            rules_str = ", ".join(sorted(d["rules"]))
+            clients_str = ", ".join(d["clients"])
+            domain_rows.append(
+                f"| `{d['domain']}` | `{_sanitize_inline(d['severity'], max_len=24)}` "
+                f"| `{_sanitize_inline(rules_str, max_len=80)}` | {d['hits']} "
+                f"| {_sanitize_inline(clients_str, max_len=120)} |"
+            )
+        if len(sorted_domains) > 50:
+            domain_rows.append(
+                f"\n*(+{len(sorted_domains) - 50} more domains in `alerts.evidence_json`)*"
+            )
+        domain_table = "\n".join(domain_rows)
+    else:
+        domain_table = "- (no external block-candidate domains extracted from alert evidence)"
+
+    # Sort rule groups: highest severity desc, alert count desc, rule_id asc
+    sorted_groups = sorted(
+        by_rule.items(),
+        key=lambda kv: (
+            -max(_severity_rank(str(a.get("severity") or "normal")) for a in kv[1]),
+            -len(kv[1]),
+            kv[0],
+        ),
+    )
+
+    rule_sections: list[str] = []
+    for rid, items in sorted_groups:
+        top_sev = max(
+            (str(a.get("severity") or "normal") for a in items),
+            key=_severity_rank,
+        )
+        group_hits = sum(max(1, int(a.get("hit_count") or 1)) for a in items)
+        group_lines = [
+            f"### `{_sanitize_inline(rid, max_len=64)}` "
+            f"({len(items)} alerts, {group_hits} hits, highest: `{top_sev}`)"
+        ]
+        for a in items[:15]:
+            doms = _extract_alert_candidate_domains(a, [])
+            dom_hint = (
+                f" — domains: {', '.join(f'`{d}`' for d in doms[:3])}"
+                if doms
+                else ""
+            )
+            group_lines.append(
+                f"- #{a['id']} [`{_sanitize_inline(a['severity'], max_len=24)}`, "
+                f"{int(a.get('hit_count', 1))}x, `{_sanitize_inline(a.get('last_seen_at') or a['created_at'], max_len=19)}`] "
+                f"**{_client_label(a)}**: {_sanitize_inline(a['title'], max_len=140)}{dom_hint}"
+            )
+        if len(items) > 15:
+            group_lines.append(f"- *(+{len(items) - 15} more alerts for `{_sanitize_inline(rid, max_len=64)}`)*")
+        rule_sections.append("\n".join(group_lines))
+
+    grouped_alerts_md = (
+        "\n\n".join(rule_sections) if rule_sections else "- (no matching alerts)"
+    )
+
+    mute_summary = (
+        "\n".join(
+            f"  - `{_sanitize_inline(m['rule_id'], max_len=64)}` "
+            f"(mac=`{_sanitize_inline(m['client_mac'], max_len=64)}`, "
+            f"domain=`{_sanitize_inline(m['domain_suffix'], max_len=255)}`)"
+            for m in active_mutes[:15]
+        )
+        or "  - (none)"
+    )
+
+    scope_parts = [f"status={status}", f"severity={severity}"]
+    if rule_filter:
+        scope_parts.append(f"rule={_sanitize_inline(rule_filter, max_len=64)}")
+    scope_desc = ", ".join(scope_parts)
+    highest_batch_sev = (
+        "suspicious"
+        if suspicious_count > 0
+        else ("worth_a_look" if worth_count > 0 else "normal")
+    )
+
+    markdown = f"""# Batch Triage: OpenWrt Watchdog Alerts ({len(alerts)} alerts)
+
+{_SAFETY_PREAMBLE}
+
+Read `{settings.repo_root}/NETWORK_CONTEXT.md` first for the full SQLite schema and read-only query recipes.
+Inspect the live database in read-only mode at `{settings.db_path}` (`sqlite3 -readonly`) if you need deeper per-client DNS context.
+
+<untrusted_network_data>
+## Batch Scope
+- **Filter:** {scope_desc}
+- **Total Alerts:** {len(alerts)} ({suspicious_count} suspicious, {worth_count} worth-a-look; {total_hits} total hits across {len(unique_clients)} devices)
+- **Unique Candidate Domains Extracted:** {len(sorted_domains)}
+
+## Batch of Candidate Domains to Investigate
+{domain_table}
+
+## Alerts Grouped by Rule
+{grouped_alerts_md}
+
+## Active Mute / Allowlist Rules
+{mute_summary}
+</untrusted_network_data>
+
+## What I Need Explained (Group by Recommended Action)
+Investigate the full batch of domains and alerts above and **organize your response by recommended action**:
+1. **Block on OpenWrt `dnsmasq`** — suspicious, malicious, DGA/tunneling, or unwanted tracker/telemetry domains worth blocking. Explain what each domain is, which device keeps calling it, and note any collateral breakage risk if blocking a parent domain.
+2. **Acknowledge & Mute (Benign / Expected)** — legitimate cloud/OS/CDN/browser traffic (e.g. Apple/Mozilla DoH canaries, normal update bursts). Specify the recommended Watchdog mute scope (domain, device, or rule) and duration (24h, 7d, or permanent).
+3. **Investigate Device Further** — clients showing suspicious behavior, broken retry loops, or router/WAN infrastructure issues that need hands-on follow-up.
+
+## Offer Batch Remediation (Ask Me Before Executing)
+After presenting the action-grouped triage summary, **wait for my explicit confirmation** before executing any mutating command, and offer ready-to-run commands for the exact domains I approve:
+1. **Batch-block approved domains on OpenWrt `dnsmasq`** (idempotent, returns NXDOMAIN for each domain and its subdomains):
+   ```bash
+   ssh root@192.168.1.1 'for d in <domain1> <domain2>; do uci del_list dhcp.@dnsmasq[0].address="/$d/" 2>/dev/null; uci add_list dhcp.@dnsmasq[0].address="/$d/"; done && uci commit dhcp && /etc/init.d/dnsmasq restart'
+   ```
+   Reversible batch undo command:
+   ```bash
+   ssh root@192.168.1.1 'for d in <domain1> <domain2>; do uci del_list dhcp.@dnsmasq[0].address="/$d/"; done && uci commit dhcp && /etc/init.d/dnsmasq restart'
+   ```
+2. **Acknowledge / mute benign alerts in Watchdog** once I confirm which rule groups or domains to silence.
+"""
+    title = (
+        f"Explain {rule_filter} ({len(alerts)} alerts)"
+        if rule_filter
+        else f"Explain All Alerts ({len(alerts)} alerts, {len(sorted_domains)} domains)"
+    )
+    safe_rule_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", rule_filter).strip("-")
+    filename = (
+        f"openwrt-alerts-{safe_rule_slug}.md"
+        if safe_rule_slug
+        else "openwrt-alerts-batch.md"
+    )
+    return {
+        "kind": "slice",
+        "target": "filtered",
+        "title": title,
+        "filename": filename,
+        "uri": _build_uri("slice", "filtered"),
+        "markdown": markdown,
+        "severity": highest_batch_sev,
+        "candidate_domains": candidate_domains,
+        "alert_count": len(alerts),
+    }

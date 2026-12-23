@@ -546,6 +546,7 @@ export interface ExplainPayload {
   markdown: string;
   severity?: string;
   candidate_domains?: string[];
+  alert_count?: number;
 }
 
 export interface LogFilters {
@@ -720,6 +721,16 @@ export const api = {
   },
   reopenAlert: (id: number) => fetchJson<AlertItem>(`/api/alerts/${id}/reopen`, { method: "POST" }),
   explainAlert: (id: number) => fetchJson<ExplainPayload>(`/api/alerts/${id}/explain`),
+  explainAlertsBatch: (body?: {
+    status?: "open" | "acknowledged" | "all";
+    severity?: "all" | "normal" | "worth_a_look" | "suspicious";
+    rule_id?: string;
+    limit?: number;
+  }) =>
+    fetchJson<ExplainPayload>("/api/alerts/explain", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
   getMutes: () => fetchJson<MuteRule[]>("/api/mutes"),
   createMute: (body: {
     rule_id: string;

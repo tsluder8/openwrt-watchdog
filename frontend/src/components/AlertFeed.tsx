@@ -24,6 +24,7 @@ interface Props {
   ) => Promise<void>;
   onReopen: (id: number) => void;
   onExplain: (id: number) => void;
+  onExplainAll: (opts?: { rule_id?: string }) => Promise<void>;
   onMute: (alert: AlertItem, mode: "24h" | "device" | "domain") => void;
   onCreateMute: (body: {
     rule_id: string;
@@ -90,6 +91,7 @@ export function AlertFeed({
   onAckAndMuteRule,
   onReopen,
   onExplain,
+  onExplainAll,
   onMute,
   onCreateMute,
   onDeleteMute,
@@ -111,6 +113,7 @@ export function AlertFeed({
   const [scopedBusy, setScopedBusy] = useState<"worth_a_look" | "stale" | null>(
     null
   );
+  const [explainAllBusy, setExplainAllBusy] = useState(false);
   const [busyRuleId, setBusyRuleId] = useState<string | null>(null);
   const lastScrolledAlertIdRef = useRef<number | null>(null);
 
@@ -264,6 +267,24 @@ export function AlertFeed({
     setBusyRuleId(targetRuleId);
     try {
       await onAckAndMuteRule(targetRuleId, hours);
+    } finally {
+      setBusyRuleId((cur) => (cur === targetRuleId ? null : cur));
+    }
+  };
+
+  const handleExplainAllClick = async () => {
+    setExplainAllBusy(true);
+    try {
+      await onExplainAll();
+    } finally {
+      setExplainAllBusy(false);
+    }
+  };
+
+  const handleExplainGroupClick = async (targetRuleId: string) => {
+    setBusyRuleId(targetRuleId);
+    try {
+      await onExplainAll({ rule_id: targetRuleId });
     } finally {
       setBusyRuleId((cur) => (cur === targetRuleId ? null : cur));
     }
@@ -499,6 +520,24 @@ export function AlertFeed({
             placeholder="Search alerts, rules, IP, MAC..."
             className="w-full sm:w-56 text-xs px-2.5 py-1 rounded-md bg-[var(--card)] border border-[var(--border)] text-[var(--fg)] placeholder:text-[var(--muted)] focus:outline-none focus:border-[var(--primary)]"
           />
+
+          {alerts.length > 0 && (
+            <button
+              type="button"
+              disabled={explainAllBusy}
+              onClick={handleExplainAllClick}
+              title="Send all matching alerts and extracted domains to the agent grouped by recommended actions"
+              className="text-xs px-3 py-1 rounded-md bg-[var(--primary)] text-[var(--primary-fg)] font-medium hover:opacity-90 disabled:opacity-50 transition cursor-pointer"
+            >
+              {explainAllBusy ? (
+                "Preparing..."
+              ) : (
+                <>
+                  ⚡ Explain All (<span className="mono">{alerts.length}</span>)
+                </>
+              )}
+            </button>
+          )}
 
           {filter === "all" && worthALookCount > 0 && (
             <button
@@ -770,38 +809,49 @@ export function AlertFeed({
                     )}
                   </button>
 
-                  {filter !== "acknowledged" && group.openCount > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={isGroupBusy}
-                        onClick={() => handleAckRuleGroup(group.ruleId)}
-                        className="text-xs px-2.5 py-1 rounded-md bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--fg)] disabled:opacity-50 transition cursor-pointer"
-                      >
-                        {isGroupBusy ? "Working..." : "Ack all"}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isGroupBusy}
-                        onClick={() =>
-                          handleAckAndMuteGroup(group.ruleId, MUTE_7D_HOURS)
-                        }
-                        className="text-xs px-2.5 py-1 rounded-md bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--warning)] text-[var(--muted)] hover:text-[var(--fg)] disabled:opacity-50 transition cursor-pointer"
-                      >
-                        Ack &amp; Mute 7d
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isGroupBusy}
-                        onClick={() =>
-                          handleAckAndMuteGroup(group.ruleId, null)
-                        }
-                        className="text-xs px-2.5 py-1 rounded-md bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--error)] text-[var(--muted)] hover:text-[var(--fg)] disabled:opacity-50 transition cursor-pointer"
-                      >
-                        Ack &amp; Mute Forever
-                      </button>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isGroupBusy}
+                      onClick={() => handleExplainGroupClick(group.ruleId)}
+                      title={`Explain all ${group.alertCount} ${group.ruleId} alert(s) grouped by recommended action`}
+                      className="text-xs px-2.5 py-1 rounded-md bg-[var(--primary)]/15 border border-[var(--primary)]/50 hover:border-[var(--primary)] text-[var(--primary)] font-medium disabled:opacity-50 transition cursor-pointer"
+                    >
+                      ⚡ Explain
+                    </button>
+                    {filter !== "acknowledged" && group.openCount > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={isGroupBusy}
+                          onClick={() => handleAckRuleGroup(group.ruleId)}
+                          className="text-xs px-2.5 py-1 rounded-md bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--fg)] disabled:opacity-50 transition cursor-pointer"
+                        >
+                          {isGroupBusy ? "Working..." : "Ack all"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isGroupBusy}
+                          onClick={() =>
+                            handleAckAndMuteGroup(group.ruleId, MUTE_7D_HOURS)
+                          }
+                          className="text-xs px-2.5 py-1 rounded-md bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--warning)] text-[var(--muted)] hover:text-[var(--fg)] disabled:opacity-50 transition cursor-pointer"
+                        >
+                          Ack &amp; Mute 7d
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isGroupBusy}
+                          onClick={() =>
+                            handleAckAndMuteGroup(group.ruleId, null)
+                          }
+                          className="text-xs px-2.5 py-1 rounded-md bg-[var(--bg)] border border-[var(--border)] hover:border-[var(--error)] text-[var(--muted)] hover:text-[var(--fg)] disabled:opacity-50 transition cursor-pointer"
+                        >
+                          Ack &amp; Mute Forever
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
 
                 {isGroupExpanded && (

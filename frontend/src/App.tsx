@@ -1415,6 +1415,26 @@ export default function App() {
                       handleApiError(e, "Explain failed");
                     }
                   }}
+                  onExplainAll={async (opts) => {
+                    try {
+                      const statusParam =
+                        alertFilter === "acknowledged" ? "acknowledged" : "open";
+                      const sevParam =
+                        alertFilter === "suspicious" ||
+                        alertFilter === "worth_a_look"
+                          ? alertFilter
+                          : "all";
+                      setExplainPayload(
+                        await api.explainAlertsBatch({
+                          status: statusParam,
+                          severity: sevParam,
+                          rule_id: opts?.rule_id,
+                        })
+                      );
+                    } catch (e) {
+                      handleApiError(e, "Batch explain failed");
+                    }
+                  }}
                   onMute={handleMuteAlert}
                   onCreateMute={async (body) => {
                     try {

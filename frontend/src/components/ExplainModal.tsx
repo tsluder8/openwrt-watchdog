@@ -14,12 +14,21 @@ function buildOpenWrtBlockCmd(domain: string): string {
   return `ssh root@192.168.1.1 "uci del_list dhcp.@dnsmasq[0].address='/${clean}/' 2>/dev/null; uci add_list dhcp.@dnsmasq[0].address='/${clean}/' && uci commit dhcp && /etc/init.d/dnsmasq restart"`;
 }
 
+function buildOpenWrtBatchBlockCmd(domains: string[]): string {
+  const clean = domains
+    .map((d) => d.trim().toLowerCase().replace(/\.+$/, ""))
+    .filter((d) => VALID_DOMAIN_RE.test(d));
+  return `ssh root@192.168.1.1 'for d in ${clean.join(" ")}; do uci del_list dhcp.@dnsmasq[0].address="/$d/" 2>/dev/null; uci add_list dhcp.@dnsmasq[0].address="/$d/"; done && uci commit dhcp && /etc/init.d/dnsmasq restart'`;
+}
+
 export function ExplainModal({ payload, onClose, onNotify }: Props) {
   if (!payload) return null;
 
   const candidateDomains = (payload.candidate_domains ?? []).filter((d) =>
     VALID_DOMAIN_RE.test(d)
   );
+  const visibleDomains = candidateDomains.slice(0, 8);
+  const hiddenCount = Math.max(0, candidateDomains.length - visibleDomains.length);
   const isSuspicious = payload.severity === "suspicious";
 
   const copyPrompt = async () => {
@@ -35,6 +44,19 @@ export function ExplainModal({ payload, onClose, onNotify }: Props) {
     try {
       await navigator.clipboard.writeText(buildOpenWrtBlockCmd(domain));
       onNotify(`Copied OpenWrt dnsmasq block command for ${domain}`);
+    } catch {
+      onNotify("Clipboard unavailable — check prompt below");
+    }
+  };
+
+  const copyBatchBlockCmd = async () => {
+    try {
+      await navigator.clipboard.writeText(
+        buildOpenWrtBatchBlockCmd(candidateDomains)
+      );
+      onNotify(
+        `Copied batch OpenWrt dnsmasq block command (${candidateDomains.length} domains)`
+      );
     } catch {
       onNotify("Clipboard unavailable — check prompt below");
     }
@@ -117,15 +139,25 @@ export function ExplainModal({ payload, onClose, onNotify }: Props) {
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="font-medium text-[var(--fg)]">
                   {isSuspicious
-                    ? "Suspicious domain block option included"
-                    : "OpenWrt dnsmasq block option included"}
+                    ? `Suspicious domain block option included (${candidateDomains.length})`
+                    : `OpenWrt dnsmasq block option included (${candidateDomains.length})`}
                 </span>
-                <span className="text-[11px] text-[var(--muted)]">
-                  Agent will ask for confirmation before blocking
-                </span>
+                {candidateDomains.length > 1 ? (
+                  <button
+                    type="button"
+                    onClick={copyBatchBlockCmd}
+                    className="text-[11px] px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--primary)] cursor-pointer"
+                  >
+                    Copy batch block cmd ({candidateDomains.length})
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-[var(--muted)]">
+                    Agent will ask for confirmation before blocking
+                  </span>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {candidateDomains.map((domain) => (
+                {visibleDomains.map((domain) => (
                   <button
                     key={domain}
                     type="button"
@@ -134,9 +166,14 @@ export function ExplainModal({ payload, onClose, onNotify }: Props) {
                     className="inline-flex items-center gap-1.5 text-[11px] mono px-2 py-1 rounded-md bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--fg)] transition cursor-pointer"
                   >
                     <span>{domain}</span>
-                    <span className="text-[var(--primary)]">Copy block cmd</span>
+                    <span className="text-[var(--primary)]">Copy</span>
                   </button>
                 ))}
+                {hiddenCount > 0 && (
+                  <span className="text-[11px] text-[var(--muted)] mono px-1.5">
+                    +{hiddenCount} more in prompt
+                  </span>
+                )}
               </div>
             </div>
           )}
