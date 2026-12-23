@@ -7,6 +7,7 @@ CONTAINER_NAME="openwrt-watchdog"
 HTTP_BIND="${WATCHDOG_HTTP_BIND:-127.0.0.1}"
 HTTP_PORT="${WATCHDOG_HTTP_PORT:-8080}"
 INGEST_PORT="${WATCHDOG_INGEST_PORT:-8081}"
+INGEST_TLS_PORT="${WATCHDOG_INGEST_TLS_PORT:-8443}"  # 0 = off
 SYSLOG_PORT="${WATCHDOG_SYSLOG_PORT:-5514}"
 DATA_DIR="${WATCHDOG_DATA_DIR:-$REPO_ROOT/data}"
 TOKEN_FILE="$DATA_DIR/.ingest_token"
@@ -17,6 +18,11 @@ ALLOW_UNAUTHENTICATED_PROXY="${WATCHDOG_ALLOW_UNAUTHENTICATED_PROXY:-0}"
 # the invoking shell/terminal/agent scope (auto | 1 | 0).
 USE_SYSTEMD="${WATCHDOG_USE_SYSTEMD:-auto}"
 SYSTEMD_UNIT="${WATCHDOG_SYSTEMD_UNIT:-openwrt-watchdog-container}"
+
+if [[ ! "$INGEST_TLS_PORT" =~ ^(0|[1-9][0-9]{0,4})$ ]] || (( INGEST_TLS_PORT > 65535 )); then
+  echo "ERROR: WATCHDOG_INGEST_TLS_PORT must be a port number, or 0 to turn it off (got '${INGEST_TLS_PORT}')." >&2
+  exit 1
+fi
 
 systemd_user_available() {
   command -v systemd-run >/dev/null 2>&1 \
@@ -91,7 +97,7 @@ if [[ -z "$ADMIN_TOKEN" ]]; then
 fi
 
 if [[ -z "${WATCHDOG_ALLOWED_INGEST_IPS:-}" ]]; then
-  echo "WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set; HTTP ingest (:${INGEST_PORT}) and UDP syslog (:${SYSLOG_PORT}) will accept traffic from any LAN IP." >&2
+  echo "WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set; HTTP ingest (:${INGEST_PORT}), HTTPS ingest (:${INGEST_TLS_PORT}, 0 = off) and UDP syslog (:${SYSLOG_PORT}) will accept traffic from any LAN IP." >&2
   echo "         Set WATCHDOG_ALLOWED_INGEST_IPS=\"192.168.1.1\" (your OpenWrt router IP) and optionally WATCHDOG_REQUIRE_INGEST_ALLOWLIST=1." >&2
 fi
 
@@ -135,6 +141,44 @@ if podman container exists "$CONTAINER_NAME"; then
   podman rm -f "$CONTAINER_NAME" >/dev/null
 fi
 
+# Print why the encrypted port cannot be published, or nothing if it can. Podman would
+# refuse to start the whole container over it, after the old one is already gone.
+tls_port_problem() {
+  if [[ "$INGEST_TLS_PORT" == "$HTTP_PORT" || "$INGEST_TLS_PORT" == "$INGEST_PORT" ]]; then
+    echo "it is also the dashboard or plain upload port"
+  elif [[ ",${WATCHDOG_CORS_ORIGINS:-}," =~ :${INGEST_TLS_PORT}/?[[:space:]]*, ]]; then
+    # Tailscale Serve or a proxy, which may not be running right now.
+    echo "WATCHDOG_CORS_ORIGINS uses it for the dashboard"
+  else
+    # The replaced container may need a moment to let go of the port.
+    python3 - "$INGEST_TLS_PORT" <<'PY'
+import socket, sys, time
+
+deadline = time.monotonic() + 5
+while True:
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("0.0.0.0", int(sys.argv[1])))
+            break
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                print(exc.strerror.lower())
+                break
+    time.sleep(0.25)
+PY
+  fi
+}
+
+TLS_ARGS=(-e "WATCHDOG_INGEST_TLS_PORT=0")
+TLS_PROBLEM=""
+if [[ "$INGEST_TLS_PORT" != "0" ]]; then
+  TLS_PROBLEM="$(tls_port_problem)" || TLS_PROBLEM="checking it failed"
+  if [[ -z "$TLS_PROBLEM" ]]; then
+    TLS_ARGS=(-p "0.0.0.0:${INGEST_TLS_PORT}:8443/tcp" -e "WATCHDOG_INGEST_TLS_PORT=8443")
+  fi
+fi
+
 echo "==> Creating $CONTAINER_NAME (UI: http://${HTTP_BIND}:${HTTP_PORT}, Ingest: :${INGEST_PORT}, Syslog UDP: :${SYSLOG_PORT})..."
 # The admin token goes through the environment, not the command line, where other
 # local users could see it.
@@ -151,6 +195,7 @@ WATCHDOG_ADMIN_TOKEN="$ADMIN_TOKEN" podman create \
   -p "${HTTP_BIND}:${HTTP_PORT}:8080/tcp" \
   -p "0.0.0.0:${INGEST_PORT}:8081/tcp" \
   -p "0.0.0.0:${SYSLOG_PORT}:5514/udp" \
+  "${TLS_ARGS[@]}" \
   -v "$DATA_DIR:/app/data:Z" \
   -e "WATCHDOG_RETENTION_DAYS=${WATCHDOG_RETENTION_DAYS:-14}" \
   -e "WATCHDOG_WEBHOOK_URL=${WATCHDOG_WEBHOOK_URL:-}" \
@@ -207,6 +252,12 @@ if [[ "${WATCHDOG_ENABLE_MCP:-0}" == "1" && -n "${WATCHDOG_MCP_TOKEN:-}" ]]; the
   echo "==> Read-only MCP endpoint:              http://${HTTP_BIND}:${HTTP_PORT}/mcp (bearer token required)"
 fi
 echo "==> Authenticated OpenWrt Ingest API:    http://<HOST_LAN_IP>:${INGEST_PORT}/api/ingest/{leases,telemetry}"
+if [[ -n "$TLS_PROBLEM" ]]; then
+  echo "WARNING: Encrypted uploads are off, because port ${INGEST_TLS_PORT} cannot be used: ${TLS_PROBLEM}." >&2
+  echo "         Everything else works as before. Set WATCHDOG_INGEST_TLS_PORT to a free port, or to 0 to hide this." >&2
+elif [[ "$INGEST_TLS_PORT" != "0" ]]; then
+  echo "==> Encrypted ingest (not used by the router yet): https://<HOST_LAN_IP>:${INGEST_TLS_PORT}, certificate: $DATA_DIR/ingest-tls.crt"
+fi
 echo "==> Ingest token stored at (0600):       $TOKEN_FILE"
 echo "==> Host SQLite DB (read-only for agents): $DATA_DIR/watchdog.db"
 if [[ "$GENERATE_ADMIN_TOKEN" == "1" ]]; then

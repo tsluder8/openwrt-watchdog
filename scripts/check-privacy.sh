@@ -34,6 +34,8 @@ FORBIDDEN_PATH_RES = [
     re.compile(r"(^|/)\.ingest_token$"),
     re.compile(r"(^|/)\.admin_token[^/]*$"),
     re.compile(r"(^|/)\.vapid_keys\.json$"),
+    # HTTPS key and certificate, including the key's temporary file
+    re.compile(r"(^|/)\.?ingest-tls\.[^/]*$"),
     re.compile(r"(^|/)\.env(\..+)?$"),
     re.compile(r"\.(pem|key|p12|pfx)$", re.I),
     re.compile(r"\.tsbuildinfo$", re.I),

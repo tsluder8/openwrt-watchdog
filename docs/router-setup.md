@@ -46,7 +46,7 @@ Run `--setup` again after changing the host or the syslog port. You can also run
 
 ### Use HTTPS for uploads
 
-Watchdog serves port `8081` over plain HTTP. To encrypt uploads, put a TLS proxy in front of it and set `WATCHDOG_INGEST_SCHEME=https` and the proxy's port. If you use the IP allowlist, it will then see the proxy's address instead of the router's. The UDP log stream stays unencrypted.
+Watchdog serves port `8081` over plain HTTP. It also has an [encrypted port](./configuration.md#encrypted-upload-port), but this script cannot use it yet. To encrypt uploads now, put a TLS proxy in front of it and set `WATCHDOG_INGEST_SCHEME=https` and the proxy's port. If you use the IP allowlist, it will then see the proxy's address instead of the router's. The UDP log stream stays unencrypted.
 
 ## Update the script
 

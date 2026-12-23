@@ -18,6 +18,7 @@ data/
 .ingest_token
 .admin_token*
 .vapid_keys.json
+*ingest-tls.*
 .env
 .env.*
 *.pem

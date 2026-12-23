@@ -87,6 +87,7 @@ from app.webpush import (
     validate_push_endpoint,
     validate_subscription_keys,
 )
+from app.tls import IngestTLSServer
 from app.version import __version__
 
 logger = logging.getLogger(__name__)
@@ -469,6 +470,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         min_interval_seconds=cfg.sse_min_event_interval_seconds,
     )
 
+    ingest_tls = IngestTLSServer(
+        cfg.ingest_host, cfg.ingest_tls_port, cfg.db_path.parent
+    )
+
     def _guard_admin(request: Request) -> None:
         enforce_csrf_protection(request, allowed_origins=cfg.cors_origins)
         enforce_admin_access(
@@ -749,15 +754,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ", ".join(host for _, host in db.active_service_checks),
             )
 
+        ingest_subapp = create_ingest_app(
+            db,
+            cfg,
+            allowed_networks,
+            collector_stats=collector_stats,
+            read_cache=_app.state.read_cache,
+            sse_hub=_app.state.sse_hub,
+        )
         if cfg.ingest_port > 0:
-            ingest_subapp = create_ingest_app(
-                db,
-                cfg,
-                allowed_networks,
-                collector_stats=collector_stats,
-                read_cache=_app.state.read_cache,
-                sse_hub=_app.state.sse_hub,
-            )
             ingest_config = uvicorn.Config(
                 ingest_subapp,
                 host=cfg.ingest_host,
@@ -773,6 +778,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 cfg.ingest_host,
                 cfg.ingest_port,
             )
+
+        if cfg.ingest_tls_port > 0:
+            # Plain ingest gets its port first: failing to bind it stops the process.
+            while ingest_task and not (ingest_task.done() or ingest_server.started):
+                await asyncio.sleep(0.01)
+            await ingest_tls.start(ingest_subapp)
 
         yield
         _app.state.sse_hub.shutdown()
@@ -790,6 +801,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
         if ingest_server is not None:
             ingest_server.should_exit = True
+        await ingest_tls.stop()
         if ingest_task is not None:
             try:
                 await asyncio.wait_for(ingest_task, timeout=5)
@@ -853,6 +865,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "version": __version__,
             "syslog_port": cfg.syslog_port,
             "ingest_port": cfg.ingest_port,
+            "ingest_tls_status": ingest_tls.status,
             "retention_days": cfg.retention_days,
             "ingest_auth_enabled": bool(cfg.ingest_token),
             "admin_auth_enabled": bool(cfg.admin_token),

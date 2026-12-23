@@ -35,6 +35,7 @@ class Settings:
     prune_interval_seconds: int = 6 * 3600
     ingest_host: str = "0.0.0.0"
     ingest_port: int = 0
+    ingest_tls_port: int = 0
     ingest_token: str = ""
     admin_token: str = ""
     allowed_ingest_ips: tuple[str, ...] = ()
@@ -178,6 +179,7 @@ class Settings:
             allow_private_webhooks=allow_private_webhooks,
             ingest_host=os.environ.get("WATCHDOG_INGEST_HOST", "0.0.0.0"),
             ingest_port=int(os.environ.get("WATCHDOG_INGEST_PORT", "0")),
+            ingest_tls_port=int(os.environ.get("WATCHDOG_INGEST_TLS_PORT") or "0"),
             ingest_token=os.environ.get("WATCHDOG_INGEST_TOKEN", "").strip(),
             admin_token=os.environ.get("WATCHDOG_ADMIN_TOKEN", "").strip(),
             allowed_ingest_ips=allowed_ips,

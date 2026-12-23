@@ -14,9 +14,9 @@ A few options (webhook, notification level, alert thresholds) can also be change
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `WATCHDOG_ALLOWED_INGEST_IPS` | Empty: any address | IPs or CIDRs allowed to send data to ports `8081` and `5514`. **Set this to your router's IP.** |
+| `WATCHDOG_ALLOWED_INGEST_IPS` | Empty: any address | IPs or CIDRs allowed to send data to ports `8081`, `8443`, and `5514`. **Set this to your router's IP.** |
 | `WATCHDOG_REQUIRE_INGEST_ALLOWLIST` | `0` | `1` rejects all router data while the allowlist is empty |
-| `WATCHDOG_INGEST_TOKEN` | Created in `data/.ingest_token` | Token the router must send to port `8081` |
+| `WATCHDOG_INGEST_TOKEN` | Created in `data/.ingest_token` | Token the router must send to ports `8081` and `8443` |
 | `WATCHDOG_SYSLOG_MAX_PER_SEC` | `250` | Log messages accepted per second from each address. `0` removes the limit. |
 | `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Address the dashboard listens on. Anything but this computer always requires sign-in. |
 | `WATCHDOG_ADMIN_TOKEN` | Read from `data/.admin_token` | Requires [sign-in](./remote-access.md#sign-in). Without a token or that file, there is no sign-in on this computer, and one is created when other devices can reach the dashboard. Scripts can send it as `Authorization: Bearer` or `X-Watchdog-Token`. |
@@ -28,10 +28,11 @@ A few options (webhook, notification level, alert thresholds) can also be change
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `WATCHDOG_DATA_DIR` | `./data` | Folder for the database, tokens, and notification keys |
+| `WATCHDOG_DATA_DIR` | `./data` | Folder for the database, tokens, notification keys, and HTTPS key |
 | `WATCHDOG_RETENTION_DAYS` | `14` | Days to keep detailed history. Open alerts are kept, and daily WireGuard totals stay for at least 90 days. |
 | `WATCHDOG_HTTP_PORT` | `8080` | Dashboard port on the host |
 | `WATCHDOG_INGEST_PORT` | `8081` | Upload port on the host. Set the same value on the router. |
+| `WATCHDOG_INGEST_TLS_PORT` | `8443` | [Encrypted upload port](#encrypted-upload-port) on the host. `0` turns it off. |
 | `WATCHDOG_SYSLOG_PORT` | `5514` | Log port on the host. Set the same value on the router. |
 | `WATCHDOG_SYSLOG_TZ` | Empty | Router time zone, such as `America/Denver`, if log times are wrong. Not needed for logs with full ISO timestamps. |
 | `WATCHDOG_USE_SYSTEMD` | `auto` | Start through `systemd --user`, so the container keeps running after you close the terminal. `0` turns this off. |
@@ -92,9 +93,28 @@ The first command starts containers with a restart policy, which this one has. T
 - a read-only filesystem, apart from the data folder and a 64 MB `/tmp` that cannot run programs
 - all Linux capabilities dropped, and no way to gain new privileges
 - limits of 512 MB of memory and 128 processes
-- the data folder set to `0700`, and the token files to `0600`
+- the data folder set to `0700`, and the token and key files to `0600`
 
-Ports `8081` and `5514` listen on all of the host's network interfaces. Never forward them from the internet. If the host has a firewall, allow them only from the router.
+Ports `8081`, `8443`, and `5514` listen on all of the host's network interfaces. Never forward them from the internet. If the host has a firewall, allow them only from the router.
+
+## Encrypted upload port
+
+Watchdog also accepts router uploads over HTTPS (TLS 1.2 or newer) on port `8443`, with the same token, IP allowlist, and limits as port `8081`. **The router script does not use it yet.** Steps for the router come in a later release, so there is nothing to do now, and ports `8081` and `5514` work as before.
+
+On first start, Watchdog creates two files in the data folder:
+
+| File | Purpose |
+|---|---|
+| `ingest-tls.key` | Private key. Keep it on the host, and include it in backups. |
+| `ingest-tls.crt` | Certificate for the name `openwrt-watchdog.internal`, valid from 2020 to 2049. The router will trust exactly this one. |
+
+Watchdog never replaces these files. If only the certificate is lost, the next start creates the same one again. To get a new key and certificate, delete both files and restart Watchdog. Routers that trust the old certificate then need the new one.
+
+**If the port is already in use**, the start script prints a warning and starts Watchdog without it. It does the same if `WATCHDOG_CORS_ORIGINS` contains that port, because Tailscale Serve or your proxy then needs it. Choose another port with `WATCHDOG_INGEST_TLS_PORT`.
+
+**If something is wrong with the files**, only this port stays off. `ingest_tls_status` in `/api/health` is then `error` instead of `on` or `off`, and `podman logs openwrt-watchdog` says what to do.
+
+Each address can have 8 connections open at once, with 64 in total. A client has 10 seconds to finish the TLS handshake.
 
 ## Popular services
 
