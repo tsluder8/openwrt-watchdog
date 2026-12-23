@@ -1737,6 +1737,93 @@ def _parse_wireguard(
     return peers
 
 
+# adblock-fast status keys and their upstream display strings -> stored token.
+_ADBLOCK_STATUSES: dict[str, str] = {
+    "statussuccess": "success",
+    "success": "success",
+    "statusfail": "fail",
+    "failed to start": "fail",
+    "statusstopped": "stopped",
+    "stopped": "stopped",
+    "statusstarting": "starting",
+    "starting": "starting",
+    "statusrestarting": "restarting",
+    "restarting": "restarting",
+    "statusforcereloading": "reloading",
+    "force-reloading": "reloading",
+    "statusdownloading": "downloading",
+    "downloading": "downloading",
+    "statusprocessing": "processing",
+    "processing": "processing",
+    "statustriggerbootwait": "waiting",
+    "waiting for trigger (on_boot)": "waiting",
+    "statustriggerstartwait": "waiting",
+    "waiting for trigger (on_start)": "waiting",
+}
+_ADBLOCK_TOKEN_RE = re.compile(r"[A-Za-z0-9._+~-]{1,32}")
+_ADBLOCK_MAX_ENTRIES = 100_000_000
+_ADBLOCK_MIN_LIST_EPOCH = 1_577_836_800  # 2020-01-01; earlier means an unset clock
+_ADBLOCK_MAX_CLOCK_SKEW_S = 86_400
+
+
+def _adblock_int(raw: Any) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,12}", raw.strip()):
+        return int(raw)
+    return None
+
+
+def _normalize_adblock(raw: Any) -> dict[str, Any] | None:
+    """Validate the optional shipper ``adblock`` object; ``None`` means not reported.
+
+    Only known keys are kept and unusable values become ``None``/``unknown``/``""``.
+    """
+    if not isinstance(raw, dict) or not raw:
+        return None
+
+    enabled_raw = raw.get("enabled")
+    enabled: bool | None = None
+    if isinstance(enabled_raw, (bool, int, str)):
+        enabled = {"1": True, "true": True, "0": False, "false": False}.get(
+            str(enabled_raw)[:8].lower()
+        )
+
+    status_raw = raw.get("status")
+    status = "unknown"
+    if isinstance(status_raw, str):
+        status = _ADBLOCK_STATUSES.get(status_raw[:64].strip().lower(), "unknown")
+
+    entries = _adblock_int(raw.get("entries"))
+    if entries is not None and not 0 <= entries <= _ADBLOCK_MAX_ENTRIES:
+        entries = None
+
+    def token(key: str) -> str:
+        value = raw.get(key)
+        if isinstance(value, str) and _ADBLOCK_TOKEN_RE.fullmatch(value):
+            return value
+        return ""
+
+    list_updated_at: str | None = None
+    epoch = _adblock_int(raw.get("list_updated"))
+    if (
+        epoch is not None
+        and _ADBLOCK_MIN_LIST_EPOCH
+        <= epoch
+        <= utc_now().timestamp() + _ADBLOCK_MAX_CLOCK_SKEW_S
+    ):
+        list_updated_at = datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+    return {
+        "enabled": enabled,
+        "status": status,
+        "entries": entries,
+        "dns": token("dns"),
+        "version": token("version"),
+        "list_updated_at": list_updated_at,
+    }
+
+
 def ingest_router_telemetry(
     db: WatchdogDB,
     payload: dict[str, Any],
@@ -1812,6 +1899,7 @@ def ingest_router_telemetry(
         wan_uptime_seconds=wan_info.get("wan_uptime_seconds"),
         interfaces=interfaces,
         eth_ports=eth_ports,
+        adblock=_normalize_adblock(payload.get("adblock")),
     )
 
     # Neighbor table & odhcpd IPv6 discovery

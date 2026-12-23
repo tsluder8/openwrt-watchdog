@@ -143,6 +143,25 @@ export interface RouterWiredPortSummary {
 
 export type WanExposure = "public" | "cgnat" | "private" | "unknown";
 
+export interface AdblockStatus {
+  enabled: boolean | null;
+  status:
+    | "success"
+    | "fail"
+    | "stopped"
+    | "starting"
+    | "restarting"
+    | "reloading"
+    | "downloading"
+    | "processing"
+    | "waiting"
+    | "unknown";
+  entries: number | null;
+  dns: string;
+  version: string;
+  list_updated_at: string | null;
+}
+
 export interface RouterSnapshot {
   timestamp: string;
   router_name: string;
@@ -166,6 +185,8 @@ export interface RouterSnapshot {
   wan_uptime_seconds: number | null;
   interfaces: RouterInterfaceStats[];
   eth_ports?: RouterEthPort[];
+  /** `null` when adblock-fast is not installed or not reported. */
+  adblock?: AdblockStatus | null;
 }
 
 export interface RouterHistoryPoint {

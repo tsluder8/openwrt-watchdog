@@ -7,6 +7,7 @@ import type {
   RouterStatusPayload,
   WifiStatusPayload,
 } from "../api";
+import { adblockBadge } from "../lib/adblockStatus";
 import {
   computeWanThroughputSummary,
   formatBytesCompact,
@@ -395,6 +396,7 @@ export function NetworkOverviewPanel({
   onSelectDevice,
 }: Props) {
   const latest = routerStatus?.latest ?? null;
+  const adblock = adblockBadge(routerStatus);
   const history = routerStatus?.history_24h ?? [];
   const wanSummary = useMemo(
     () => computeWanThroughputSummary(routerStatus),
@@ -1005,6 +1007,33 @@ export function NetworkOverviewPanel({
                 dnsmasq
               </span>
             </div>
+
+            {adblock && (
+              <div
+                title={adblock.hint}
+                className="rounded-lg bg-[var(--bg)] border border-[var(--border)] p-3 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="text-[var(--muted)]">Ad blocking</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[11px] font-medium border shrink-0 ${adblock.cls}`}
+                  >
+                    {adblock.label}
+                  </span>
+                </div>
+                {(adblock.domains || adblock.listAge) && (
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 text-[11px] text-[var(--muted)]">
+                    {adblock.domains && (
+                      <span className="mono tabular-nums">{adblock.domains}</span>
+                    )}
+                    {adblock.listAge && <span>{adblock.listAge}</span>}
+                  </div>
+                )}
+                {adblock.reason && (
+                  <p className="text-[11px] text-[var(--muted)]">{adblock.reason}</p>
+                )}
+              </div>
+            )}
 
             <div className="grid grid-cols-2 gap-2">
               <div className="rounded-lg bg-[var(--bg)] border border-[var(--border)] p-2.5">

@@ -136,6 +136,9 @@ class TelemetryPayload(BaseModel):
     odhcpd_raw: str | None = Field(default=None, max_length=131_072)
     wifi_raw: str | None = Field(default=None, max_length=262_144)
     wireguard_raw: str | None = Field(default=None, max_length=65_536)
+    # Untyped on purpose: a malformed optional field must not reject the whole
+    # payload. _normalize_adblock() bounds and validates it.
+    adblock: Any = None
     # Optional structured equivalents
     openwrt_version: str | None = Field(default=None, max_length=120)
     uptime_seconds: int | None = Field(default=None, ge=0)

@@ -164,7 +164,8 @@ CREATE TABLE IF NOT EXISTS router_snapshots (
     wan_device TEXT NOT NULL DEFAULT '',
     wan_uptime_seconds INTEGER,
     interfaces_json TEXT NOT NULL DEFAULT '[]',
-    eth_ports_json TEXT NOT NULL DEFAULT '[]'
+    eth_ports_json TEXT NOT NULL DEFAULT '[]',
+    adblock_json TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS wifi_clients (
@@ -355,6 +356,7 @@ class SchemaMixin:
             ("alerts", "hit_count", "INTEGER NOT NULL DEFAULT 1"),
             ("wifi_clients", "signal_history_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("router_snapshots", "eth_ports_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("router_snapshots", "adblock_json", "TEXT NOT NULL DEFAULT ''"),
         ]
         for table, col, ddl in migrations:
             cols = {
