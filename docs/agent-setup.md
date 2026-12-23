@@ -12,14 +12,28 @@ router: cron runs openwrt-shipper.sh -- HTTP 8081 + token -> (same)
 browser on the host -- http://127.0.0.1:8080 -------------> dashboard
 ```
 
-There are two separate paths from the router, and either can fail alone. DNS lookups come over UDP. Devices and router status come from the script. **Find out which one is broken first.**
+That is plain mode, the default. In [encrypted mode](./router-setup.md#encrypted-mode), which the user must turn on, everything comes from the script over HTTPS instead:
 
-Port `8443` is for encrypted uploads. The router script does not use it yet, so it is not the cause of a problem.
+```text
+router: cron runs openwrt-shipper.sh -- HTTPS 8443 + token -> (same)
+        --push-logs every minute: DNS and Wi-Fi logs
+        --push-all every 2 minutes: leases and router status
+```
+
+In plain mode there are two separate paths from the router, and either can fail alone. DNS lookups come over UDP. Devices and router status come from the script. **Find out which one is broken first.**
+
+Check the mode on the router. This prints `encrypted`, or `plain` or nothing for plain mode:
+
+```sh
+( . /root/.watchdog-env; echo "$WATCHDOG_INGEST_MODE" )
+```
+
+In encrypted mode, go to [Is encrypted mode working?](#is-encrypted-mode-working) In plain mode, port `8443` is not the cause of a problem. Do not switch modes to fix something else.
 
 ## Rules
 
 1. **Look first, and ask before you change anything.** Read-only checks on the host are fine. Before you change the router, a firewall, or the running container, say what will change and wait for a yes.
-2. **`--setup` restarts the router's log and DNS services.** DNS stops for a few seconds, and an existing remote log server setting is replaced. Check that setting first and tell the user.
+2. **`--setup` restarts the router's log and DNS services.** DNS stops for a few seconds, and in plain mode an existing remote log server setting is replaced. Check that setting first and tell the user.
 3. **Never print secrets.** That means `data/.ingest_token`, `data/.admin_token`, `data/.vapid_keys.json`, `data/ingest-tls.key`, `/root/.watchdog-env`, webhook URLs, and MCP tokens. Do not `cat` them, and do not dump the container's whole environment. Compare tokens with the [hash check](#do-the-tokens-match). Let the user paste a token themselves.
 4. **Do not weaken security to make an error go away.** Do not open ports to the internet, bind the dashboard to `0.0.0.0`, turn off a firewall, remove the token, or run the container as root.
 5. **Do not delete or replace `data/`.** It holds the history, tokens, and keys. A reinstall does not need it gone.
@@ -53,8 +67,9 @@ In the health reply:
 | Field | Meaning |
 |---|---|
 | `collector_status` | `live`: something arrived in the last 15 minutes. `stale`: not recently. `idle`: nothing ever arrived. |
-| `last_syslog_at` | Last DNS or Wi-Fi log, over UDP `5514` |
-| `last_lease_sync_at`, `last_telemetry_at` | Last upload from the router script, over `8081` |
+| `last_syslog_at` | Last DNS or Wi-Fi log, over UDP `5514` or, in encrypted mode, `8443` |
+| `last_lease_sync_at`, `last_telemetry_at` | Last upload from the router script, over `8081` or `8443` |
+| `ingest_tls_status` | `on`: port `8443` works. `error`: a problem with it; `podman logs openwrt-watchdog` says which. `off`: turned off, or the port was in use. |
 | `syslog_dropped_datagrams` | Logs dropped because too many came at once |
 
 Times are in UTC. If all three are recent, the router side works, so look at the browser or [sign-in](./remote-access.md#sign-in) instead.
@@ -69,7 +84,7 @@ Follow the [quick start](../README.md#quick-start) in order, and check each step
 | Open the firewall, if there is one | The [reachability check](#can-the-router-reach-the-host) answers |
 | Copy the script to the router | `ls -l /root/openwrt-shipper.sh` on the router shows it |
 | Create `/root/.watchdog-env` and run `--setup` | It ends with `==> Done!` and shows no `curl` error |
-| Add the cron job | `grep -c openwrt-shipper /etc/crontabs/root` prints `1`, not more |
+| Add the cron job | `grep -c openwrt-shipper /etc/crontabs/root` prints `1`, not more (`2` in encrypted mode) |
 | Open the dashboard | `collector_status` is `live`, and all three times are recent |
 
 Before `--setup`, run this on the router. If it prints an address, the user already sends logs somewhere, and `--setup` replaces it:
@@ -126,7 +141,7 @@ If the user started Watchdog with their own `WATCHDOG_INGEST_TOKEN`, that one co
 
 ### Do DNS logs leave the router?
 
-On the router:
+This is for plain mode. On the router:
 
 ```sh
 uci show system | grep log_
@@ -139,6 +154,37 @@ logread -l 500 | grep -c 'dnsmasq.*query\['
 
 To create a lookup for testing, run `nslookup openwrt.org 192.168.1.1` on any device.
 
+### Is encrypted mode working?
+
+On the router. The first command tests the connection, certificate, and token, and prints the reason if one is wrong. The second sends logs for a minute, as cron does. If it prints nothing and ends after about 20 seconds with `exit 0`, cron's own run is active, so it is not a fault.
+
+```sh
+sh /root/openwrt-shipper.sh --push-all; echo "exit $?"
+sh /root/openwrt-shipper.sh --push-logs; echo "exit $?"
+```
+
+If both work, check that cron runs them:
+
+```sh
+grep openwrt-shipper /etc/crontabs/root
+pidof crond || echo "cron is not running"
+grep openwrt-watchdog.internal /etc/hosts
+uci -q get system.@system[0].log_ip
+```
+
+- There must be one line with `--push-all`, and exactly this one for logs. The `&` at the end matters: without it, logs arrive up to a minute late. Running `--setup` again adds it.
+
+  ```text
+  * * * * * sh /root/openwrt-shipper.sh --push-logs >/dev/null 2>&1 &
+  ```
+
+- `/etc/hosts` must have the host's current address.
+- `log_ip` should print nothing. If it is Watchdog's address, `--setup` did not finish. If it is another address, that is the user's own log server, so leave it.
+
+To compare the certificates, run `sha256sum data/ingest-tls.crt` on the host and `sha256sum /root/ingest-tls.crt` on the router. They must be the same. The `.crt` file is not secret. Never copy `ingest-tls.key` to the router.
+
+Never turn off certificate checks or try these uploads with `curl -k`: that would show the token to anyone.
+
 ## Errors and fixes
 
 ### On the host
@@ -148,7 +194,7 @@ To create a lookup for testing, run `nslookup openwrt.org 192.168.1.1` on any de
 | `podman: command not found` | Install Podman with the system's package manager. Docker is not supported by the scripts. |
 | Errors about `subuid`, `subgid`, or `newuidmap` | Rootless Podman is not set up for this user. Follow the distribution's rootless Podman guide. Do not switch to `sudo podman`. |
 | `address already in use` | Find the program with `ss -ltnup`. Move Watchdog with `WATCHDOG_HTTP_PORT`, `WATCHDOG_INGEST_PORT`, or `WATCHDOG_SYSLOG_PORT`, and set the last two on the router as well. |
-| `WARNING: Encrypted uploads are off` | Harmless for now. The router does not use that port yet. |
+| `WARNING: Encrypted uploads are off` | Harmless in plain mode. In encrypted mode, no data arrives until it is fixed: the lines after it say why. |
 | `WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set` | It works, but any device can send logs. Start it again with the router's address. |
 | `WARNING: No systemd --user session` | The container may stop when the terminal closes. Run the script from a normal login of that user, not through `su` or `sudo`. |
 | The container is gone after a reboot | [Start at boot](./configuration.md#start-at-boot) is not turned on. |
@@ -169,14 +215,40 @@ To create a lookup for testing, run `nslookup openwrt.org 192.168.1.1` on any de
 | `curl: (22) ... error: 503` | Watchdog runs without an ingest token. Start it with `run-podman.sh`, which creates one. |
 | `curl: (28)`, timed out | Firewall or wrong address. Do the [reachability check](#can-the-router-reach-the-host). |
 | `curl: (7)`, failed to connect | The container is stopped, or the port is wrong. |
+| `ERROR: WATCHDOG_INGEST_MODE must be plain or encrypted` | A typo in `/root/.watchdog-env`. Nothing is sent until it is fixed. |
+| `ERROR: --push-logs needs WATCHDOG_INGEST_MODE=encrypted` | Normal in plain mode, where the script is not needed for logs. |
 | It works by hand, but status goes stale | The cron job is missing or cron is off. Run `grep openwrt-shipper /etc/crontabs/root` and `/etc/init.d/cron enabled && echo on`. |
 | Status stopped after an OpenWrt upgrade, but DNS still works | The upgrade removed the script. See [OpenWrt upgrades](./router-setup.md#openwrt-upgrades). |
+
+#### In encrypted mode
+
+If `--setup` fails with one of these, the log settings did not change, and logs still go over UDP. Leases and status do not arrive until it is fixed or the mode is set back to `plain`.
+
+| Message | Cause and fix |
+|---|---|
+| `ingest-tls.crt is missing or empty` | Copy `data/ingest-tls.crt` from the host with `scp -O`. |
+| `holds a private key` | The wrong file was copied. Delete it on the router, then copy the `.crt` file. |
+| `is not the certificate that ... uses` | The host has another certificate, for example after a reinstall. Compare them as [above](#is-encrypted-mode-working) and copy it again. If they are the same, check `date` on the router, or whether another program answers on that port. |
+| `the certificate is for another name` | It is not from Watchdog. Copy `data/ingest-tls.crt`. |
+| `the router's clock is wrong` | The certificate is valid from 2020. Wait for NTP, or set the time. |
+| `no answer from` | The [host's firewall](#host-firewall) blocks TCP `8443`, the address is wrong, or the host is off. |
+| `cannot connect to` | Nothing listens there. Check `ingest_tls_status`. Some firewalls also answer this way. |
+| `wrong token` | Do the [hash check](#do-the-tokens-match), then correct `/root/.watchdog-env`. |
+| `does not allow this router's address` | `WATCHDOG_ALLOWED_INGEST_IPS` on the host. See also [403 with the right address](#403-with-the-right-address). |
+| `too old for encrypted logs` | The script is newer than Watchdog. Update the host. |
+| `needs curl on this OpenWrt version` | OpenWrt 23.05. Ask the user before installing it with `opkg update && opkg install curl`. |
+| `/etc/hosts does not map` | `WATCHDOG_HOST` changed. Run `--setup` again. |
+| `lists openwrt-watchdog.internal together with other names` | The script does not edit that line. Ask the user to remove the name from it. |
+| `cron only reads that file` | The settings were passed on the command line. Save them in `/root/.watchdog-env`. |
+| `process already running` from `crond` in the router's log | The `--push-logs` job has no `&` at the end. Run `--setup` again. For other jobs, it can be normal. |
+| `cron is not running` | Run `/etc/init.d/cron restart` and look at `logread -e crond`. |
+| `could not read the router's log` | Check `ubus call log read '{"lines":1,"stream":false}'` and `/etc/init.d/log restart`. |
 
 ### In the dashboard
 
 | Symptom | Cause and fix |
 |---|---|
-| Devices show, but no DNS lookups | The UDP path. See [Do DNS logs leave the router?](#do-dns-logs-leave-the-router) |
+| Devices show, but no DNS lookups | In plain mode, the UDP path: see [Do DNS logs leave the router?](#do-dns-logs-leave-the-router) In encrypted mode, the `--push-logs` job: see [Is encrypted mode working?](#is-encrypted-mode-working) |
 | DNS shows, but no devices or router status | The script path. See [Does an upload work?](#does-an-upload-work) |
 | Some devices have no lookups | They use their own encrypted DNS, a VPN, or another DNS server. Watchdog only sees what the router answers. |
 | All lookups come from one device | Another DNS server, such as Pi-hole or AdGuard Home, asks the router for everyone. Watchdog cannot see behind it. |
@@ -214,6 +286,8 @@ sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address
 sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="192.168.1.1" port port="5514" protocol="udp" accept'
 sudo firewall-cmd --reload
 ```
+
+In encrypted mode, TCP `8443` is the only port the router needs. The commands for it are in the [router guide](./router-setup.md#switch-to-encrypted).
 
 ### Restart without losing settings
 

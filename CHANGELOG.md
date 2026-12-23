@@ -7,13 +7,13 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 **New**
 
 - **Setup help from your AI agent:** point it at [`docs/agent-setup.md`](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/agent-setup.md). It covers the install, how to find the broken step, and what each error means.
-- Watchdog now also accepts router uploads over HTTPS, on port `8443`. **The router does not use this port yet:** the script and the steps for it come in a later release, and until then nothing changes on the router. On first start, Watchdog creates `ingest-tls.key` and `ingest-tls.crt` in the data folder. If port `8443` is already in use, the start script prints a warning and starts without it. Set `WATCHDOG_INGEST_TLS_PORT` to use another port, or `0` to turn it off. See [Encrypted upload port](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/configuration.md#encrypted-upload-port).
-- Watchdog can now receive router logs in numbered batches instead of UDP, so that lines are neither lost nor counted twice after a short outage. **The router does not use this yet:** the script for it comes in a later release, and UDP logs work as before.
+- **Encrypted mode for the router (optional):** the router can send DNS and Wi-Fi logs, leases, and status over HTTPS instead of UDP and plain HTTP. It trusts only the certificate that your Watchdog creates. Log lines are numbered, so after a short outage the missing ones are sent again and none are counted twice. Nothing changes until you turn it on: see [Encrypted mode](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#encrypted-mode). To use it, **copy `scripts/openwrt-shipper.sh` to the router again** after updating Watchdog. OpenWrt 23.05 also needs `curl`.
+- Watchdog listens on a new port, `8443`, for these uploads, and creates `ingest-tls.key` and `ingest-tls.crt` in the data folder on first start. If the port is already in use, the start script prints a warning and starts without it. Set `WATCHDOG_INGEST_TLS_PORT` to use another port, or `0` to turn it off. See [Encrypted upload port](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/configuration.md#encrypted-upload-port).
 
 **Changed**
 
 - Log lines that arrive late or out of order no longer count toward bursts and spikes at a later time, and no longer set a device's "last seen" back.
-- Router uploads with a wrong token or from an address that is not allowed are now refused before their data is read. Uploads that are too large (4 MB for leases and logs, 1 MB for router status) or take longer than 30 seconds are stopped. The router script needs no change.
+- Router uploads with a wrong token or from an address that is not allowed are now refused before their data is read. Uploads that are too large (4 MB for leases and logs, 1 MB for router status) or take longer than 30 seconds are stopped. Plain mode needs no change on the router.
 
 ## 0.5.0 - 2026-12-23
 

@@ -29,6 +29,11 @@ class FakeRouter:
             stub = self.bin / name
             stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             stub.chmod(0o755)
+        # --setup stops running --push-logs jobs. The real pgrep would find those of other
+        # tests and containers on this machine.
+        pgrep = self.bin / "pgrep"
+        pgrep.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        pgrep.chmod(0o755)
         self.conf = self.root / "etc" / "sysupgrade.conf"
         self.env_file = self.root / "root" / ".watchdog-env"
         self.script = self.install("root")
