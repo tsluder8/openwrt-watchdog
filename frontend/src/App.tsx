@@ -828,10 +828,11 @@ export default function App() {
             <button
               type="button"
               onClick={() => setTab("overview")}
-              className="w-8 h-8 rounded-lg bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] flex items-center justify-center shrink-0 text-[var(--primary)] font-bold text-xs cursor-pointer transition"
+              className="w-10 h-10 rounded-lg shrink-0 cursor-pointer transition opacity-90 hover:opacity-100"
               title="Go to Overview"
+              aria-label="Go to Overview"
             >
-              OW
+              <img src="/icons/watchdog-192.png" alt="" className="w-full h-full" />
             </button>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
