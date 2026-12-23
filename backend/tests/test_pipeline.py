@@ -53,6 +53,27 @@ def test_parse_dnsmasq_standard_and_extra() -> None:
     assert blocked.client_ip == "192.168.1.44"
 
 
+def test_dnsmasq_status_messages_are_not_domains():
+    prefix = "dnsmasq[1]: 123 192.168.1.50/51264 "
+    for message in (
+        "reply query is duplicate",
+        "cached reply is truncated",
+        "reply reply is truncated",
+    ):
+        assert parse_dnsmasq_line(prefix + message) is None
+        assert parse_dnsmasq_line("dnsmasq[1]: " + message + "\n") is None
+
+    # Hosts that really have these names are still recorded.
+    for message, domain in (
+        ("reply query is 192.168.1.20", "query"),
+        ("cached reply is NXDOMAIN", "reply"),
+        ("reply query.example.com is duplicate.example.net", "query.example.com"),
+    ):
+        parsed = parse_dnsmasq_line(prefix + message)
+        assert parsed is not None
+        assert parsed.domain == domain
+
+
 def test_local_misses_are_not_parsed_as_blocked() -> None:
     def parse(domain: str, reply: str = "NXDOMAIN"):
         parsed = parse_dnsmasq_line(
