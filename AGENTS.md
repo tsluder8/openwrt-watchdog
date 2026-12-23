@@ -12,6 +12,7 @@ Helping someone install Watchdog or fix their setup, rather than changing the co
 
 ## Common Commands
 - **Backend tests:** `cd backend && uv run pytest`
+- **Log upload test with real OpenWrt containers:** `cd backend && uv run python ../scripts/virtual-router/run.py` (about 30 seconds plus the image download; uses its own Watchdog, ports, and database). Run it after changing log uploads; it is not part of CI.
 - **Backend dev server:** `cd backend && uv run uvicorn app.main:app --reload --port 8080`
 - **Frontend build:** `cd frontend && npm run build`
 - **Frontend dev server:** `cd frontend && npm run dev`
