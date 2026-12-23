@@ -305,7 +305,7 @@ podman inspect openwrt-watchdog --format '{{range .Config.Env}}{{println .}}{{en
 podman port openwrt-watchdog
 ```
 
-The first command shows ports inside the container; the second shows the ones on the host. Compare them with the defaults in [Configuration](./configuration.md), and pass every setting that differs. Leave out `WATCHDOG_DB_PATH`, `WATCHDOG_REPO_ROOT`, `WATCHDOG_FRONTEND_DIST`, `WATCHDOG_SYSLOG_HOST`, and `WATCHDOG_INGEST_HOST`, which the container sets itself. If the user has a webhook, an MCP token, or their own ingest or admin token, ask them to add it themselves.
+The first command shows ports inside the container; the second shows the ones on the host. Compare them with the defaults in [Configuration](./configuration.md), and pass every setting that differs. Leave out `WATCHDOG_DB_PATH`, `WATCHDOG_REPO_ROOT`, `WATCHDOG_FRONTEND_DIST`, `WATCHDOG_SYSLOG_HOST`, and `WATCHDOG_INGEST_HOST`, which the container sets itself. Leave out `WATCHDOG_PLAIN_INGEST` too, unless you want to change it: the script remembers it, and an old value copied from this list could undo the new one. If the user has a webhook, an MCP token, or their own ingest or admin token, ask them to add it themselves.
 
 ### Undo
 
