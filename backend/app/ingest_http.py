@@ -13,6 +13,7 @@ from collections.abc import Callable, Coroutine
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import Response
 from fastapi.routing import APIRoute
 from starlette.requests import ClientDisconnect
@@ -22,6 +23,17 @@ BODY_READ_TIMEOUT_SECONDS = 30.0
 
 # Sent when refusing with the body unread, so that the client cannot keep uploading.
 _CLOSE = {"Connection": "close"}
+
+# Refused requests, by the reasons in upload_ports.py. Other codes are Watchdog's own
+# problems, such as 503.
+_REJECT_REASONS = {
+    400: "malformed",
+    401: "token",
+    403: "address",
+    408: "malformed",
+    413: "too_large",
+    422: "malformed",
+}
 
 
 def _declared_length(request: Request) -> int | None:
@@ -67,11 +79,16 @@ async def read_limited_body(request: Request, *, max_bytes: int, label: str) -> 
 
 
 def ingest_router(
-    guard: Callable[[Request], None], *, max_body_bytes: int, label: str
+    guard: Callable[[Request], None],
+    *,
+    max_body_bytes: int,
+    label: str,
+    observe: Callable[[Request, str | None], None] | None = None,
 ) -> APIRouter:
     """Create a router whose routes run ``guard`` and then read at most ``max_body_bytes``.
 
     ``guard`` must raise HTTPException to refuse a request, and must not read the body.
+    ``observe`` is told about each request that was accepted (None) or refused (a reason).
     """
 
     class IngestRoute(APIRoute):
@@ -79,6 +96,18 @@ def ingest_router(
             self,
         ) -> Callable[[Request], Coroutine[Any, Any, Response]]:
             handler = super().get_route_handler()
+
+            async def observed_handler(request: Request) -> Response:
+                try:
+                    response = await guarded_handler(request)
+                except (HTTPException, RequestValidationError) as exc:
+                    reason = _REJECT_REASONS.get(getattr(exc, "status_code", 422))
+                    if observe is not None and reason is not None:
+                        observe(request, reason)
+                    raise
+                if observe is not None:
+                    observe(request, None)
+                return response
 
             async def guarded_handler(request: Request) -> Response:
                 try:
@@ -95,6 +124,6 @@ def ingest_router(
 
                 return await handler(Request(request.scope, replay_body))
 
-            return guarded_handler
+            return observed_handler
 
     return APIRouter(route_class=IngestRoute)

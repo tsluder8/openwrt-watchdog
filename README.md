@@ -122,9 +122,9 @@ Also included: WireGuard transfer history for 24 hours, 7 days, and 30 days, WAN
 | Port | Open to | Protection | Used for |
 |---|---|---|---|
 | `8080/tcp` | This computer only | Cross-site request checks, optional admin token | Dashboard and API |
-| `8081/tcp` | Local network | Token, plus an IP allowlist if set | Router leases and status |
+| `8081/tcp` | Local network | Token, plus an IP allowlist if set | Router leases and status. [Can be closed](./docs/router-setup.md#close-the-plain-ports) in encrypted mode. |
 | `8443/tcp` | Local network | HTTPS, and the same as `8081` | Encrypted uploads. Only used if you [turn on encrypted mode](./docs/router-setup.md#encrypted-mode). |
-| `5514/udp` | Local network | IP allowlist if set, rate limit | Router DNS and Wi-Fi logs |
+| `5514/udp` | Local network | IP allowlist if set, rate limit | Router DNS and Wi-Fi logs. Can be closed like `8081`. |
 
 ### What leaves your network
 

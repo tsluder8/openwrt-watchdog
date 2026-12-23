@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.upload_ports import read_plain_choice
+
 # Anycast HTTPS endpoints on two independent CDN networks (Cloudflare, Fastly).
 # Never use port 53/853 or public DNS resolver IPs: a router that enforces its own
 # DNS answers or rejects those itself, which hides real latency and WAN outages.
@@ -36,6 +38,9 @@ class Settings:
     ingest_host: str = "0.0.0.0"
     ingest_port: int = 0
     ingest_tls_port: int = 0
+    # False closes ingest_port and the UDP log port, whatever their settings.
+    plain_ingest: bool = True
+    plain_ingest_problem: str = ""
     ingest_token: str = ""
     admin_token: str = ""
     allowed_ingest_ips: tuple[str, ...] = ()
@@ -158,8 +163,12 @@ class Settings:
             0.0,
             float(os.environ.get("WATCHDOG_SSE_MIN_EVENT_INTERVAL_SECONDS") or "0.25"),
         )
+        db_path = Path(os.environ.get("WATCHDOG_DB_PATH", str(default_db)))
+        plain_ingest, plain_ingest_problem = read_plain_choice(
+            os.environ.get("WATCHDOG_PLAIN_INGEST", ""), db_path.parent
+        )
         return cls(
-            db_path=Path(os.environ.get("WATCHDOG_DB_PATH", str(default_db))),
+            db_path=db_path,
             syslog_host=os.environ.get("WATCHDOG_SYSLOG_HOST", "0.0.0.0"),
             syslog_port=int(os.environ.get("WATCHDOG_SYSLOG_PORT", "5514")),
             enable_syslog=os.environ.get("WATCHDOG_ENABLE_SYSLOG", "1") == "1",
@@ -180,6 +189,8 @@ class Settings:
             ingest_host=os.environ.get("WATCHDOG_INGEST_HOST", "0.0.0.0"),
             ingest_port=int(os.environ.get("WATCHDOG_INGEST_PORT", "0")),
             ingest_tls_port=int(os.environ.get("WATCHDOG_INGEST_TLS_PORT") or "0"),
+            plain_ingest=plain_ingest,
+            plain_ingest_problem=plain_ingest_problem,
             ingest_token=os.environ.get("WATCHDOG_INGEST_TOKEN", "").strip(),
             admin_token=os.environ.get("WATCHDOG_ADMIN_TOKEN", "").strip(),
             allowed_ingest_ips=allowed_ips,

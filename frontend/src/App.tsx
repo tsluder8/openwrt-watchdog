@@ -18,6 +18,7 @@ import {
   type ExplainPayload,
   type HealthStatus,
   type LogFilters,
+  type LogUploads,
   type MuteRule,
   type Overview,
   type PagedDnsLogs,
@@ -30,6 +31,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { NetworkHealthCard } from "./components/NetworkHealthCard";
 import { OpenAccessNotice } from "./components/OpenAccessNotice";
+import { PlainPortsNotice } from "./components/PlainPortsNotice";
 import { NetworkOverviewPanel } from "./components/NetworkOverviewPanel";
 import type { PaletteAction, PaletteTabKey } from "./lib/commandPalette";
 import {
@@ -158,6 +160,7 @@ export default function App() {
   const [timeline, setTimeline] = useState<TimelineBucket[]>([]);
   const [analytics, setAnalytics] = useState<AnalyticsPayload | null>(null);
   const [routerStatus, setRouterStatus] = useState<RouterStatusPayload | null>(null);
+  const [logUploads, setLogUploads] = useState<LogUploads | null>(null);
   const [wifiStatus, setWifiStatus] = useState<WifiStatusPayload | null>(null);
 
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
@@ -211,6 +214,7 @@ export default function App() {
     setTimeline([]);
     setAnalytics(null);
     setRouterStatus(null);
+    setLogUploads(null);
     setWifiStatus(null);
     setAlerts([]);
     setMutes([]);
@@ -268,10 +272,11 @@ export default function App() {
       alertFilter === "suspicious" || alertFilter === "worth_a_look"
         ? alertFilter
         : "all";
-    const [h, ov, rs, wf, al, mu, dv] = await Promise.all([
+    const [h, ov, rs, up, wf, al, mu, dv] = await Promise.all([
       api.getHealth(),
       api.getOverview(),
       api.getRouterStatus(),
+      api.getLogUploads(),
       api.getWifi(),
       api.getAlerts(statusParam, sevParam),
       api.getMutes(),
@@ -280,6 +285,7 @@ export default function App() {
     setHealth(h);
     setOverview(ov);
     setRouterStatus(rs);
+    setLogUploads(up);
     setWifiStatus(wf);
     setAlerts(al);
     if (alertFilter === "all") {
@@ -332,13 +338,15 @@ export default function App() {
 
   const refreshTelemetrySlice = useCallback(async () => {
     if (tab === "overview" || tab === "topology" || tab === "router") {
-      const [h, rs, wf] = await Promise.all([
+      const [h, rs, up, wf] = await Promise.all([
         api.getHealth(),
         api.getRouterStatus(),
+        api.getLogUploads(),
         api.getWifi(),
       ]);
       setHealth(h);
       setRouterStatus(rs);
+      setLogUploads(up);
       setWifiStatus(wf);
       return;
     }
@@ -818,7 +826,9 @@ export default function App() {
     `Last syslog: ${formatTs(health?.last_syslog_at ?? overview?.last_syslog_at)}`,
     `Last lease sync: ${formatTs(health?.last_lease_sync_at ?? overview?.last_lease_sync_at)}`,
     `Last telemetry: ${formatTs(health?.last_telemetry_at ?? overview?.last_telemetry_at)}`,
-    `Dropped UDP datagrams: ${health?.syslog_dropped_datagrams ?? 0}`,
+    ...(health?.plain_ingest_enabled === false
+      ? []
+      : [`Dropped UDP datagrams: ${health?.syslog_dropped_datagrams ?? 0}`]),
     `SQLite DB size: ${formatDbSize(health?.db_size_bytes ?? overview?.db_size_bytes)}`,
   ].join("\n");
 
@@ -1021,6 +1031,7 @@ export default function App() {
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-5 space-y-5">
         <OpenAccessNotice adminAuthEnabled={adminAuthEnabled} />
+        <PlainPortsNotice uploads={logUploads} />
 
         {/* Network Health Score */}
         <ErrorBoundary sectionName="Network Health" compact>
@@ -1224,6 +1235,7 @@ export default function App() {
               {tab === "router" && (
                 <RouterHealthPanel
                   routerStatus={routerStatus}
+                  uploads={logUploads}
                   wifi={wifiStatus}
                   simulatorEnabled={simulatorEnabled}
                   busy={busy}

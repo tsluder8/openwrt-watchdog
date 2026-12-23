@@ -69,8 +69,11 @@ In the health reply:
 | `collector_status` | `live`: something arrived in the last 15 minutes. `stale`: not recently. `idle`: nothing ever arrived. |
 | `last_syslog_at` | Last DNS or Wi-Fi log, over UDP `5514` or, in encrypted mode, `8443` |
 | `last_lease_sync_at`, `last_telemetry_at` | Last upload from the router script, over `8081` or `8443` |
+| `plain_ingest_enabled` | `false`: the user [closed ports `8081` and `5514`](./configuration.md#plain-ports). Only encrypted mode works then. |
 | `ingest_tls_status` | `on`: port `8443` works. `error`: a problem with it; `podman logs openwrt-watchdog` says which. `off`: turned off, or the port was in use. |
-| `syslog_dropped_datagrams` | Logs dropped because too many came at once |
+| `syslog_dropped_datagrams` | UDP logs dropped because too many came at once, since Watchdog started |
+
+The **Router Uploads** card on the dashboard's Router & Wi-Fi tab shows what Watchdog refused and why, such as a wrong token or an address that is not allowed. Ask the user to look there.
 
 Times are in UTC. If all three are recent, the router side works, so look at the browser or [sign-in](./remote-access.md#sign-in) instead.
 
@@ -99,7 +102,7 @@ Afterwards, offer [starting at boot](./configuration.md#start-at-boot) and [phon
 
 ### Can the router reach the host?
 
-On the router:
+This is for plain mode. If `plain_ingest_enabled` is `false`, port `8081` is closed on purpose and this check always fails. On the router:
 
 ```sh
 wget -qO- http://192.168.1.20:8081/api/health
@@ -150,7 +153,7 @@ logread -l 500 | grep -c 'dnsmasq.*query\['
 
 - `log_ip` must be the host's address, `log_port` `5514`, and `log_proto` `udp`.
 - A count of `0` while devices are in use means that `dnsmasq` is not logging, or that devices do not use this router for DNS.
-- If both look right but `last_syslog_at` stays old, the logs are lost on the way: check the firewall rule for UDP `5514` and the allowlist. Watchdog drops logs from other addresses without a message.
+- If both look right but `last_syslog_at` stays old, the logs are lost on the way: check the firewall rule for UDP `5514` and the allowlist. Watchdog drops logs from other addresses. The **Router Uploads** card counts them.
 
 To create a lookup for testing, run `nslookup openwrt.org 192.168.1.1` on any device.
 
@@ -194,11 +197,14 @@ Never turn off certificate checks or try these uploads with `curl -k`: that woul
 | `podman: command not found` | Install Podman with the system's package manager. Docker is not supported by the scripts. |
 | Errors about `subuid`, `subgid`, or `newuidmap` | Rootless Podman is not set up for this user. Follow the distribution's rootless Podman guide. Do not switch to `sudo podman`. |
 | `address already in use` | Find the program with `ss -ltnup`. Move Watchdog with `WATCHDOG_HTTP_PORT`, `WATCHDOG_INGEST_PORT`, or `WATCHDOG_SYSLOG_PORT`, and set the last two on the router as well. |
-| `WARNING: Encrypted uploads are off` | Harmless in plain mode. In encrypted mode, no data arrives until it is fixed: the lines after it say why. |
+| `WARNING: Encrypted uploads are off` | Harmless in plain mode. In encrypted mode, no data arrives until it is fixed: the message says why. |
+| `ERROR: The router would have no way to send data` | The plain ports are closed and the encrypted port cannot be used, for the reason shown. Nothing was changed. [Fix that port](./configuration.md#encrypted-upload-port), or ask the user before opening the plain ports with `WATCHDOG_PLAIN_INGEST=1`. |
+| `.plain_ingest is damaged or not readable` | Ask the user whether the plain ports should be open. Then start it once with `WATCHDOG_PLAIN_INGEST=1`, or `0` for closed. |
+| `Plain ports: CLOSED`, and the router uses plain mode | Nothing arrives. Open them with `WATCHDOG_PLAIN_INGEST=1`, or [switch the router to encrypted](./router-setup.md#switch-to-encrypted). |
 | `WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set` | It works, but any device can send logs. Start it again with the router's address. |
 | `WARNING: No systemd --user session` | The container may stop when the terminal closes. Run the script from a normal login of that user, not through `su` or `sudo`. |
 | The container is gone after a reboot | [Start at boot](./configuration.md#start-at-boot) is not turned on. |
-| A setting was lost after running `run-podman.sh` again | The script does not remember settings. Pass all of them each time; see [below](#restart-without-losing-settings). |
+| A setting was lost after running `run-podman.sh` again | The script remembers only `WATCHDOG_PLAIN_INGEST`. Pass all the others each time; see [below](#restart-without-losing-settings). |
 | The dashboard asks for a token | That is the admin token, not the router's. The user runs `./scripts/show-admin-token.sh`. |
 | The dashboard does not open from another device | On purpose: it listens on the host only. Use [remote access](./remote-access.md). |
 
@@ -214,7 +220,7 @@ Never turn off certificate checks or try these uploads with `curl -k`: that woul
 | `curl: (22) ... error: 403` | The router's address is not in `WATCHDOG_ALLOWED_INGEST_IPS`. If it is, see [403 with the right address](#403-with-the-right-address). |
 | `curl: (22) ... error: 503` | Watchdog runs without an ingest token. Start it with `run-podman.sh`, which creates one. |
 | `curl: (28)`, timed out | Firewall or wrong address. Do the [reachability check](#can-the-router-reach-the-host). |
-| `curl: (7)`, failed to connect | The container is stopped, or the port is wrong. |
+| `curl: (7)`, failed to connect | The container is stopped, the port is wrong, or in plain mode, the [plain ports are closed](./configuration.md#plain-ports). |
 | `ERROR: WATCHDOG_INGEST_MODE must be plain or encrypted` | A typo in `/root/.watchdog-env`. Nothing is sent until it is fixed. |
 | `ERROR: --push-logs needs WATCHDOG_INGEST_MODE=encrypted` | Normal in plain mode, where the script is not needed for logs. |
 | It works by hand, but status goes stale | The cron job is missing or cron is off. Run `grep openwrt-shipper /etc/crontabs/root` and `/etc/init.d/cron enabled && echo on`. |
@@ -248,6 +254,7 @@ If `--setup` fails with one of these, the log settings did not change, and logs 
 
 | Symptom | Cause and fix |
 |---|---|
+| `The router cannot send data` | The plain ports are closed and the encrypted port is not working. Check `podman logs openwrt-watchdog`. |
 | Devices show, but no DNS lookups | In plain mode, the UDP path: see [Do DNS logs leave the router?](#do-dns-logs-leave-the-router) In encrypted mode, the `--push-logs` job: see [Is encrypted mode working?](#is-encrypted-mode-working) |
 | DNS shows, but no devices or router status | The script path. See [Does an upload work?](#does-an-upload-work) |
 | Some devices have no lookups | They use their own encrypted DNS, a VPN, or another DNS server. Watchdog only sees what the router answers. |
@@ -256,7 +263,7 @@ If `--setup` fails with one of these, the log settings did not change, and logs 
 
 ### 403 with the right address
 
-Before version 5, rootless Podman by default hides who is connecting, so Watchdog never sees the router's address. DNS logs are then dropped too, without a message. If `podman --version` shows 4.x:
+Before version 5, rootless Podman by default hides who is connecting, so Watchdog never sees the router's address. DNS logs are then dropped too. If `podman --version` shows 4.x:
 
 - **Best:** upgrade to Podman 5 or newer, if the distribution offers it.
 - **Otherwise:** Podman 4 keeps the address with its slower port handler. Add this to `~/.config/containers/containers.conf`, merge it with any existing `[engine]` section, and run `run-podman.sh` again. It affects all of the user's rootless containers, so ask first.
@@ -287,7 +294,7 @@ sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address
 sudo firewall-cmd --reload
 ```
 
-In encrypted mode, TCP `8443` is the only port the router needs. The commands for it are in the [router guide](./router-setup.md#switch-to-encrypted).
+In encrypted mode, TCP `8443` is the only port the router needs. If the user [closed the plain ports](./router-setup.md#close-the-plain-ports), the rules above are not needed. The commands for it are in the [router guide](./router-setup.md#switch-to-encrypted).
 
 ### Restart without losing settings
 
@@ -298,7 +305,7 @@ podman inspect openwrt-watchdog --format '{{range .Config.Env}}{{println .}}{{en
 podman port openwrt-watchdog
 ```
 
-The first command shows ports inside the container; the second shows the ones on the host. Compare them with the defaults in [Configuration](./configuration.md), and pass every setting that differs. Leave out `WATCHDOG_DB_PATH`, `WATCHDOG_REPO_ROOT`, `WATCHDOG_FRONTEND_DIST`, `WATCHDOG_SYSLOG_HOST`, and `WATCHDOG_INGEST_HOST`, which the container sets itself. If the user has a webhook, an MCP token, or their own ingest or admin token, ask them to add it themselves.
+The first command shows ports inside the container; the second shows the ones on the host. Compare them with the defaults in [Configuration](./configuration.md), and pass every setting that differs. Leave out `WATCHDOG_DB_PATH`, `WATCHDOG_REPO_ROOT`, `WATCHDOG_FRONTEND_DIST`, `WATCHDOG_SYSLOG_HOST`, and `WATCHDOG_INGEST_HOST`, which the container sets itself. Leave out `WATCHDOG_PLAIN_INGEST` too, unless you want to change it: the script remembers it, and an old value copied from this list could undo the new one. If the user has a webhook, an MCP token, or their own ingest or admin token, ask them to add it themselves.
 
 ### Undo
 

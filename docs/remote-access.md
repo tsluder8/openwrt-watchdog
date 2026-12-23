@@ -31,7 +31,7 @@ You need Tailscale running on the host, with MagicDNS and HTTPS certificates ena
 | `--status` | Show the current setup |
 | `--off` | Turn off this port only |
 | `--force` | Replace something else already using the port |
-| `WATCHDOG_TAILSCALE_PORT=10443` | Use another HTTPS port. Include it in `WATCHDOG_CORS_ORIGINS`. If you use `8443`, Watchdog turns off its [encrypted upload port](./configuration.md#encrypted-upload-port) unless you move that to another port. |
+| `WATCHDOG_TAILSCALE_PORT=10443` | Use another HTTPS port. Include it in `WATCHDOG_CORS_ORIGINS`. If you use `8443`, Watchdog cannot use it for its [encrypted upload port](./configuration.md#encrypted-upload-port) unless you move that to another port. |
 
 ## Sign-in
 

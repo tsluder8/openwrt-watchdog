@@ -295,10 +295,17 @@ class IngestTLSServer:
     connections itself and hands them to uvicorn once they are encrypted.
     """
 
-    def __init__(self, host: str, port: int, data_dir: Path) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        data_dir: Path,
+        on_reject: Callable[[str], None] = lambda reason: None,
+    ) -> None:
         self.host = host
         self.port = port
         self.data_dir = data_dir
+        self._on_reject = on_reject  # Gets a reason from upload_ports.py
         self.status = "off"  # "off", "on" or "error"; shown in /api/health
         self._listener: socket.socket | None = None
         self._context: ssl.SSLContext | None = None
@@ -398,6 +405,7 @@ class IngestTLSServer:
                 or self._per_address[address] >= MAX_CONNECTIONS_PER_ADDRESS
             ):
                 sock.close()
+                self._on_reject("rate_limited")
                 self._warn_limit(address)
                 continue
             connection = _Connection(address)
@@ -454,6 +462,7 @@ class IngestTLSServer:
             self._release(connection)
             if not isinstance(exc, Exception):
                 raise
+            self._on_reject("handshake")
             logger.debug("TLS handshake with %s failed: %s", connection.address, exc)
             return
         if connection.closed or connection.protocol is None:

@@ -35,7 +35,8 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/sse.py` — Thread-safe bounded Server-Sent Events hub (`SSEHub`, `GET /api/stream`, default `WATCHDOG_MAX_SSE_CLIENTS=16`, HTTP `503` when full, 30s `:hb` heartbeats, HTTP/2-safe `Cache-Control: no-cache` + `X-Accel-Buffering: no`) emitting coarse, coalesced invalidation events (`alert`, `telemetry`, `leases`) so the React dashboard refreshes only affected slices without polling or streaming raw DNS lines.
 - `backend/app/main.py` — Localhost-bound FastAPI REST API + SSE stream (`/api/stream`) + static React frontend hosting (`127.0.0.1:8080`) and dedicated token-authenticated LAN ingest server (`:8081`, and over HTTPS on `:8443`).
 - `backend/app/ingest_http.py` — Shared router for `/api/ingest/*`: checks source IP and token before reading the body, then limits its size and read time.
-- `backend/app/log_batches.py` — `POST /api/ingest/logs`: numbered log entries in batches, each stored once, with clock correction. **Its docstring is the format reference for the router script.** The router script does not use it yet.
+- `backend/app/log_batches.py` — `POST /api/ingest/logs`: numbered log entries in batches, each stored once, with clock correction. **Its docstring is the format reference for the router script.**
+- `backend/app/upload_ports.py` — Which upload ports (`http` `:8081`, `https` `:8443`, `udp` `:5514`) are used and by whom, and rejected messages by port and reason. In memory only, reset when Watchdog starts, and never logged per message. Served as `ports` in `GET /api/logs/uploads`; `/api/health` only has `plain_ingest_enabled` and `syslog_dropped_datagrams`. Also reads the saved `WATCHDOG_PLAIN_INGEST` choice (`data/.plain_ingest`): `0` closes `:8081` and `:5514`.
 - `backend/app/tls.py` — Self-signed ECDSA P-256 certificate for `openwrt-watchdog.internal` (`data/ingest-tls.key`, mode `0600`, and `data/ingest-tls.crt`), and the HTTPS listener (`WATCHDOG_INGEST_TLS_PORT`) that serves the same ingest app with handshake and connection limits. Never replaces existing files; on any problem only this port stays off (`ingest_tls_status` in `/api/health`). The router uses it only with `WATCHDOG_INGEST_MODE=encrypted` (opt-in); otherwise its data arrives on `:8081` and `:5514`.
 
 ---
@@ -338,7 +339,7 @@ One row per run of the router's log daemon (`logd`) that uploaded batches to `PO
 | `first_received_at` / `last_received_at` | TEXT | ISO-8601 UTC host times of the first and latest batch |
 
 ### `log_gaps`
-Router log entries that never arrived, usually because the host was off for longer than the router's log buffer lasts (pruned by `WATCHDOG_RETENTION_DAYS`). A late batch shrinks, splits, or removes a gap. Served with `log_sources` by `GET /api/logs/uploads?hours=24`.
+Router log entries that never arrived, usually because the host was off for longer than the router's log buffer lasts (pruned by `WATCHDOG_RETENTION_DAYS`). A late batch shrinks, splits, or removes a gap. Served with `log_sources` by `GET /api/logs/uploads?hours=24`, which adds a `reason` if the data shows one: `log_restarted` (`first_seq` is 0), or `watchdog_off` (no `wan_probes` in that time, but some right before it). Gaps do not affect alerts or the health score.
 | Column | Type | Description |
 |---|---|---|
 | `id` | INTEGER PK | Auto-increment ID. Changes when a gap is split |
@@ -405,7 +406,7 @@ The dashboard's composite Network Health Score (`0–100`; `>= 85` Healthy, `60�
 
 ## 4. Offline Host Behavior & Data Gaps
 
-- **Fire-and-forget UDP logging (plain mode, the default):** OpenWrt `logread` streams `dnsmasq` and `hostapd` logs over UDP `:5514` (`log_proto='udp'`) and resumes automatically when the ThinkPad wakes or rejoins the LAN. Logs and telemetry during host downtime are dropped (not buffered/replayed).
+- **Fire-and-forget UDP logging (plain mode, the default):** OpenWrt `logread` streams `dnsmasq` and `hostapd` logs over UDP `:5514` (`log_proto='udp'`) and resumes automatically when the ThinkPad wakes or rejoins the LAN. Logs and telemetry during host downtime are dropped (not buffered/replayed). With `WATCHDOG_PLAIN_INGEST=0`, nothing arrives this way.
 - **Timeline & telemetry gap markers:** `/api/timeline` includes `collector_online` per bucket (true when any `dns_queries`, `router_snapshots`, or `wan_probes` row exists in that window), and `/api/router/status` exposes `telemetry_age_seconds` / `telemetry_stale` (`> 600s`) while omitting instantaneous `rx_bps`/`tx_bps` and interface error/drop deltas & per-minute rates (`rx_errors_delta`, `tx_errors_delta`, `rx_drops_delta`, `tx_drops_delta`, `errors_per_min`, `drops_per_min`) when consecutive snapshots are more than 10 minutes apart.
 - **WAN outage sleep/resume & restart handling:** `WanOutageTracker` reloads any open `wan_outages` row (`ended_at IS NULL`) across collector restarts, caps pre-sleep/pre-gap outages at their last observed failed sweep instead of stretching them across host sleep or long collector downtime, and honors a 15-second post-resume settle grace window after wall-clock jumps (`> 30s`).
 - **Syslog timestamps:** `ingest_syslog_lines()` parses RFC 5424/ISO-8601 timestamps with explicit timezone offsets into UTC; RFC 3164 timestamps are parsed only when `WATCHDOG_SYSLOG_TZ` is configured (otherwise collector UTC ingest time is used).

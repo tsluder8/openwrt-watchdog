@@ -6,7 +6,7 @@ Set these as environment variables when you run the start script:
 WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" WATCHDOG_RETENTION_DAYS=30 ./scripts/run-podman.sh
 ```
 
-Each run rebuilds the image and replaces the container. Your data in `data/` is kept, but **settings are not remembered**, so pass all of them every time. To update Watchdog, read the [release notes](https://github.com/tsluder8/openwrt-watchdog/releases), run `git pull`, and then the same command. **Settings** shows the version you are running.
+Each run rebuilds the image and replaces the container. Your data in `data/` is kept, but **settings are not remembered**, so pass all of them every time. The only exception is `WATCHDOG_PLAIN_INGEST`. To update Watchdog, read the [release notes](https://github.com/tsluder8/openwrt-watchdog/releases), run `git pull`, and then the same command. **Settings** shows the version you are running.
 
 A few options (webhook, notification level, alert thresholds) can also be changed under **Settings** in the dashboard, and are saved in the database.
 
@@ -15,6 +15,7 @@ A few options (webhook, notification level, alert thresholds) can also be change
 | Variable | Default | Purpose |
 |---|---|---|
 | `WATCHDOG_ALLOWED_INGEST_IPS` | Empty: any address | IPs or CIDRs allowed to send data to ports `8081`, `8443`, and `5514`. **Set this to your router's IP.** |
+| `WATCHDOG_PLAIN_INGEST` | `1` | `0` closes the [plain ports](#plain-ports) `8081` and `5514`. Remembered until you set it again. |
 | `WATCHDOG_REQUIRE_INGEST_ALLOWLIST` | `0` | `1` rejects all router data while the allowlist is empty |
 | `WATCHDOG_INGEST_TOKEN` | Created in `data/.ingest_token` | Token the router must send to ports `8081` and `8443` |
 | `WATCHDOG_SYSLOG_MAX_PER_SEC` | `250` | Log messages accepted per second from each address. `0` removes the limit. |
@@ -97,6 +98,17 @@ The first command starts containers with a restart policy, which this one has. T
 
 Ports `8081`, `8443`, and `5514` listen on all of the host's network interfaces. Never forward them from the internet. If the host has a firewall, allow them only from the router.
 
+## Plain ports
+
+Ports `8081` (leases and router status) and `5514` (logs) are not encrypted, and `5514` cannot check a token. If your router uses [encrypted mode](./router-setup.md#encrypted-mode), [close both](./router-setup.md#close-the-plain-ports) with `WATCHDOG_PLAIN_INGEST=0`. The start script then does not publish them, and Watchdog does not listen on them.
+
+- **It is remembered** in `data/.plain_ingest`, so a later start without the variable does not open them again. `WATCHDOG_PLAIN_INGEST=1` opens them and is remembered too. The start script prints which applies and why. Other values are refused.
+- **If that file is damaged**, the start script stops and changes nothing. Set the variable to `0` or `1` to replace the file. If you run the app without the script, the ports stay closed instead.
+- **If the encrypted port cannot be used**, the start script stops before it replaces the container, because the router would have no way in. The container that is running, and its dashboard, are not touched. This covers `WATCHDOG_INGEST_TLS_PORT=0`, a port in use, and damaged certificate files.
+- **If the encrypted port fails later**, the plain ports still stay closed. The dashboard keeps running and says that the router cannot send data.
+
+**Rejected messages:** the **Router Uploads** card on the Router & Wi-Fi tab counts messages that Watchdog refused, by port and reason, since it last started. It does not record who sent them, because an address can be forged. It also lists log lines that never arrived, which is only known in encrypted mode.
+
 ## Encrypted upload port
 
 Watchdog also accepts router uploads over HTTPS (TLS 1.2 or newer) on port `8443`, with the same token, IP allowlist, and limits as port `8081`. The router uses it only after you [switch it to encrypted mode](./router-setup.md#encrypted-mode). Until then, it keeps using ports `8081` and `5514`.
@@ -110,7 +122,7 @@ On first start, Watchdog creates two files in the data folder:
 
 Watchdog never replaces these files. If only the certificate is lost, the next start creates the same one again. To get a new key and certificate, delete both files and restart Watchdog. Routers that trust the old certificate then [need the new one](./router-setup.md#replace-the-certificate).
 
-**If the port is already in use**, the start script prints a warning and starts Watchdog without it. It does the same if `WATCHDOG_CORS_ORIGINS` contains that port, because Tailscale Serve or your proxy then needs it. Choose another port with `WATCHDOG_INGEST_TLS_PORT`.
+**If the port is already in use**, the start script prints a warning and starts Watchdog without it. It does the same if `WATCHDOG_CORS_ORIGINS` contains that port, because Tailscale Serve or your proxy then needs it. If you closed the [plain ports](#plain-ports), it stops with an error instead. Choose another port with `WATCHDOG_INGEST_TLS_PORT`.
 
 **If something is wrong with the files**, only this port stays off. `ingest_tls_status` in `/api/health` is then `error` instead of `on` or `off`, and `podman logs openwrt-watchdog` says what to do.
 

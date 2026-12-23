@@ -350,9 +350,12 @@ def _log_batch_router(
     collector_stats: CollectorStats | None,
     sse_hub: SSEHub | None,
     read_cache: SingleFlightTTLCache | None,
+    observe: Callable[[Request, str | None], None] | None = None,
 ) -> APIRouter:
     """``POST /api/ingest/logs``. app/log_batches.py describes the format."""
-    router = ingest_router(guard, max_body_bytes=MAX_LOG_BATCH_BYTES, label="Log")
+    router = ingest_router(
+        guard, max_body_bytes=MAX_LOG_BATCH_BYTES, label="Log", observe=observe
+    )
 
     @router.post("/api/ingest/logs")
     async def ingest_logs(
@@ -416,8 +419,13 @@ def create_ingest_app(
     collector_stats: CollectorStats | None = None,
     read_cache: SingleFlightTTLCache | None = None,
     sse_hub: SSEHub | None = None,
+    port: str = "http",
 ) -> FastAPI:
-    """Dedicated minimal FastAPI app for LAN-facing router ingestion only."""
+    """Dedicated minimal FastAPI app for LAN-facing router ingestion only.
+
+    Each listener has its own, so that ``port`` ("http" or "https") is certain. A request's
+    scheme is not: a proxy in front of the plain port can set it.
+    """
     ingest_app = FastAPI(
         title="OpenWrt Network Watchdog Ingest",
         version=__version__,
@@ -443,12 +451,24 @@ def create_ingest_app(
             require_allowlist=cfg.require_ingest_allowlist,
         )
 
+    def _observe(request: Request, reason: str | None) -> None:
+        if collector_stats is None:
+            return
+        if reason is not None:
+            collector_stats.upload_ports.rejected(port, reason)
+            return
+        collector_stats.upload_ports.accepted(
+            port,
+            request.client.host if request.client else "",
+            log_batch=request.url.path == "/api/ingest/logs",
+        )
+
     @ingest_app.get("/api/health")
     def ingest_health() -> dict[str, Any]:
         return {"status": "ok", "role": "ingest"}
 
     leases_router = ingest_router(
-        _guard_ingest, max_body_bytes=MAX_LEASES_PAYLOAD_BYTES, label="Leases"
+        _guard_ingest, max_body_bytes=MAX_LEASES_PAYLOAD_BYTES, label="Leases", observe=_observe
     )
 
     @leases_router.post("/api/ingest/leases")
@@ -464,7 +484,7 @@ def create_ingest_app(
         )
 
     syslog_router = ingest_router(
-        _guard_ingest, max_body_bytes=MAX_SYSLOG_PAYLOAD_BYTES, label="Syslog"
+        _guard_ingest, max_body_bytes=MAX_SYSLOG_PAYLOAD_BYTES, label="Syslog", observe=_observe
     )
 
     @syslog_router.post("/api/ingest/syslog")
@@ -484,7 +504,7 @@ def create_ingest_app(
         return res
 
     telemetry_router = ingest_router(
-        _guard_ingest, max_body_bytes=MAX_TELEMETRY_PAYLOAD_BYTES, label="Telemetry"
+        _guard_ingest, max_body_bytes=MAX_TELEMETRY_PAYLOAD_BYTES, label="Telemetry", observe=_observe
     )
 
     @telemetry_router.post("/api/ingest/telemetry")
@@ -508,6 +528,7 @@ def create_ingest_app(
         collector_stats=collector_stats,
         sse_hub=sse_hub,
         read_cache=read_cache,
+        observe=_observe,
     )
 
     for router in (leases_router, syslog_router, telemetry_router, logs_router):
@@ -553,7 +574,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     ingest_tls = IngestTLSServer(
-        cfg.ingest_host, cfg.ingest_tls_port, cfg.db_path.parent
+        cfg.ingest_host,
+        cfg.ingest_tls_port,
+        cfg.db_path.parent,
+        on_reject=lambda reason: collector_stats.upload_ports.rejected("https", reason),
     )
 
     def _guard_admin(request: Request) -> None:
@@ -664,7 +688,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if cfg.prune_interval_seconds > 0:
                 prune_task = asyncio.create_task(_prune_loop())
 
-        if cfg.enable_syslog:
+        if cfg.plain_ingest_problem:
+            logger.error("%s", cfg.plain_ingest_problem)
+        if not cfg.plain_ingest:
+            logger.info("The plain upload ports (HTTP and UDP logs) are closed.")
+
+        if cfg.enable_syslog and cfg.plain_ingest:
             loop = asyncio.get_running_loop()
             syslog_queue: asyncio.Queue[list[str]] = asyncio.Queue(maxsize=4096)
 
@@ -836,17 +865,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ", ".join(host for _, host in db.active_service_checks),
             )
 
-        ingest_subapp = create_ingest_app(
-            db,
-            cfg,
-            allowed_networks,
-            collector_stats=collector_stats,
-            read_cache=_app.state.read_cache,
-            sse_hub=_app.state.sse_hub,
-        )
-        if cfg.ingest_port > 0:
+        def _ingest_app(port: str) -> FastAPI:
+            return create_ingest_app(
+                db,
+                cfg,
+                allowed_networks,
+                collector_stats=collector_stats,
+                read_cache=_app.state.read_cache,
+                sse_hub=_app.state.sse_hub,
+                port=port,
+            )
+
+        if cfg.ingest_port > 0 and cfg.plain_ingest:
             ingest_config = uvicorn.Config(
-                ingest_subapp,
+                _ingest_app("http"),
                 host=cfg.ingest_host,
                 port=cfg.ingest_port,
                 log_config=None,
@@ -865,7 +897,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Plain ingest gets its port first: failing to bind it stops the process.
             while ingest_task and not (ingest_task.done() or ingest_server.started):
                 await asyncio.sleep(0.01)
-            await ingest_tls.start(ingest_subapp)
+            await ingest_tls.start(_ingest_app("https"))
+        if not cfg.plain_ingest and ingest_tls.status != "on":
+            # Keep the dashboard, which also says this, but never reopen the plain ports.
+            logger.error(
+                "The router cannot send anything: the plain upload ports are closed and "
+                "the encrypted one is not working. Fix it, or open the plain ports with "
+                "WATCHDOG_PLAIN_INGEST=1."
+            )
 
         yield
         _app.state.sse_hub.shutdown()
@@ -948,6 +987,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "syslog_port": cfg.syslog_port,
             "ingest_port": cfg.ingest_port,
             "ingest_tls_status": ingest_tls.status,
+            "plain_ingest_enabled": cfg.plain_ingest,
             "retention_days": cfg.retention_days,
             "ingest_auth_enabled": bool(cfg.ingest_token),
             "admin_auth_enabled": bool(cfg.admin_token),
@@ -1367,7 +1407,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/logs/uploads", dependencies=[Depends(_guard_admin)])
     def log_uploads(hours: int = Query(default=24, ge=1, le=8760)) -> dict[str, Any]:
-        return db.get_log_upload_status(hours=hours)
+        return {
+            **db.get_log_upload_status(hours=hours),
+            "ports": collector_stats.upload_ports.snapshot(
+                plain_open=cfg.plain_ingest, encrypted_status=ingest_tls.status
+            ),
+        }
 
     @app.get("/api/logs/{log_id}/explain", dependencies=[Depends(_guard_admin)])
     def explain_log(log_id: int) -> dict[str, Any]:

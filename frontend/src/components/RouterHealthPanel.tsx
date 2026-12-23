@@ -1,4 +1,5 @@
 import type {
+  LogUploads,
   RouterEthPort,
   RouterReleaseStatus,
   RouterStatusPayload,
@@ -7,9 +8,11 @@ import type {
 } from "../api";
 import { adblockBadge } from "../lib/adblockStatus";
 import { probeLabel } from "../lib/wanProbe";
+import { RouterUploadsCard } from "./RouterUploadsCard";
 
 interface Props {
   routerStatus: RouterStatusPayload | null;
+  uploads: LogUploads | null;
   wifi: WifiStatusPayload | null;
   simulatorEnabled: boolean;
   busy: boolean;
@@ -273,6 +276,7 @@ function wifiEventBadge(eventType: string): string {
 
 export function RouterHealthPanel({
   routerStatus,
+  uploads,
   wifi,
   simulatorEnabled,
   busy,
@@ -346,8 +350,14 @@ export function RouterHealthPanel({
             )}
           </div>
           <pre className="p-3 rounded-md bg-[var(--bg)] border border-[var(--border)] mono text-xs text-[var(--fg)] overflow-x-auto">
-            {`/usr/local/bin/openwrt-shipper.sh --push-all`}
+            {`sh /root/openwrt-shipper.sh --push-all`}
           </pre>
+          {uploads?.ports.plain_open === false && (
+            <p className="text-xs text-[var(--muted)]">
+              The plain ports are closed, so the router must use encrypted mode
+              (<code className="mono">WATCHDOG_INGEST_MODE=encrypted</code>).
+            </p>
+          )}
           <p className="text-xs text-[var(--muted)]">
             ThinkPad-side WAN probe telemetry below continues running independently even before
             router telemetry is configured.
@@ -736,6 +746,8 @@ export function RouterHealthPanel({
           )}
         </>
       )}
+
+      {uploads && <RouterUploadsCard uploads={uploads} />}
 
       {/* WAN Availability & Latency (ThinkPad-side Probes) */}
       <div className="bg-[var(--card)] border border-[var(--border)] rounded-lg p-4 space-y-3">

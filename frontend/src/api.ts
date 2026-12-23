@@ -3,6 +3,7 @@ export interface HealthStatus {
   version?: string;
   syslog_port: number;
   ingest_port: number;
+  plain_ingest_enabled?: boolean;
   retention_days: number;
   ingest_auth_enabled: boolean;
   admin_auth_enabled: boolean;
@@ -18,6 +19,51 @@ export interface HealthStatus {
   collector_status: "live" | "stale" | "idle";
   syslog_dropped_datagrams: number;
   db_size_bytes: number;
+}
+
+export type UploadPort = "http" | "https" | "udp";
+
+export type RejectReason =
+  | "address"
+  | "token"
+  | "too_large"
+  | "rate_limited"
+  | "malformed"
+  | "handshake";
+
+/** Meaning of `advice`: see backend/app/upload_ports.py. */
+export type PlainPortsAdvice =
+  | "closed"
+  | "no_way_in"
+  | "not_encrypted"
+  | "still_used"
+  | "waiting"
+  | "safe_to_close";
+
+export interface LogGap {
+  id: number;
+  missing: number;
+  after_at: string;
+  before_at: string;
+  detected_at: string;
+  reason: "log_restarted" | "watchdog_off" | null;
+}
+
+export interface LogUploads {
+  hours: number;
+  last_batch_at: string | null;
+  missing_entries: number;
+  gaps: LogGap[];
+  ports: {
+    since: string;
+    plain_open: boolean;
+    encrypted_status: "on" | "off" | "error";
+    encrypted_in_use: boolean;
+    last_encrypted_at: string | null;
+    advice: PlainPortsAdvice;
+    plain_senders: { port: UploadPort; address: string; last_at: string }[];
+    rejected: Record<UploadPort, Record<RejectReason, number>>;
+  };
 }
 
 export interface Overview {
@@ -779,6 +825,7 @@ export const api = {
   getRouterStatus: () => fetchJson<RouterStatusPayload>("/api/router/status"),
   getWireGuardHistory: (range: "24h" | "7d" | "30d" = "7d") =>
     fetchJson<WireGuardHistoryPayload>(`/api/wireguard/history?range=${range}`),
+  getLogUploads: () => fetchJson<LogUploads>("/api/logs/uploads?hours=168"),
   getWifi: () => fetchJson<WifiStatusPayload>("/api/wifi"),
   getAlerts: (status = "open", severity = "all") =>
     fetchJson<AlertItem[]>(`/api/alerts?status=${status}&severity=${severity}`),

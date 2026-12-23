@@ -14,6 +14,8 @@ from app.db.schema import _parse_iso_dt, utc_now, utc_now_iso
 
 # The same message, received over UDP and in a batch at most this far apart, is one line.
 UDP_MATCH_SECONDS = 30
+# Allows for a few late WAN probes around the time that Watchdog stopped.
+_PROBE_MARGIN = timedelta(minutes=3)
 
 
 def printed_log_id(seq: int) -> int:
@@ -310,16 +312,50 @@ class LogBatchesMixin:
                 """,
                 (since,),
             ).fetchone()["n"]
+            reasons = [_gap_reason(conn, row) for row in gaps]
         return {
             "hours": hours,
             "last_batch_at": sources[0]["last_received_at"] if sources else None,
             "missing_entries": int(missing),
             "gaps": [
-                {**_public(row), "missing": row["last_seq"] - row["first_seq"] + 1}
-                for row in gaps
+                {
+                    **_public(row),
+                    "missing": row["last_seq"] - row["first_seq"] + 1,
+                    "reason": reason,
+                }
+                for row, reason in zip(gaps, reasons)
             ],
             "sources": [_public(row) for row in sources],
         }
+
+
+def _gap_reason(conn: sqlite3.Connection, gap: sqlite3.Row) -> str | None:
+    """Say why entries are missing, but only if the data shows it.
+
+    - ``log_restarted``: they are the first ones of a new ``logd`` run
+    - ``watchdog_off``: Watchdog's own WAN probes, which run every minute, stopped during
+      this time. It was not running, or its computer was off or asleep.
+    """
+    if gap["first_seq"] == 0:
+        return "log_restarted"
+    after, before = _parse_iso_dt(gap["after_at"]), _parse_iso_dt(gap["before_at"])
+    if after is None or before is None or before - after < 2 * _PROBE_MARGIN:
+        return None
+
+    def probed(start: datetime, end: datetime) -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM wan_probes WHERE timestamp >= ? AND timestamp <= ? LIMIT 1",
+                (start.isoformat(), end.isoformat()),
+            ).fetchone()
+            is not None
+        )
+
+    if probed(after - _PROBE_MARGIN, after + _PROBE_MARGIN) and not probed(
+        after + _PROBE_MARGIN, before
+    ):
+        return "watchdog_off"
+    return None
 
 
 def _public(row: sqlite3.Row) -> dict[str, Any]:
