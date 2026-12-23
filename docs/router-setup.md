@@ -119,14 +119,14 @@ Ports `8081` and `5514` stay open on the host. If no other device uses them, you
 | Setting | Change |
 |---|---|
 | `system.@system[0].log_ip`, `log_port`, `log_proto` | Removed if they point to Watchdog. **Another log server stays**, and `--setup` tells you about it. |
-| `/etc/crontabs/root` | Adds a job that runs `--push-logs` every minute. It replaces the UDP log, so `--setup` does not turn off UDP unless this job is in place and cron is running. |
+| `/etc/crontabs/root` | Adds the log job: `* * * * * sh /root/openwrt-shipper.sh --push-logs >/dev/null 2>&1 &`. Keep the `&` at the end: without it, cron skips every second run, and logs arrive up to a minute late. It replaces the UDP log, so `--setup` does not turn off UDP unless this job is in place and cron is running. |
 | `system.@system[0].cronloglevel` | Set to `9` if you had not set it. Otherwise cron adds a line to the log each time it starts a job. Problems are still logged. |
 | `/etc/hosts` | Adds `192.168.1.20 openwrt-watchdog.internal`, the name in the certificate. Other lines are not changed. |
 | `/etc/sysupgrade.conf` | Also lists `/root/ingest-tls.crt` |
 
 - **The name is visible on your network.** `dnsmasq` answers from `/etc/hosts`, so any device can look up `openwrt-watchdog.internal` and see the host's address. A reverse lookup of that address may show this name instead of the host's own. Neither gives access to anything. The built-in `uclient-fetch` can only find the name this way.
 - **Load is small.** Each poll reads the newest 100 lines, and more only if more are new. Files are kept in RAM, in a folder only root can read, and removed after each run. Nothing is written to flash.
-- **It does not pile up.** Each run ends within a minute and has its own lock, so a slow upload of leases does not hold up logs, or the other way around.
+- **It does not pile up.** Each run polls for almost a minute. If the host does not answer, a run can take a little longer. The next one then waits up to 20 seconds for it, or gives up. Logs and leases have separate locks, so neither holds up the other.
 
 ### Change the host's address
 

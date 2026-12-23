@@ -46,6 +46,7 @@ fi
 RUN_DIR="/var/run/watchdog"
 LOG_POLL_SECONDS=5
 LOG_RUN_SECONDS=56  # Less than a minute, so that the next cron run finds the lock free
+LOG_LOCK_WAIT_SECONDS=20
 LOG_FEW_LINES=100
 LOG_MAX_LINES=4000
 LOG_PART_LINES=1000
@@ -65,6 +66,7 @@ case "${LOCK_STALE_MINUTES}" in
 esac
 LOCK_HELD=0
 LOCK_MODE=""
+KEEP_LOCK_FILE=0
 
 cleanup_tmp() {
   if [ -n "${TMP_PAYLOAD}" ]; then
@@ -77,7 +79,9 @@ release_lock() {
   if [ "${LOCK_HELD}" = "1" ]; then
     if [ "${LOCK_MODE}" = "flock" ]; then
       # Remove lockfile while still holding fd 9, then release fd 9.
-      rm -f "${LOCK_FILE}"
+      if [ "${KEEP_LOCK_FILE}" != "1" ]; then
+        rm -f "${LOCK_FILE}"
+      fi
       exec 9>&-
     else
       rmdir "${LOCK_FILE}" 2>/dev/null || rm -rf "${LOCK_FILE}"
@@ -99,7 +103,7 @@ restore_hosts() {
 cleanup_all() {
   cleanup_tmp
   if [ -n "${LOG_TMP}" ]; then
-    rm -f "${LOG_TMP}.raw" "${LOG_TMP}.part" "${LOG_TMP}.pid"
+    rm -f "${LOG_TMP}.raw" "${LOG_TMP}.part"
     LOG_TMP=""
   fi
   restore_hosts
@@ -119,7 +123,7 @@ is_lock_dir_stale() {
   return 1
 }
 
-acquire_lock_mkdir() {
+try_lock_mkdir() {
   if mkdir "${LOCK_FILE}" 2>/dev/null; then
     LOCK_MODE="mkdir"
     LOCK_HELD=1
@@ -142,11 +146,10 @@ acquire_lock_mkdir() {
       rmdir "${_recover_dir}" 2>/dev/null || true
     fi
   fi
-  # Another cron invocation is already running; skip cleanly instead of piling up.
-  exit 0
+  return 1
 }
 
-acquire_lock() {
+try_lock() {
   if [ "${LOCK_HELD}" = "1" ]; then
     return 0
   fi
@@ -160,10 +163,14 @@ acquire_lock() {
       return 0
     fi
     exec 9>&-
-    # Another cron invocation is already running; skip cleanly instead of piling up.
-    exit 0
+    return 1
   fi
-  acquire_lock_mkdir
+  try_lock_mkdir
+}
+
+acquire_lock() {
+  # Another cron invocation is already running; skip cleanly instead of piling up.
+  try_lock || exit 0
 }
 
 make_tmp_payload() {
@@ -778,10 +785,17 @@ read_log() {
       continue
     fi
     # Each entry is 7 lines, from line 3. The last line shows that nothing is cut off.
+    # For an empty log, logd returns one entry without text and time. Sending it would make
+    # Watchdog take the real entry with that number for a repeat.
     # shellcheck disable=SC2046
     set -- $(awk '
       /^\t\t\t"id": / { sub(/,$/, "", $2); if (!n++) first = $2; last = $2 }
-      END { if ($0 == "}") print n + 0, first, last }
+      /^\t\t\t"msg": "",$/ { no_text = 1 }
+      /^\t\t\t"time": 0$/ { no_time = 1 }
+      END {
+        if (n == 1 && no_text && no_time) n = 0
+        if ($0 == "}") print n + 0, first, last
+      }
     ' "${LOG_TMP}.raw")
     COUNT="${1:-}"
     FIRST_ID="${2:-}"
@@ -858,15 +872,25 @@ push_logs() {
   find_https_client || exit 1
   umask 077
   make_run_dir
-  # Not the lock of --push-all, so that neither can hold up the other.
-  LOCK_FILE="${RUN_DIR}/logs.lock"
-  acquire_lock
   trap 'exit 143' INT TERM
-  # Fixed names, so a killed run leaves at most one copy, which the next run replaces.
-  LOG_TMP="${RUN_DIR}/logs"
-  echo "$$" > "${LOG_TMP}.pid"
+  # Counts from here, not from getting the lock. So a run that waits still ends on time,
+  # and the next one does not have to wait longer.
   seconds_up
   LOG_STOP_AT=$((SECONDS_UP + LOG_RUN_SECONDS))
+  _give_up_at=$((SECONDS_UP + LOG_LOCK_WAIT_SECONDS))
+  # Not the lock of --push-all, so that neither can hold up the other.
+  LOCK_FILE="${RUN_DIR}/logs.lock"
+  # Removing it could let a waiting run lock the deleted file, and another one a new file.
+  KEEP_LOCK_FILE=1
+  # A run takes over a minute when Watchdog does not answer. Wait for its last upload to
+  # time out, but less than a minute, so that at most one run waits.
+  until try_lock; do
+    seconds_up
+    [ "${SECONDS_UP}" -lt "${_give_up_at}" ] || exit 0
+    sleep 1
+  done
+  # Fixed names, so a killed run leaves at most one copy, which the next run replaces.
+  LOG_TMP="${RUN_DIR}/logs"
   while :; do
     _status=0
     poll_logs || _status=1
@@ -879,14 +903,17 @@ push_logs() {
   exit "${_status}"
 }
 
-# Stop a running --push-logs, which may still use old settings.
+# Stop runs of --push-logs, which may still use old settings. One can be waiting for the
+# lock of another.
 stop_log_push() {
-  { read -r _pid < "${RUN_DIR}/logs.pid"; } 2>/dev/null || return 0
-  case "${_pid}" in ''|*[!0-9]*) return 0 ;; esac
-  grep -q -- '--push-logs' "/proc/${_pid}/cmdline" 2>/dev/null || return 0
-  kill "${_pid}" 2>/dev/null || return 0
+  # Only the runs themselves, not a shell with a longer command line that names them.
+  _pattern="^[^ ]*sh [^ ]*${0##*/} --push-logs *\$"
   _tries=0
-  while [ -d "/proc/${_pid}" ] && [ "${_tries}" -lt 15 ]; do
+  while [ "${_tries}" -lt 15 ]; do
+    _pids="$(pgrep -f "${_pattern}" 2>/dev/null || true)"
+    [ -n "${_pids}" ] || return 0
+    # shellcheck disable=SC2086
+    kill ${_pids} 2>/dev/null || true
     sleep 1
     _tries=$((_tries + 1))
   done
@@ -931,24 +958,31 @@ keep_hosts_entry() {
   rm -f "${RUN_DIR}/hosts.old"
 }
 
-# Make the crontab hold exactly one --push-logs job for this script, or none if $1 is
-# empty. Restarts cron only after a change.
+# Make the crontab hold exactly one --push-logs job, for the script $1, or none if $1 is
+# empty. Keeps the schedule of an existing job for that script. Sets CRON_CHANGED.
+#
+# The job must end with "&". crond does not start a job that it thinks is still running, and
+# at the start of a minute it does not know yet that a job ended in the last 10 seconds. So
+# it would skip every second run. In the background, the job ends for crond at once, and the
+# script's own lock prevents two runs.
 set_log_cron_job() {
   _crontab=/etc/crontabs/root
-  _script_name="${0##*/}"
-  if [ -n "$1" ] && [ -f "${_crontab}" ] && awk -v job="$1 --push-logs" '
-      !/^[ \t]*#/ && index($0, " " job) { found = 1 }
-      END { exit !found }
-    ' "${_crontab}"; then
-    return 0
-  fi
   make_run_dir
   {
-    [ ! -f "${_crontab}" ] || awk -v job="${_script_name} --push-logs" '
-      /^[ \t]*#/ || !index($0, job)
-    ' "${_crontab}"
-    [ -z "$1" ] || echo "* * * * * sh $1 --push-logs >/dev/null 2>&1"
-  } > "${RUN_DIR}/crontab.new" || return 1
+    [ ! -f "${_crontab}" ] || cat "${_crontab}"
+  } | awk -v any="${0##*/} --push-logs" -v script="$1" '
+      /^[ \t]*#/ || !index($0, any) { print; next }
+      script != "" && !found && index($0, " " script " --push-logs") {
+        found = 1
+        sub(/[ \t]+$/, "")
+        if ($0 !~ /[^&]&$/) $0 = $0 " &"
+        print
+      }
+      END {
+        if (script != "" && !found)
+          print "* * * * * sh " script " --push-logs >/dev/null 2>&1 &"
+      }
+    ' > "${RUN_DIR}/crontab.new" || return 1
   if [ -f "${_crontab}" ] && cmp -s "${_crontab}" "${RUN_DIR}/crontab.new"; then
     rm -f "${RUN_DIR}/crontab.new"
     return 0

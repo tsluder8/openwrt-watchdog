@@ -86,9 +86,9 @@ for number in range(start, start + count):
     number = (number + 2**31) % 2**32 - 2**31
     entries.append({"msg": 'dnsmasq[1]: "id": 5, line %d' % number, "id": number,
                     "priority": 30, "source": 1, "time": 1800000000000})
+if not entries:  # What the real logd returns for an empty log
+    entries = [{"msg": "", "id": 0, "priority": 0, "source": 0, "time": 0}]
 text = json.dumps({"log": entries}, indent="\\t") + "\\n"
-if not entries:
-    text = '{\\n\\t"log": [\\n\\t\\t\\n\\t]\\n}\\n'
 sys.stdout.write(text[:-9] if log.get("cut") else text)
 '''
 
@@ -142,6 +142,8 @@ if steps:
             new = Path({proc!r}) / value
             new.mkdir(exist_ok=True)
             (new / "stat").write_text(value + " (logd) S " + "0 " * 18 + "999 0 0\\n")
+        if name == "unlock":
+            Path(value).rmdir()
         save(name, value)
 save("steps", steps)
 '''
@@ -189,6 +191,15 @@ class Router:
             'value = load(args[-1], "")\nprint(value)\nsys.exit(0 if value else 1)\n',
         )
         self.save("crond", "55")
+        self.stub(
+            "pgrep",
+            """
+found = [p for p, line in load("processes", {}).items()
+         if re.search(args[-1], line) and Path("/proc", p).exists()]
+print("\\n".join(found))
+sys.exit(not found)
+""",
+        )
         for name in ("log", "dnsmasq", "cron"):
             service = self.root / "etc/init.d" / name
             service.write_text(f'#!/bin/sh\necho "{{\\"kind\\":\\"{name}\\",'
@@ -299,7 +310,7 @@ def test_setup_tests_first_and_then_replaces_udp(router: Router) -> None:
     uci = router.load("uci")
     assert not {k for k in uci if "log_ip" in k or "log_p" in k}
     assert uci["dhcp.@dnsmasq[0].logqueries"] == "1"
-    job = f"* * * * * sh {router.script} --push-logs >/dev/null 2>&1\n"
+    job = f"* * * * * sh {router.script} --push-logs >/dev/null 2>&1 &\n"
     assert router.crontab.read_text().endswith(job)
     assert router.crontab.read_text().count("\n") == 2
     assert router.hosts.read_text() == (
@@ -475,18 +486,47 @@ def test_crontab_keeps_other_jobs(router: Router) -> None:
     moved = "* * * * * sh /old/openwrt-shipper.sh --push-logs\n"
     router.crontab.write_text(moved + others)
     router.ok("--setup")
-    job = f"* * * * * sh {router.script} --push-logs >/dev/null 2>&1\n"
+    job = f"* * * * * sh {router.script} --push-logs >/dev/null 2>&1 &\n"
     assert router.crontab.read_text() == f"{others}\n{job}"
 
-    # A schedule or options that the user chose stay.
-    router.crontab.write_text(f"*/5 * * * * nice sh {router.script} --push-logs\n")
+    router.crontab.unlink()
     res = router.ok("--setup")
-    assert router.crontab.read_text().startswith("*/5 * * * * nice sh")
+    assert router.crontab.read_text() == job
     assert "--push-all" in res.stdout  # Missing, so shown
 
-    router.crontab.unlink()
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("* * * * * sh {} --push-logs >/dev/null 2>&1", " &"),
+        ("* * * * * sh {} --push-logs >/dev/null 2>&1  ", None),
+        ("*/5 * * * * nice sh {} --push-logs", " &"),  # Chosen by the user
+        ("* * * * * sh {} --push-logs >/dev/null 2>&1 &", ""),
+        ("* * * * * sh {} --push-logs >/dev/null 2>&1&", ""),
+    ],
+)
+def test_job_runs_in_the_background(
+    router: Router, before: str, after: str | None
+) -> None:
+    """crond skips every second run otherwise, see set_log_cron_job."""
+    first, last = "0 3 * * * a &\n", "0 4 * * * b\n"
+    job = before.format(router.script)
+    # Twice, as if added by hand and by --setup.
+    router.crontab.write_text(f"{first}{job}\n{last}{job}\n")
     router.ok("--setup")
-    assert router.crontab.read_text() == job
+    expected = job.rstrip() + " &" if after is None else job + after
+    assert router.crontab.read_text() == f"{first}{expected}\n{last}"
+    assert router.calls("cron")
+
+    router.forget_calls()
+    router.ok("--setup")
+    assert router.crontab.read_text() == f"{first}{expected}\n{last}"
+    assert not router.calls("cron")
+
+    router.settings(mode="plain")
+    router.crontab.write_text(f"{first}{job}\n{expected}\n{last}")
+    router.ok("--setup")
+    assert router.crontab.read_text() == f"{first}{last}"
 
 
 @pytest.mark.parametrize(("chosen", "result"), [(None, "9"), ("5", "5")])
@@ -512,27 +552,35 @@ def test_back_to_plain(router: Router) -> None:
     assert all(p["url"].startswith(f"http://{HOST}:8081/") for p in router.calls("post"))
 
 
-def test_setup_stops_a_run_with_old_settings(router: Router) -> None:
-    with subprocess.Popen(["sleep", "60"]) as old:
-        process = router.root / "proc" / str(old.pid)
-        process.mkdir()
-        (process / "cmdline").write_text("sh\0openwrt-shipper.sh\0--push-logs\0")
-        router.run_dir.mkdir()
-        (router.run_dir / "logs.pid").write_text(f"{old.pid}\n")
-
-        def reap() -> None:
-            old.wait(30)
-            (process / "cmdline").unlink()
-            process.rmdir()
-
-        reaper = threading.Thread(target=reap)
+@pytest.mark.parametrize("mode", ["encrypted", "plain"])
+def test_setup_stops_runs_with_old_settings(router: Router, mode: str) -> None:
+    router.settings(mode=mode)
+    lines = [
+        f"sh {router.script} --push-logs",
+        f"/bin/sh {router.script} --push-logs ",  # Waiting for the lock of the first
+        # Not runs, and one of them may be what started --setup.
+        f"sh -c sh {router.script} --setup; sh {router.script} --push-logs",
+        f"sh {router.script} --push-all",
+        f"vi {router.script} --push-logs",
+    ]
+    processes = [subprocess.Popen(["sleep", "60"]) for _ in lines]
+    router.save(
+        "processes", {str(p.pid): line for p, line in zip(processes, lines, strict=True)}
+    )
+    # A process that ended but was not waited for would still be in /proc.
+    reapers = [threading.Thread(target=p.wait, args=(70,)) for p in processes]
+    for reaper in reapers:
         reaper.start()
-        try:
-            router.ok("--setup")
+    try:
+        router.ok("--setup")
+        for reaper in reapers[:2]:
             reaper.join(10)
-            assert old.returncode is not None
-        finally:
-            old.kill()
+        assert [p.poll() is not None for p in processes] == [True, True, False, False, False]
+    finally:
+        for process in processes:
+            process.kill()
+        for reaper in reapers:
+            reaper.join()
 
 
 # --- Without encrypted mode ---
@@ -707,6 +755,16 @@ def test_logd_restart_starts_over(pusher: Router) -> None:
     ]
 
 
+def test_first_entry_after_an_empty_log_is_sent(pusher: Router) -> None:
+    """The entry that logd returns for an empty log must not take the number of a real one."""
+    pusher.save("log", _log(0, 0))
+    pusher.save("steps", [{}, {"log": _log(0, 1)}, {"log": _log(0, 3)}])
+    pusher.ok("--push-logs")
+    posts = pusher.calls("post")
+    assert [p["ids"] for p in posts] == [[], [0], [1, 2]]
+    assert "line 0" in posts[1]["body"]
+
+
 def test_entries_are_not_sent_under_the_old_logd(pusher: Router) -> None:
     """logd restarts between looking it up and reading the log."""
     pusher.save("log", _log(0, 20))
@@ -782,19 +840,48 @@ def test_unexpected_reply_is_a_failure(pusher: Router, reply: str) -> None:
     assert not pusher.calls("read")
 
 
-def test_locks_are_separate_and_skip_a_second_run(pusher: Router) -> None:
+def _elapsed(router: Router) -> float:
+    return float(router.uptime.read_text().split()[0]) - 1000
+
+
+def test_second_run_waits_and_then_gives_up(pusher: Router) -> None:
     pusher.run_dir.mkdir()
     lock = pusher.run_dir / "logs.lock"
     lock.mkdir()  # Held by another --push-logs
     pusher.ok("--push-logs")
     assert not pusher.calls()
+    assert 15 <= _elapsed(pusher) <= 25  # Well before the next run starts
+    assert lock.is_dir()
+
+
+def test_second_run_takes_over_and_ends_on_time(pusher: Router) -> None:
+    pusher.run_dir.mkdir()
+    lock = pusher.run_dir / "logs.lock"
+    lock.mkdir()
+    pusher.save("steps", [{}] * 9 + [{"unlock": str(lock)}])
+    pusher.save("log", _log(0, 5))
+    pusher.ok("--push-logs")
+    assert pusher.calls("post")[0]["uptime"] == "1010.00"
+    assert pusher.stored() == list(range(5))
+    assert 50 <= _elapsed(pusher) < 60  # From its start, so waiting does not add up
+
+
+def test_locks_are_separate(pusher: Router) -> None:
+    pusher.run_dir.mkdir()
+    (pusher.run_dir / "logs.lock").mkdir()
     pusher.ok("--push-telemetry")
     assert len(pusher.calls("post")) == 1
-    lock.rmdir()
-    (pusher.root / "tmp/watchdog-shipper.lock").mkdir()  # Held by --push-all
+    (pusher.run_dir / "logs.lock").rmdir()
+    other = pusher.root / "tmp/watchdog-shipper.lock"
+    other.mkdir()  # Held by --push-all
     pusher.save("log", _log(0, 5))
     pusher.ok("--push-logs")
     assert pusher.stored() == list(range(5))
+    # A second --push-all still ends at once.
+    pusher.uptime.write_text("1000.00 1.00\n")
+    pusher.forget_calls()
+    pusher.ok("--push-all")
+    assert _elapsed(pusher) == 0 and not pusher.calls()
 
 
 def test_stopped_run_cleans_up_and_files_are_private(pusher: Router) -> None:
@@ -812,9 +899,10 @@ os.kill(os.getppid(), signal.SIGTERM)
     assert pusher.run("--push-logs").returncode == 143
     files = pusher.load("files")
     assert files.pop(".") == files.pop("no-ca") == 0o700
-    assert set(files) == {"logs.lock", "logs.pid", "logs.raw", "logs.part"}
+    assert set(files) == {"logs.lock", "logs.raw", "logs.part"}
     assert set(files.values()) == {0o600}
-    assert [p.name for p in pusher.run_dir.iterdir()] == ["no-ca"]
+    # The empty lock file stays. Deleting it would let two later runs hold a lock.
+    assert {p.name for p in pusher.run_dir.iterdir()} == {"no-ca", "logs.lock"}
 
 
 def test_usage_names_no_private_host(router: Router) -> None:

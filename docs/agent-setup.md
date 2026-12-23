@@ -156,7 +156,7 @@ To create a lookup for testing, run `nslookup openwrt.org 192.168.1.1` on any de
 
 ### Is encrypted mode working?
 
-On the router. The first command tests the connection, certificate, and token, and prints the reason if one is wrong. The second sends logs for a minute, as cron does. If it prints nothing and ends at once with `exit 0`, cron's own run is active, so try again.
+On the router. The first command tests the connection, certificate, and token, and prints the reason if one is wrong. The second sends logs for a minute, as cron does. If it prints nothing and ends after about 20 seconds with `exit 0`, cron's own run is active, so it is not a fault.
 
 ```sh
 sh /root/openwrt-shipper.sh --push-all; echo "exit $?"
@@ -172,7 +172,12 @@ grep openwrt-watchdog.internal /etc/hosts
 uci -q get system.@system[0].log_ip
 ```
 
-- There must be one line with `--push-logs` and one with `--push-all`.
+- There must be one line with `--push-all`, and exactly this one for logs. The `&` at the end matters: without it, logs arrive up to a minute late. Running `--setup` again adds it.
+
+  ```text
+  * * * * * sh /root/openwrt-shipper.sh --push-logs >/dev/null 2>&1 &
+  ```
+
 - `/etc/hosts` must have the host's current address.
 - `log_ip` should print nothing. If it is Watchdog's address, `--setup` did not finish. If it is another address, that is the user's own log server, so leave it.
 
@@ -235,6 +240,7 @@ If `--setup` fails with one of these, the log settings did not change, and logs 
 | `/etc/hosts does not map` | `WATCHDOG_HOST` changed. Run `--setup` again. |
 | `lists openwrt-watchdog.internal together with other names` | The script does not edit that line. Ask the user to remove the name from it. |
 | `cron only reads that file` | The settings were passed on the command line. Save them in `/root/.watchdog-env`. |
+| `process already running` from `crond` in the router's log | The `--push-logs` job has no `&` at the end. Run `--setup` again. For other jobs, it can be normal. |
 | `cron is not running` | Run `/etc/init.d/cron restart` and look at `logread -e crond`. |
 | `could not read the router's log` | Check `ubus call log read '{"lines":1,"stream":false}'` and `/etc/init.d/log restart`. |
 
