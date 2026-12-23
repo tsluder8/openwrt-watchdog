@@ -108,6 +108,9 @@ class MaintenanceMixin:
                 "DELETE FROM device_domains WHERE last_seen < ?", (cutoff,)
             ).rowcount
             extra_deleted += self._conn.execute(
+                "DELETE FROM device_addresses WHERE last_seen < ?", (cutoff,)
+            ).rowcount
+            extra_deleted += self._conn.execute(
                 "DELETE FROM device_events WHERE created_at < ?", (cutoff,)
             ).rowcount
             extra_deleted += self._conn.execute(

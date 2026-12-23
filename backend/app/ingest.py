@@ -950,13 +950,18 @@ def _parse_wan_status(raw: str | dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+# Neighbor states where the router has recent proof of the MAC behind an address.
+# STALE entries can outlive a reassigned address.
+_CONFIRMED_NEIGHBOR_STATES = {"REACHABLE", "DELAY", "PROBE", "PERMANENT"}
+
+
 def _parse_neighbors(
     raw: str | None, structured: list[dict[str, Any]] | None = None
-) -> dict[str, dict[str, str]]:
-    """Return mapping mac -> {'ip': v4, 'ipv6': v6} from ip neigh output or structured list."""
-    by_mac: dict[str, dict[str, str]] = {}
+) -> dict[str, dict[str, bool]]:
+    """Return mapping mac -> {address: confirmed} from ip neigh output or structured list."""
+    by_mac: dict[str, dict[str, bool]] = {}
 
-    def _record(mac: str, ip_str: str) -> None:
+    def _record(mac: str, ip_str: str, state: str) -> None:
         mac_l = mac.strip().lower()
         if not MAC_RE.fullmatch(mac_l):
             return
@@ -967,16 +972,9 @@ def _parse_neighbors(
             return
         if addr.is_multicast or addr.is_unspecified or addr.is_loopback:
             return
-        entry = by_mac.setdefault(mac_l, {"ip": "", "ipv6": ""})
-        if addr.version == 4:
-            entry["ip"] = str(addr)
-        else:
-            existing_v6 = entry["ipv6"]
-            if not existing_v6 or (
-                existing_v6.lower().startswith("fe80:")
-                and not str(addr).lower().startswith("fe80:")
-            ):
-                entry["ipv6"] = str(addr)
+        entry = by_mac.setdefault(mac_l, {})
+        confirmed = state in _CONFIRMED_NEIGHBOR_STATES
+        entry[str(addr)] = entry.get(str(addr), False) or confirmed
 
     for line in (raw or "").splitlines():
         parts = line.strip().split()
@@ -989,7 +987,7 @@ def _parse_neighbors(
         if "lladdr" in parts:
             idx = parts.index("lladdr")
             if idx + 1 < len(parts):
-                _record(parts[idx + 1], ip_str)
+                _record(parts[idx + 1], ip_str, state)
 
     if isinstance(structured, list):
         for item in structured:
@@ -1001,10 +999,10 @@ def _parse_neighbors(
             mac = str(item.get("mac") or item.get("lladdr") or "")
             ip_str = str(item.get("ip") or "")
             if mac and ip_str:
-                _record(mac, ip_str)
+                _record(mac, ip_str, state)
             ipv6_str = str(item.get("ipv6") or "")
             if mac and ipv6_str:
-                _record(mac, ipv6_str)
+                _record(mac, ipv6_str, state)
 
     return by_mac
 
@@ -1920,19 +1918,36 @@ def ingest_router_telemetry(
         read_cache=read_cache,
     )
     alerts_created += len(health_alerts)
-    for mac, ips in neighbors.items():
+    # Confirmed holders first, so a leftover STALE entry cannot claim their address.
+    held_by_mac: dict[str, set[str]] = {mac: set() for mac in neighbors}
+    for confirmed_pass in (True, False):
+        for mac, addresses in neighbors.items():
+            held_by_mac[mac].update(
+                db.record_device_addresses(
+                    mac,
+                    [item for item in addresses.items() if item[1] is confirmed_pass],
+                    seen_at=ts,
+                )
+            )
+    now = utc_now()
+    for mac, addresses in neighbors.items():
+        held = [item for item in addresses.items() if item[0] in held_by_mac[mac]]
+        known = db.get_device(mac)
+        ipv4 = [item for item in held if ":" not in item[0]]
+        ipv6 = [item for item in held if ":" in item[0]]
         vendor = lookup_oui_vendor(mac)
         category = infer_default_category(vendor, "")
         device, is_new = db.upsert_device(
             mac=mac,
-            ip=ips.get("ip", ""),
+            ip=db.choose_primary_address(known, "ip", ipv4, now=now),
             hostname="",
             vendor=vendor,
             category=category,
             seen_at=ts,
-            ipv6=ips.get("ipv6", ""),
+            ipv6=db.choose_primary_address(known, "ipv6", ipv6, now=now),
             last_neighbor_at=ts,
             discovery_source="neighbor",
+            address_confirmed=False,
         )
         if is_new:
             new_devices += 1
@@ -1959,6 +1974,7 @@ def ingest_router_telemetry(
                     vendor=existing.get("vendor", "Unknown"),
                     seen_at=ts,
                     ipv6=ipv6_addr,
+                    address_confirmed=False,
                 )
 
     wifi_count = 0

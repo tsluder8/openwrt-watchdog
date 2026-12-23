@@ -87,6 +87,14 @@ CREATE TABLE IF NOT EXISTS devices (
     discovery_source TEXT NOT NULL DEFAULT 'dhcp'
 );
 
+CREATE TABLE IF NOT EXISTS device_addresses (
+    address TEXT PRIMARY KEY,
+    mac TEXT NOT NULL,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    backfilled INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS device_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     mac TEXT NOT NULL,
@@ -326,6 +334,7 @@ CREATE INDEX IF NOT EXISTS idx_dns_queries_domain ON dns_queries(domain);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_rcode ON dns_queries(rcode, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_qid_ts ON dns_queries(query_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_device_domains_key_first ON device_domains(client_key, first_seen DESC);
+CREATE INDEX IF NOT EXISTS idx_device_addresses_mac ON device_addresses(mac, last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_device_events_mac ON device_events(mac, id DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_status_id ON alerts(status, id DESC);
 CREATE INDEX IF NOT EXISTS idx_alerts_rule_client ON alerts(rule_id, client_mac, client_ip, last_seen_at DESC);
