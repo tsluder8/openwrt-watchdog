@@ -19,10 +19,14 @@ import {
   unsubscribeBrowserPush,
   type WebPushEnvironment,
 } from "../lib/webpush";
+import { savePushMarker } from "../lib/pushRenewal";
+import { SignOutEverywhere } from "./SignOutEverywhere";
 
 interface Props {
   open: boolean;
+  adminAuthEnabled: boolean;
   onClose: () => void;
+  onSignedOutEverywhere: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -192,7 +196,13 @@ const RULE_OVERRIDE_DEFS: { id: string; label: string; category: NotifyCategory 
   { id: "new_device", label: "New Device", category: "devices" },
 ];
 
-export function SettingsModal({ open, onClose, onNotify }: Props) {
+export function SettingsModal({
+  open,
+  adminAuthEnabled,
+  onClose,
+  onSignedOutEverywhere,
+  onNotify,
+}: Props) {
   const [form, setForm] = useState<WatchdogSettings | null>(null);
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [loading, setLoading] = useState(false);
@@ -388,6 +398,7 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
           await api.unsubscribePush({ endpoint: localPushEndpoint });
         } finally {
           await unsubscribeBrowserPush().catch(() => null);
+          savePushMarker(null);
         }
         await refreshPushState();
         onNotify("Disabled Web Push notifications on this device");
@@ -399,6 +410,7 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
           keys: sub.keys,
           label: pushLabel.trim() || defaultDeviceLabel(),
         });
+        savePushMarker(await sha256HexPrefix(sub.endpoint));
         await refreshPushState();
         onNotify("Enabled Web Push notifications on this device");
       }
@@ -966,6 +978,12 @@ export function SettingsModal({ open, onClose, onNotify }: Props) {
                 </div>
               </div>
             </>
+          )}
+          {!loading && (
+            <SignOutEverywhere
+              adminAuthEnabled={adminAuthEnabled}
+              onSignedOut={onSignedOutEverywhere}
+            />
           )}
         </div>
 

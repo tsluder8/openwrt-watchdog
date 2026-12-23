@@ -105,6 +105,12 @@ type AuthState = "checking" | "authenticated" | "unauthenticated";
 
 const LOG_PAGE_SIZE = 100;
 
+function repairPush(): void {
+  import("./lib/webpush")
+    .then((m) => m.repairBrowserPush())
+    .catch(() => undefined);
+}
+
 const TAB_SECTION_LABELS: Record<TabKey, string> = {
   overview: "Overview",
   topology: "Topology",
@@ -136,6 +142,7 @@ function formatDbSize(bytes: number | undefined): string {
 export default function App() {
   const [authState, setAuthState] = useState<AuthState>("checking");
   const [adminAuthEnabled, setAdminAuthEnabled] = useState(false);
+  const signedOutRef = useRef(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
 
@@ -245,6 +252,8 @@ export default function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      // Requests still running at sign-out also fail; keep the "Signed out" notice.
+      if (signedOutRef.current) return;
       clearLoadedData();
       setAdminAuthEnabled(true);
       setAuthNotice("Your admin session expired. Sign in again to continue.");
@@ -477,6 +486,7 @@ export default function App() {
         setTab("alerts");
         setAlertFilter("all");
         refreshCore().catch(() => undefined);
+        repairPush();
       }
     };
     navigator.serviceWorker.addEventListener("message", onSwMessage);
@@ -485,16 +495,27 @@ export default function App() {
     };
   }, [authState, refreshCore]);
 
+  // Notifications stop if the browser replaced its subscription while signed out.
+  useEffect(() => {
+    if (authState === "authenticated") repairPush();
+  }, [authState]);
+
+  const showSignedOut = (notice: string) => {
+    signedOutRef.current = true;
+    clearLoadedData();
+    setAuthNotice(notice);
+    setAuthState("unauthenticated");
+  };
+
   const handleLogout = async () => {
     try {
       await api.logout();
     } catch (e) {
+      // The session is still valid, so do not claim otherwise.
       handleApiError(e, "Sign out failed");
-    } finally {
-      clearLoadedData();
-      setAuthNotice("Signed out.");
-      setAuthState("unauthenticated");
+      return;
     }
+    showSignedOut("Signed out.");
   };
 
   const handleLogFiltersChange = useCallback((next: LogFilters) => {
@@ -768,6 +789,7 @@ export default function App() {
       <AdminLoginScreen
         notice={authNotice}
         onAuthenticated={() => {
+          signedOutRef.current = false;
           setAuthNotice(null);
           setAuthState("authenticated");
         }}
@@ -1562,7 +1584,11 @@ export default function App() {
           <Suspense fallback={null}>
             <SettingsModal
               open={settingsOpen}
+              adminAuthEnabled={adminAuthEnabled}
               onClose={() => setSettingsOpen(false)}
+              onSignedOutEverywhere={() =>
+                showSignedOut("Signed out on every device.")
+              }
               onNotify={notify}
             />
           </Suspense>

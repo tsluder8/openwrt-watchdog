@@ -754,12 +754,12 @@ export const api = {
     fetchJson<AuthSession>("/api/auth/session", undefined, {
       notifyOnUnauthorized: false,
     }),
-  login: (token: string) =>
+  login: (token: string, staySignedIn: boolean) =>
     fetchJson<AuthSession>(
       "/api/auth/login",
       {
         method: "POST",
-        body: JSON.stringify({ token }),
+        body: JSON.stringify({ token, stay_signed_in: staySignedIn }),
       },
       { notifyOnUnauthorized: false }
     ),
@@ -769,6 +769,8 @@ export const api = {
       { method: "POST" },
       { notifyOnUnauthorized: false }
     ),
+  logoutEverywhere: () =>
+    fetchJson<AuthSession>("/api/auth/logout-all", { method: "POST" }),
   getOverview: () => fetchJson<Overview>("/api/overview"),
   getTimeline: (range: "1h" | "24h" | "7d") =>
     fetchJson<TimelineBucket[]>(`/api/timeline?range=${range}`),

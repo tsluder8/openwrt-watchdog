@@ -8,6 +8,7 @@ interface Props {
 
 export function AdminLoginScreen({ notice, onAuthenticated }: Props) {
   const [token, setToken] = useState("");
+  const [staySignedIn, setStaySignedIn] = useState(false);
   const [showToken, setShowToken] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -23,7 +24,7 @@ export function AdminLoginScreen({ notice, onAuthenticated }: Props) {
     setSubmitting(true);
     setError(null);
     try {
-      const session = await api.login(trimmed);
+      const session = await api.login(trimmed, staySignedIn);
       if (session.authenticated) {
         setToken("");
         onAuthenticated();
@@ -95,6 +96,23 @@ export function AdminLoginScreen({ notice, onAuthenticated }: Props) {
                 {showToken ? "Hide" : "Show"}
               </button>
             </div>
+          </label>
+
+          <label className="flex items-start gap-2.5 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={staySignedIn}
+              onChange={(e) => setStaySignedIn(e.target.checked)}
+              disabled={submitting}
+              className="mt-0.5 accent-[var(--primary)] cursor-pointer"
+            />
+            <span className="space-y-0.5">
+              <span className="block">Stay signed in on this device</span>
+              <span className="block text-[var(--muted)]">
+                Lasts 30 days after you last use it, up to 180 days. Otherwise
+                you are signed out after 12 hours.
+              </span>
+            </span>
           </label>
 
           <button

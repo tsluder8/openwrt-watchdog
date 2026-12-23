@@ -79,9 +79,11 @@ class SSESubscriber:
         retry_ms: int,
         clock: Callable[[], float],
         session_id: str | None = None,
+        is_session_active: Callable[[], bool] | None = None,
     ) -> None:
         self.subscriber_id = subscriber_id
         self.session_id = session_id
+        self._is_session_active = is_session_active
         self._hub = hub
         self._loop = loop
         self._wakeup = asyncio.Event()
@@ -166,6 +168,10 @@ class SSESubscriber:
             next_heartbeat_at = self._clock() + self._heartbeat_seconds
             while True:
                 if request is not None and await request.is_disconnected():
+                    break
+                # Ends streams whose session expired, or was revoked between the
+                # access check and subscribe(). Runs at least once per heartbeat.
+                if self._is_session_active is not None and not self._is_session_active():
                     break
 
                 now = self._clock()
@@ -258,6 +264,7 @@ class SSEHub:
         self,
         *,
         session_id: str | None = None,
+        is_session_active: Callable[[], bool] | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
     ) -> SSESubscriber:
         """Register a new SSE client slot or raise :class:`SSECapacityError`."""
@@ -283,6 +290,7 @@ class SSEHub:
                 retry_ms=self._retry_ms,
                 clock=self._clock,
                 session_id=session_id,
+                is_session_active=is_session_active,
             )
             self._subscribers.add(sub)
             self._connections_total += 1
@@ -298,14 +306,19 @@ class SSEHub:
         """Close all SSE streams bound to a revoked admin session cookie."""
         if not session_id:
             return 0
-        disconnected = 0
+        return self._disconnect_where(lambda sub: sub.session_id == session_id)
+
+    def disconnect_all_sessions(self) -> int:
+        """Close every SSE stream that was opened with an admin session cookie."""
+        return self._disconnect_where(lambda sub: sub.session_id is not None)
+
+    def _disconnect_where(self, matches: Callable[[SSESubscriber], bool]) -> int:
         with self._lock:
-            targets = [s for s in self._subscribers if s.session_id == session_id]
+            targets = [s for s in self._subscribers if matches(s)]
             for sub in targets:
                 self._subscribers.discard(sub)
                 sub._close_locked()
-                disconnected += 1
-        return disconnected
+        return len(targets)
 
     def publish(
         self,

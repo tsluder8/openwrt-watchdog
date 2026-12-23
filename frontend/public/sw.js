@@ -106,28 +106,44 @@ self.addEventListener("notificationclick", (event) => {
   );
 });
 
-self.addEventListener("pushsubscriptionchange", (event) => {
-  const newSub = event.newSubscription;
-  if (!newSub) return;
-  const json = typeof newSub.toJSON === "function" ? newSub.toJSON() : null;
-  if (!json || !json.endpoint || !json.keys || !json.keys.p256dh || !json.keys.auth) {
-    return;
-  }
-  event.waitUntil(
-    fetch("/api/push/subscribe", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Requested-With": "fetch",
-      },
-      body: JSON.stringify({
-        endpoint: json.endpoint,
-        keys: {
-          p256dh: json.keys.p256dh,
-          auth: json.keys.auth,
+// The browser replaced or dropped this device's push subscription. If Watchdog
+// cannot be told, for example because the session expired, say so: alerts stop
+// until the dashboard is opened again, which repairs the subscription.
+async function saveRenewedSubscription(newSub) {
+  const json = newSub && typeof newSub.toJSON === "function" ? newSub.toJSON() : null;
+  if (json && json.endpoint && json.keys && json.keys.p256dh && json.keys.auth) {
+    try {
+      const res = await fetch("/api/push/subscribe", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
         },
-      }),
-    }).catch(() => undefined)
+        body: JSON.stringify({
+          endpoint: json.endpoint,
+          keys: {
+            p256dh: json.keys.p256dh,
+            auth: json.keys.auth,
+          },
+        }),
+      });
+      if (res.ok) return;
+    } catch {
+      // Unreachable: handled like a refused request.
+    }
+  }
+  await self.registration.showNotification("Watchdog alerts are paused", {
+    body: "Open Watchdog and sign in to turn notifications back on.",
+    icon: "/icons/watchdog-192.png",
+    badge: "/icons/watchdog-maskable-192.png",
+    tag: "watchdog-push-renewal",
+    data: { url: "/" },
+  });
+}
+
+self.addEventListener("pushsubscriptionchange", (event) => {
+  event.waitUntil(
+    saveRenewedSubscription(event.newSubscription).catch(() => undefined)
   );
 });
