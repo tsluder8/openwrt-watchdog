@@ -16,6 +16,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
   - `backend/app/db/alerts.py` — Alert roll-up/triage, mute rules, `app_settings`, learning mode, and Web Push subscriptions.
   - `backend/app/db/telemetry.py` — Router snapshots, Ethernet ports, Wi-Fi clients/radios/RSSI/roaming, WireGuard delta/daily history, and WAN probes/outages.
   - `backend/app/db/sessions.py` — Stored "stay signed in" dashboard sessions (hashes only).
+  - `backend/app/db/log_batches.py` — Received ranges and gaps of numbered router log entries (`log_sources`, `log_gaps`).
   - `backend/app/db/maintenance.py` — Retention pruning, stale alert auto-expiry, WAL `TRUNCATE` checkpoint, and conditional `VACUUM`.
 - `backend/app/baselines.py` — Pure-Python `math` 168 hour-of-week `log1p(x)` baseline engine (`SlotStats`, `ClientBaseline`, `QuerySpikeBaselineStore`) with exact Welford warmup transitioning to slow EWMA, collector-offline gap immunity, and periodic/batched SQLite flushing.
 - `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `bridge fdb` / `brctl showmacs`, `/tmp/hosts/odhcpd`, `wg`).
@@ -34,6 +35,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/sse.py` — Thread-safe bounded Server-Sent Events hub (`SSEHub`, `GET /api/stream`, default `WATCHDOG_MAX_SSE_CLIENTS=16`, HTTP `503` when full, 30s `:hb` heartbeats, HTTP/2-safe `Cache-Control: no-cache` + `X-Accel-Buffering: no`) emitting coarse, coalesced invalidation events (`alert`, `telemetry`, `leases`) so the React dashboard refreshes only affected slices without polling or streaming raw DNS lines.
 - `backend/app/main.py` — Localhost-bound FastAPI REST API + SSE stream (`/api/stream`) + static React frontend hosting (`127.0.0.1:8080`) and dedicated token-authenticated LAN ingest server (`:8081`, and over HTTPS on `:8443`).
 - `backend/app/ingest_http.py` — Shared router for `/api/ingest/*`: checks source IP and token before reading the body, then limits its size and read time.
+- `backend/app/log_batches.py` — `POST /api/ingest/logs`: numbered log entries in batches, each stored once, with clock correction. **Its docstring is the format reference for the router script.** The router script does not use it yet.
 - `backend/app/tls.py` — Self-signed ECDSA P-256 certificate for `openwrt-watchdog.internal` (`data/ingest-tls.key`, mode `0600`, and `data/ingest-tls.crt`), and the HTTPS listener (`WATCHDOG_INGEST_TLS_PORT`) that serves the same ingest app with handshake and connection limits. Never replaces existing files; on any problem only this port stays off (`ingest_tls_status` in `/api/health`). The router script does not use it yet, so all router data still arrives on `:8081` and `:5514`.
 
 ---
@@ -101,7 +103,7 @@ Parsed `dnsmasq` transactions (`log-queries=extra` attributes `client_ip`/`clien
 | `rcode` | TEXT | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, `REFUSED`, `NODATA`, `BLOCKED`, `LOCAL_NXDOMAIN` (unknown LAN name or private reverse lookup answered locally by `dnsmasq`; `action = 'reply'`, excluded from blocked/error stats and `nxdomain_burst`). Rows ingested before this value existed are stored as `blocked`/`BLOCKED`. |
 | `domain_tag` | TEXT | Local tag (`Telemetry`, `Tracker`, `DoH Canary`, `Infra/NTP`, `DDNS`, `High-Entropy`, `Risk TLD`, `Local Threat`) |
 | `upstream_or_reply` | TEXT | Upstream resolver (`action = 'forwarded'`) or resolved IP/status. Always the raw `dnsmasq` value: `127.0.0.1#5053` is a local listener such as `https-dns-proxy` on port 5053. The API, MCP tools, and Explain look up names at read time from the latest non-empty `router_snapshots.doh_listeners_json`, adding `upstream_provider` (e.g. `Cloudflare`) and `upstream_transport` (`doh`, `plain` for a public resolver IP, or `null` when unknown). Remapping a port therefore relabels its older rows. |
-| `raw_line` | TEXT | Original syslog line |
+| `raw_line` | TEXT | Original syslog line. Lines from UDP start with a priority, time, and sometimes a hostname (`<30>Dec 21 23:49:30 `). Lines received in a log batch start with the program name (`dnsmasq[1]: `) |
 
 ### `device_domains`
 Tracks `(client_key, domain)` first/last seen and `query_count` to detect newly seen domains and subdomain fanout cheaply.
@@ -323,6 +325,30 @@ Dashboard sign-ins that chose **Stay signed in on this device**. **Agents do not
 | `created_at` | TEXT | ISO-8601 UTC timestamp of sign-in |
 | `last_used_at` | TEXT | ISO-8601 UTC timestamp of last use, updated at most hourly |
 
+### `log_sources`
+One row per run of the router's log daemon (`logd`) that uploaded batches to `POST /api/ingest/logs` (pruned by `WATCHDOG_RETENTION_DAYS` after its last upload). Empty while the router only sends UDP. `logd` numbers its entries from 0 at each start. Everything from `first_seq` to `last_seq` was received, except the ranges in `log_gaps`.
+| Column | Type | Description |
+|---|---|---|
+| `boot_id` / `logd_id` | TEXT PK | Router boot ID, and `logd` process ID (optionally with its start time). A new pair means a reboot or `logd` restart |
+| `address` | TEXT | Address that uploaded the latest batch |
+| `first_seq` / `last_seq` | INTEGER | Lowest and highest entry number. Like the 32-bit `logd` ID, but continues past its wrap |
+| `first_entry_at` / `last_entry_at` | TEXT | ISO-8601 UTC times of those entries |
+| `received` / `rejected` | INTEGER | Entries received (all programs, not only `dnsmasq` and `hostapd`), and unusable ones |
+| `clock_offset_ms` | INTEGER | Last correction applied to entry times because the router's clock was wrong (or `NULL`) |
+| `first_received_at` / `last_received_at` | TEXT | ISO-8601 UTC host times of the first and latest batch |
+
+### `log_gaps`
+Router log entries that never arrived, usually because the host was off for longer than the router's log buffer lasts (pruned by `WATCHDOG_RETENTION_DAYS`). A late batch shrinks, splits, or removes a gap. Served with `log_sources` by `GET /api/logs/uploads?hours=24`.
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | Auto-increment ID. Changes when a gap is split |
+| `boot_id` / `logd_id` | TEXT | The `log_sources` row |
+| `first_seq` / `last_seq` | INTEGER | First and last missing entry number. `last_seq - first_seq + 1` are missing |
+| `after_at` / `before_at` | TEXT | ISO-8601 UTC times of the entries before and after the gap. At the start of a new `logd` run, `after_at` is the last entry of the run before |
+| `detected_at` | TEXT | ISO-8601 UTC host time when the gap was noticed |
+
+Entries lost at the **end** of a `logd` run cannot be counted: after a restart, compare `last_entry_at` of one `log_sources` row with `first_entry_at` of the next.
+
 ---
 
 ## 3. Deterministic Rules (`backend/app/rules.py`)
@@ -349,6 +375,9 @@ When one or more browser/PWA devices are subscribed via Settings (`/api/push/sub
 - **First-run learning mode (`learning_mode_hours`, default `24`, `0` disables):** On brand-new database initialization (no `devices` or `dns_queries`), `installed_at` is recorded as `now` in `app_settings`; when upgrading an existing database, `installed_at` is inferred from the earliest `devices.first_seen` / `dns_queries.timestamp` so established deployments are not unexpectedly muted. While `now < installed_at + learning_mode_hours`, Watchdog silently seeds LAN devices and warms up `device_domains` and 168-slot query baselines while suppressing `new_device`, `new_domain_burst`, and `query_spike` alerts. Critical security & infrastructure rules (`suspicious_domain`, `dns_tunneling`, `servfail_spike`, `wan_down`, `router_high_temp`, `router_high_memory`) remain active throughout. Exposed on `GET /api/health` as `learning_mode_active` and `learning_mode_until`.
 - **24-hour open-alert deduplication (`alert_rollup_window_hours`, default `24`):** `create_or_rollup_alert()` rolls repeated triggers for an already-open `(rule_id, client)` alert into the existing row (`hit_count += 1`, `last_seen_at` updated) across the configured window instead of creating duplicate rows.
 - **Stale low-severity auto-expiry (`alert_auto_expire_hours`, default `24`, `0` disables):** During `prune_old_records()`, open `normal` and `worth_a_look` alerts whose `last_seen_at` is older than `alert_auto_expire_hours` automatically transition to `status = 'acknowledged'`, leaving `suspicious` alerts open for explicit review.
+
+### Time Windows
+Rules count activity in the minutes **before the log line's own `timestamp`**, never after it and never by arrival time. So lines that arrive late or out of order do not cause false bursts, and their alerts carry the time of the event.
 
 ### Rules
 1. **`new_device` (`worth_a_look`)**: First time a MAC appears in DHCP leases or passive ARP/NDP/Wi-Fi telemetry (silently seeded without alerting during active first-run learning mode).
@@ -380,6 +409,9 @@ The dashboard's composite Network Health Score (`0–100`; `>= 85` Healthy, `60�
 - **Timeline & telemetry gap markers:** `/api/timeline` includes `collector_online` per bucket (true when any `dns_queries`, `router_snapshots`, or `wan_probes` row exists in that window), and `/api/router/status` exposes `telemetry_age_seconds` / `telemetry_stale` (`> 600s`) while omitting instantaneous `rx_bps`/`tx_bps` and interface error/drop deltas & per-minute rates (`rx_errors_delta`, `tx_errors_delta`, `rx_drops_delta`, `tx_drops_delta`, `errors_per_min`, `drops_per_min`) when consecutive snapshots are more than 10 minutes apart.
 - **WAN outage sleep/resume & restart handling:** `WanOutageTracker` reloads any open `wan_outages` row (`ended_at IS NULL`) across collector restarts, caps pre-sleep/pre-gap outages at their last observed failed sweep instead of stretching them across host sleep or long collector downtime, and honors a 15-second post-resume settle grace window after wall-clock jumps (`> 30s`).
 - **Syslog timestamps:** `ingest_syslog_lines()` parses RFC 5424/ISO-8601 timestamps with explicit timezone offsets into UTC; RFC 3164 timestamps are parsed only when `WATCHDOG_SYSLOG_TZ` is configured (otherwise collector UTC ingest time is used).
+- **Log batches (not used by the router script yet):** `POST /api/ingest/logs` on `:8081` and `:8443` accepts numbered entries, so the router can send what is still in its log after host downtime. Missing entries become `log_gaps`. Format: docstring of `backend/app/log_batches.py`.
+- **Batch timestamps:** each entry keeps its own time. If the router's clock is more than 60 seconds off, its times are shifted to host time. Entries from before the router's clock was set (1970 or an old date) are shifted as a group. No stored time is before the router's start or after arrival. `WATCHDOG_SYSLOG_TZ` does not apply.
+- **UDP and batches at once:** a line that arrives both ways within 30 seconds of the same message is stored once. The row that came first stays, and loses its syslog prefix in `raw_line` if that was UDP. Two exceptions: a wrong `WATCHDOG_SYSLOG_TZ` or a restart of Watchdog in that moment can store a line twice, and if an access point sends UDP while the router sends batches, an identical `hostapd` message from both within 30 seconds counts once.
 
 ---
 

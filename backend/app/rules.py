@@ -361,14 +361,17 @@ def _dispatch_alert_notifications(
     *,
     settings: dict[str, Any] | None = None,
 ) -> None:
-    _maybe_notify_webhook(webhook_url, alert, webhook_format, settings=settings)
-    rule_id = str(alert.get("rule_id") or "")
-    maybe_notify_webpush(
-        db,
-        alert,
-        settings=settings,
-        resolved_rule_level=resolve_notify_level(rule_id, settings),
-    )
+    def send() -> None:
+        _maybe_notify_webhook(webhook_url, alert, webhook_format, settings=settings)
+        rule_id = str(alert.get("rule_id") or "")
+        maybe_notify_webpush(
+            db,
+            alert,
+            settings=settings,
+            resolved_rule_level=resolve_notify_level(rule_id, settings),
+        )
+
+    db.after_commit(send)  # Not for an alert that a failed transaction takes back
 
 
 def _emit_alert_sse(
@@ -531,6 +534,7 @@ def evaluate_wifi_event(
     fail_count = db.count_recent_wifi_events(
         event_types=("psk_mismatch", "auth_failed"),
         since_iso=ten_min_ago,
+        until_iso=ts,
         mac=mac,
     )
     if fail_count < threshold:
@@ -622,6 +626,7 @@ def evaluate_dns_query(
         nxd_count = db.count_recent_rcode(
             rcode="NXDOMAIN",
             since_iso=ten_min_ago,
+            until_iso=ts,
             client_mac=client_mac,
             client_ip=client_ip,
         )
@@ -651,7 +656,9 @@ def evaluate_dns_query(
         rule_id="servfail_spike", client_mac=client_mac, domain=domain
     ):
         five_min_ago = _minutes_ago_iso(ts, 5)
-        sf_count = db.count_recent_rcode(rcode="SERVFAIL", since_iso=five_min_ago)
+        sf_count = db.count_recent_rcode(
+            rcode="SERVFAIL", since_iso=five_min_ago, until_iso=ts
+        )
         if sf_count >= sf_threshold:
             alert, is_new = db.create_or_rollup_alert(
                 severity="suspicious",
@@ -765,7 +772,7 @@ def evaluate_dns_query(
         )
     ):
         ten_min_ago = _minutes_ago_iso(ts, 10)
-        recent_new = db.get_recent_new_domains(client_key, ten_min_ago)
+        recent_new = db.get_recent_new_domains(client_key, ten_min_ago, ts)
         burst = summarize_new_domain_burst(recent_new)
         non_benign_count = len(burst["non_benign_parents"])
         risky_count = len(burst["risky_parents"])
@@ -836,7 +843,10 @@ def evaluate_dns_query(
         ):
             five_min_ago = _minutes_ago_iso(ts, 5)
             recent_count = db.count_recent_queries(
-                client_mac=client_mac, client_ip=client_ip, since_iso=five_min_ago
+                client_mac=client_mac,
+                client_ip=client_ip,
+                since_iso=five_min_ago,
+                until_iso=ts,
             )
             dynamic_threshold, stat_threshold = compute_spike_threshold(
                 estimate,
@@ -914,7 +924,7 @@ def evaluate_dns_query(
             and _is_tunneling_subdomain(domain, apex)
         ):
             ten_min_ago = _minutes_ago_iso(ts, 10)
-            recent_subs = db.get_recent_subdomains(client_key, apex, ten_min_ago)
+            recent_subs = db.get_recent_subdomains(client_key, apex, ten_min_ago, ts)
             deep_subs = [
                 s
                 for s in recent_subs
@@ -953,6 +963,7 @@ def evaluate_dns_query(
                 client_ip=client_ip,
                 query_type=("TXT", "NULL"),
                 since_iso=five_min_ago,
+                until_iso=ts,
             )
             if txt_count >= tunnel_txt_burst:
                 alert, is_new = db.create_or_rollup_alert(

@@ -26,6 +26,7 @@ from app.security import parse_allowed_networks
 
 TOKEN = "test-ingest-token"
 MB = 1_048_576
+LOGS = "logs?boot=00000000-0000-4000-8000-000000000001&logd=1&now=9&uptime=9"
 VALID = {
     "leases": {
         "content": "1790000000 02:00:00:00:00:01 192.168.1.50 laptop 01:02:00:00:00:00:01\n"
@@ -36,8 +37,9 @@ VALID = {
         ]
     },
     "telemetry": {"router_name": "OpenWrt"},
+    LOGS: {"log": [{"msg": "test: hello", "id": 0, "source": 1, "time": 0}]},
 }
-LIMITS = {"leases": 4 * MB, "syslog": 4 * MB, "telemetry": MB}
+LIMITS = {"leases": 4 * MB, "syslog": 4 * MB, "telemetry": MB, LOGS: 4 * MB}
 ROUTES = sorted(VALID)
 AppFactory = Callable[..., FastAPI]
 

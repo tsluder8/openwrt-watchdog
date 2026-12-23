@@ -8,9 +8,10 @@ import weakref
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, ContextManager, Iterator
 
 from app.baselines import QuerySpikeBaselineStore
+from app.db.log_batches import RecentBatchLines
 from app.db.schema import SCHEMA_SQL
 
 
@@ -51,6 +52,12 @@ class ConnectionMixin:
             int, tuple[weakref.ref[threading.Thread], sqlite3.Connection]
         ] = {}
         self._closed = False
+        # Thread inside ``write_transaction()``, and what it does after the commit.
+        self._transaction_thread: int | None = None
+        self._after_commit: list[Callable[[], object]] = []
+        # Held while a batch of router log entries is stored: one at a time.
+        self.log_batch_lock = threading.Lock()
+        self.recent_batch_lines = RecentBatchLines()
         self._conn = sqlite3.connect(
             raw_path if self._is_memory_db else str(self.db_path),
             check_same_thread=False,
@@ -143,6 +150,9 @@ class ConnectionMixin:
     @contextmanager
     def _read_connection(self) -> Iterator[sqlite3.Connection]:
         """Yield a read-only connection without holding ``self._lock`` (except ``:memory:``)."""
+        if self._in_own_transaction():
+            yield self._conn  # Must see what this transaction wrote
+            return
         if self._is_memory_db:
             with self._lock:
                 if self._closed:
@@ -165,6 +175,63 @@ class ConnectionMixin:
                 if self._active_reads[key] <= 0:
                     del self._active_reads[key]
                     self._reads_idle.notify_all()
+
+    def _in_own_transaction(self) -> bool:
+        return self._transaction_thread == threading.get_ident()
+
+    @contextmanager
+    def write_transaction(self) -> Iterator[None]:
+        """Commit everything this thread writes in the block together, or none of it.
+
+        Other writers wait, so keep it short. Reads in this thread see the new rows;
+        reads in other threads continue and see the state before.
+        """
+        # Same lock order as the baseline store, which writes while holding its lock.
+        with self.query_baselines.hold(), self._lock:
+            if self._in_own_transaction():
+                raise RuntimeError("write_transaction() cannot be nested")
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._transaction_thread = threading.get_ident()
+            try:
+                yield
+                self._conn.execute("COMMIT")
+                callbacks = self._after_commit
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            finally:
+                self._transaction_thread = None
+                self._after_commit = []
+        for callback in callbacks:
+            callback()
+
+    def no_transaction_running(self) -> ContextManager[object]:
+        """Wait for a transaction in another thread, and keep new ones from starting."""
+        return self._lock
+
+    @contextmanager
+    def savepoint(self) -> Iterator[None]:
+        """Undo only this block if it fails. Use inside ``write_transaction()``."""
+        callbacks = len(self._after_commit)
+        self._conn.execute("SAVEPOINT entry")
+        try:
+            yield
+        except BaseException:
+            # SQLite may already have ended the transaction, e.g. on a full disk.
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK TO entry")
+                self._conn.execute("RELEASE entry")
+            del self._after_commit[callbacks:]
+            raise
+        self._conn.execute("RELEASE entry")
+
+    def after_commit(self, callback: Callable[[], object]) -> None:
+        """Run ``callback`` once this thread's transaction commits, or now without one."""
+        if self._in_own_transaction():
+            self._after_commit.append(callback)
+        else:
+            callback()
 
     def close(self) -> None:
         """Close every connection once reads running in other threads finish.

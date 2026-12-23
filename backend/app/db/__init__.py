@@ -10,6 +10,7 @@ from app.db.alerts import AlertsMixin
 from app.db.connection import ConnectionMixin
 from app.db.devices import DevicesMixin, _is_device_online
 from app.db.dns import DnsMixin
+from app.db.log_batches import LogBatchesMixin
 from app.db.maintenance import MaintenanceMixin
 from app.db.schema import (
     DEFAULT_ALERT_ROLLUP_WINDOW_HOURS,
@@ -44,6 +45,7 @@ class WatchdogDB(
     TelemetryMixin,
     SessionsMixin,
     MaintenanceMixin,
+    LogBatchesMixin,
 ):
     """Unified SQLite repository combining connection pooling and domain mixins."""
 
@@ -58,6 +60,7 @@ __all__ = [
     "TelemetryMixin",
     "SessionsMixin",
     "MaintenanceMixin",
+    "LogBatchesMixin",
     "DEFAULT_APP_SETTINGS",
     "SCHEMA_SQL",
     "WIREGUARD_RAW_RETENTION_DAYS",

@@ -833,10 +833,14 @@ class TelemetryMixin:
                 "SELECT iface, band, ssid, updated_at FROM wifi_clients WHERE mac = ?",
                 (mac_norm,),
             ).fetchone()
-            if wc and str(wc["iface"] or "").strip():
-                wc_dt = _parse_iso_dt(wc["updated_at"]) or datetime.min.replace(
-                    tzinfo=timezone.utc
-                )
+            wc_dt = _parse_iso_dt(wc["updated_at"]) if wc else None
+            # A late log line says nothing about where the client went since then.
+            if (
+                wc
+                and str(wc["iface"] or "").strip()
+                and (wc_dt is None or wc_dt <= cur_dt)
+            ):
+                wc_dt = wc_dt or datetime.min.replace(tzinfo=timezone.utc)
                 candidates.append(
                     (
                         wc_dt,
@@ -1343,6 +1347,7 @@ class TelemetryMixin:
         event_types: Sequence[str],
         since_iso: str,
         mac: str | None = None,
+        until_iso: str = "9999",
     ) -> int:
         types = [t.strip() for t in event_types if t.strip()]
         if not types:
@@ -1353,17 +1358,19 @@ class TelemetryMixin:
                 row = conn.execute(
                     f"""
                     SELECT COUNT(*) AS cnt FROM wifi_events
-                    WHERE event_type IN ({placeholders}) AND mac = ? AND timestamp >= ?
+                    WHERE event_type IN ({placeholders}) AND mac = ?
+                      AND timestamp >= ? AND timestamp <= ?
                     """,
-                    (*types, mac.strip().lower(), since_iso),
+                    (*types, mac.strip().lower(), since_iso, until_iso),
                 ).fetchone()
             else:
                 row = conn.execute(
                     f"""
                     SELECT COUNT(*) AS cnt FROM wifi_events
-                    WHERE event_type IN ({placeholders}) AND timestamp >= ?
+                    WHERE event_type IN ({placeholders})
+                      AND timestamp >= ? AND timestamp <= ?
                     """,
-                    (*types, since_iso),
+                    (*types, since_iso, until_iso),
                 ).fetchone()
             return int(row["cnt"]) if row else 0
 
