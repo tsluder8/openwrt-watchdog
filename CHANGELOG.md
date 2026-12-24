@@ -4,7 +4,9 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
-New installs now send everything from the router encrypted. Existing setups are not switched.
+## 0.7.0 - 2026-12-23
+
+New installs now send everything from the router encrypted. Existing setups are not switched. You can also sign in a phone with a QR code, and lookups that your router blocks cause fewer false alerts.
 
 **If you already run Watchdog**
 
