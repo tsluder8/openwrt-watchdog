@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import timedelta
 from pathlib import Path
 
@@ -30,6 +31,15 @@ def _query_line(
         f"<30>Dec 21 19:45:00 OpenWrt dnsmasq[1234]: {qid} {ip}/51234 "
         f"query[{qtype}] {domain} from {ip}"
     )
+
+
+def _answered(lines: list[str]) -> list[str]:
+    """Follow each query with its next line: forwarded, so not blocked."""
+    return [
+        text
+        for line in lines
+        for text in (line, re.sub(r"query\[\w+\] (\S+) from .*", r"forwarded \1 to 1.1.1.1", line))
+    ]
 
 
 def test_benign_infra_suffixes_never_use_suspicious_tlds() -> None:
@@ -370,7 +380,7 @@ def test_new_domain_burst_escalation_and_ephemeral_warmup_calibration(
             _query_line(4000 + i, "192.168.1.31", f"www.normal-site-{i:02d}.com")
             for i in range(30)
         ]
-        ingest_syslog_lines(db, lines_new, timestamp=now_ts)
+        ingest_syslog_lines(db, _answered(lines_new), timestamp=now_ts)
         a_alerts = [
             a for a in db.list_alerts(status="open")
             if a["rule_id"] == "new_domain_burst" and a["client_ip"] == "192.168.1.31"
@@ -385,7 +395,7 @@ def test_new_domain_burst_escalation_and_ephemeral_warmup_calibration(
             _query_line(4100 + i, ipv6_client, f"www.v6-site-{i:02d}.com")
             for i in range(12)
         ]
-        ingest_syslog_lines(db, lines_v6_small, timestamp=now_ts)
+        ingest_syslog_lines(db, _answered(lines_v6_small), timestamp=now_ts)
         assert not any(
             a["rule_id"] == "new_domain_burst" and a["client_ip"] == ipv6_client
             for a in db.list_alerts(status="open")
@@ -396,7 +406,7 @@ def test_new_domain_burst_escalation_and_ephemeral_warmup_calibration(
             _query_line(4200 + i, ipv6_client, f"www.v6-site-{i:02d}.com")
             for i in range(12, 30)
         ]
-        ingest_syslog_lines(db, lines_v6_more, timestamp=now_ts)
+        ingest_syslog_lines(db, _answered(lines_v6_more), timestamp=now_ts)
         v6_alerts = [
             a for a in db.list_alerts(status="open")
             if a["rule_id"] == "new_domain_burst" and a["client_ip"] == ipv6_client
@@ -412,7 +422,7 @@ def test_new_domain_burst_escalation_and_ephemeral_warmup_calibration(
             _query_line(4390, "192.168.1.119", "c2-node.bad-panel-a.ru"),
             _query_line(4391, "192.168.1.119", "xk9p2m7q4w8z3v6b1n5c0r.dga-beacon.org"),
         ]
-        ingest_syslog_lines(db, lines_rand_risky, timestamp=now_ts)
+        ingest_syslog_lines(db, _answered(lines_rand_risky), timestamp=now_ts)
         b_alerts = [
             a for a in db.list_alerts(status="open")
             if a["rule_id"] == "new_domain_burst" and a["client_ip"] == "192.168.1.119"
@@ -428,7 +438,7 @@ def test_new_domain_burst_escalation_and_ephemeral_warmup_calibration(
         ] + [
             _query_line(4490, "192.168.1.20", "dropper.bad-host.xyz"),
         ]
-        ingest_syslog_lines(db, lines_est_risky, timestamp=now_ts)
+        ingest_syslog_lines(db, _answered(lines_est_risky), timestamp=now_ts)
         c_alerts = [
             a for a in db.list_alerts(status="open")
             if a["rule_id"] == "new_domain_burst" and a["client_ip"] == "192.168.1.20"
@@ -442,7 +452,7 @@ def test_new_domain_burst_escalation_and_ephemeral_warmup_calibration(
             _query_line(4500 + i, "192.168.1.15", f"node.scan-target-{i:02d}.org")
             for i in range(52)
         ]
-        ingest_syslog_lines(db, lines_est_extreme, timestamp=now_ts)
+        ingest_syslog_lines(db, _answered(lines_est_extreme), timestamp=now_ts)
         d_alerts = [
             a for a in db.list_alerts(status="open")
             if a["rule_id"] == "new_domain_burst" and a["client_ip"] == "192.168.1.15"
@@ -466,7 +476,7 @@ def test_new_domain_burst_respects_custom_app_settings_and_mutes(tmp_path: Path)
             _query_line(5000 + i, "192.168.1.20", f"app.custom-site-{i:02d}.org")
             for i in range(4)
         ]
-        ingest_syslog_lines(db, lines, timestamp=now_ts)
+        ingest_syslog_lines(db, _answered(lines), timestamp=now_ts)
         alerts = [a for a in db.list_alerts(status="open") if a["rule_id"] == "new_domain_burst"]
         assert len(alerts) == 1
         assert alerts[0]["severity"] == "worth_a_look"
@@ -478,7 +488,7 @@ def test_new_domain_burst_respects_custom_app_settings_and_mutes(tmp_path: Path)
             _query_line(5100 + i, "192.168.1.15", f"app.muted-site-{i:02d}.org")
             for i in range(8)
         ]
-        ingest_syslog_lines(db, lines_muted, timestamp=now_ts)
+        ingest_syslog_lines(db, _answered(lines_muted), timestamp=now_ts)
         muted = [
             a for a in db.list_alerts(status="open")
             if a["rule_id"] == "new_domain_burst" and a["client_mac"] == "dc:a6:32:10:aa:fe"

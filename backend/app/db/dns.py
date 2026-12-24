@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from typing import Any, Sequence
 
@@ -22,6 +24,66 @@ DNS_ENCRYPTION_MAX_FORWARDS = 200
 
 # Sorts after every stored timestamp: a time window without an end.
 LATEST = "9999"
+
+# Condition for a `query` row whose lookup was not blocked locally. Its two parameters
+# are the time window. A joined text key, because SQLite searches a list of
+# `(query_id, domain)` row values one by one. The domain matters for logs without IDs.
+NOT_BLOCKED_SQL = """(query_id || ' ' || domain) NOT IN (
+    SELECT query_id || ' ' || domain FROM dns_queries
+    WHERE rcode = 'BLOCKED' AND timestamp >= ? AND timestamp <= ?
+)"""
+
+
+class PendingQueries:
+    """The latest query of each client whose outcome is not known yet.
+
+    ``dnsmasq`` logs a query first and what it did with it on the next line, which may
+    arrive in another datagram or batch. In memory only: a restart forgets at most one
+    query per client, and only as a trigger. The rules still count it.
+    """
+
+    MAX_CLIENTS = 1024
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._queries: OrderedDict[str, tuple[dict[str, Any], bool]] = OrderedDict()
+
+    @staticmethod
+    def _key(client_ip: str, query_id: str) -> str:
+        # Without `log-queries=extra`, only `query` lines name the client.
+        return client_ip if query_id else ""
+
+    def add(self, query_row: dict[str, Any], is_new_domain: bool) -> None:
+        key = self._key(query_row["client_ip"], query_row["query_id"])
+        with self._lock:
+            self._queries[key] = (query_row, is_new_domain)
+            self._queries.move_to_end(key)
+            if len(self._queries) > self.MAX_CLIENTS:
+                self._queries.popitem(last=False)
+
+    def take_previous(
+        self, client_ip: str, query_id: str
+    ) -> tuple[dict[str, Any], bool] | None:
+        """Remove and return what the client's next query leaves without an outcome."""
+        with self._lock:
+            return self._queries.pop(self._key(client_ip, query_id), None)
+
+    def take_answered(
+        self, client_ip: str, query_id: str, domain: str
+    ) -> tuple[dict[str, Any], bool] | None:
+        """Remove and return the query that a line about its outcome belongs to."""
+        key = self._key(client_ip, query_id)
+        with self._lock:
+            pending = self._queries.get(key)
+            if pending is None or pending[0]["query_id"] != query_id:
+                return None
+            if not query_id and pending[0]["domain"] != domain:
+                return None
+            return self._queries.pop(key)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._queries.clear()
 
 
 class DnsMixin:
@@ -105,7 +167,7 @@ class DnsMixin:
             ).fetchone()
             return dict(row), is_new_domain
 
-    def count_recent_queries(
+    def count_recent_unblocked_queries(
         self,
         *,
         client_mac: str | None,
@@ -113,24 +175,28 @@ class DnsMixin:
         since_iso: str,
         until_iso: str = LATEST,
     ) -> int:
+        """Count a client's queries, except those that were blocked locally."""
+        window = (since_iso, until_iso)
         with self._read_connection() as conn:
             if client_mac:
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE action = 'query' AND (client_mac = ? OR client_ip = ?)
                       AND timestamp >= ? AND timestamp <= ?
+                      AND {NOT_BLOCKED_SQL}
                     """,
-                    (client_mac, client_ip, since_iso, until_iso),
+                    (client_mac, client_ip, *window, *window),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE action = 'query' AND client_ip = ?
                       AND timestamp >= ? AND timestamp <= ?
+                      AND {NOT_BLOCKED_SQL}
                     """,
-                    (client_ip, since_iso, until_iso),
+                    (client_ip, *window, *window),
                 ).fetchone()
             return int(row["cnt"]) if row else 0
 
@@ -240,7 +306,7 @@ class DnsMixin:
             buckets = max(span_minutes / 5.0, 1.0)
             return float(row["cnt"]) / buckets
 
-    def get_client_query_bucket_counts(
+    def get_client_unblocked_bucket_counts(
         self,
         *,
         client_mac: str | None,
@@ -250,11 +316,16 @@ class DnsMixin:
         min_bucket: int | None = None,
         max_bucket: int | None = None,
     ) -> dict[int, int]:
-        """Return ``{bucket_id: query_count}`` for a client over ``[since_iso, before_iso)``."""
+        """Return ``{bucket_id: query_count}`` for a client over ``[since_iso, before_iso)``.
+
+        Leaves out blocked queries, like ``count_recent_unblocked_queries()``, which is
+        compared with the baseline learned from these counts.
+        """
+        window = (since_iso, before_iso)
         with self._read_connection() as conn:
             if client_mac:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket,
                            COUNT(*) AS cnt
                     FROM dns_queries
@@ -262,13 +333,14 @@ class DnsMixin:
                       AND (client_mac = ? OR client_ip = ?)
                       AND timestamp >= ? AND timestamp < ?
                       AND strftime('%s', timestamp) IS NOT NULL
+                      AND {NOT_BLOCKED_SQL}
                     GROUP BY bucket
                     """,
-                    (client_mac, client_ip, since_iso, before_iso),
+                    (client_mac, client_ip, *window, *window),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT CAST(strftime('%s', timestamp) AS INTEGER) / 300 AS bucket,
                            COUNT(*) AS cnt
                     FROM dns_queries
@@ -276,9 +348,10 @@ class DnsMixin:
                       AND client_ip = ?
                       AND timestamp >= ? AND timestamp < ?
                       AND strftime('%s', timestamp) IS NOT NULL
+                      AND {NOT_BLOCKED_SQL}
                     GROUP BY bucket
                     """,
-                    (client_ip, since_iso, before_iso),
+                    (client_ip, *window, *window),
                 ).fetchall()
         counts: dict[int, int] = {}
         for r in rows:
@@ -424,6 +497,21 @@ class DnsMixin:
                 (client_key, since_iso, until_iso),
             ).fetchall()
             return [str(r["domain"]) for r in rows]
+
+    def get_recent_blocked_domains(
+        self, client_key: str, since_iso: str, until_iso: str = LATEST
+    ) -> set[str]:
+        """Return the domains that were blocked locally for a client (MAC or IP)."""
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT domain FROM dns_queries
+                WHERE rcode = 'BLOCKED' AND timestamp >= ? AND timestamp <= ?
+                  AND (? IN (client_mac, client_ip) OR client_ip = '')
+                """,
+                (since_iso, until_iso, client_key),
+            ).fetchall()
+            return {str(r["domain"]) for r in rows}
 
     def get_recent_subdomains(
         self,

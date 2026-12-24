@@ -703,7 +703,8 @@ def test_webhook_formats_and_doh_canary_query_spike_notifications(
             "/api/ingest/syslog",
             json={
                 "lines": [
-                    "<30>Dec 21 19:45:00 OpenWrt dnsmasq[1234]: 1201 192.168.1.31/52110 query[HTTPS] mask.icloud.com from 192.168.1.31"
+                    "<30>Dec 21 19:45:00 OpenWrt dnsmasq[1234]: 1201 192.168.1.31/52110 query[HTTPS] mask.icloud.com from 192.168.1.31",
+                    "<30>Dec 21 19:45:00 OpenWrt dnsmasq[1234]: 1201 192.168.1.31/52110 forwarded mask.icloud.com to 1.1.1.1",
                 ]
             },
         )
@@ -724,8 +725,12 @@ def test_webhook_formats_and_doh_canary_query_spike_notifications(
             action="query",
         )
         spike_lines = [
-            f"<30>Dec 21 19:45:01 OpenWrt dnsmasq[1234]: {1300 + i} 192.168.1.40/53000 query[A] host-{i}.example.org from 192.168.1.40"
+            f"<30>Dec 21 19:45:01 OpenWrt dnsmasq[1234]: {1300 + i} 192.168.1.40/53000 {text}"
             for i in range(5)
+            for text in (
+                f"query[A] host-{i}.example.org from 192.168.1.40",
+                f"forwarded host-{i}.example.org to 1.1.1.1",
+            )
         ]
         client.post("/api/ingest/syslog", json={"lines": spike_lines})
         spike_payloads = [json.loads(r.data.decode("utf-8")) for r in captured]

@@ -166,8 +166,8 @@ def test_end_to_end_simulation_rules_mutes_and_explain(tmp_path: Path) -> None:
         alerts = client.get("/api/alerts?status=open").json()
         rule_ids = {a["rule_id"] for a in alerts}
         assert "suspicious_domain" in rule_ids
-        assert "new_domain_burst" in rule_ids
         assert "nxdomain_burst" in rule_ids
+        assert "new_domain_burst" in rule_ids
         assert "doh_canary" in rule_ids
 
         # 4. Update device notes & verify Explain prompt includes notes

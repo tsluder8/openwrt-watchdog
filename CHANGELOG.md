@@ -21,6 +21,8 @@ New installs now send everything from the router encrypted. Existing setups are 
 - Ports `8081` and `5514` stay open until you [close them](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#close-the-plain-ports), also on new installs.
 - The start script now shows the warning about a missing `WATCHDOG_ALLOWED_INGEST_IPS` at the end, where it is easier to see.
 - The router guide explains how to [keep other devices out](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#keep-other-devices-out), such as IoT devices.
+- Lookups that your router blocks, for example with `adblock-fast`, no longer cause "new domains", "query spike", or "DoH canary" alerts. Suspicious domains and possible DNS tunneling still alert, even when blocked.
+- Lookups blocked by `adblock-fast` in its hosts-file mode are now shown as blocked.
 
 ## 0.6.0 - 2026-12-23
 

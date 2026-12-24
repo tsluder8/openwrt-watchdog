@@ -82,14 +82,17 @@ def test_every_neighbor_address_resolves_to_its_device(db):
 def test_mac_mute_applies_to_queries_from_any_address(db):
     _neighbors(db, (V6_A, PHONE, "STALE"), (V6_B, PHONE, "REACHABLE"))
     db.create_mute_rule(rule_id="doh_canary", client_mac=PHONE)
-    line = "dnsmasq[1]: 7 {ip}/5000 query[A] use-application-dns.net from {ip}"
+    lines = [
+        "dnsmasq[1]: 7 {ip}/5000 query[A] use-application-dns.net from {ip}",
+        "dnsmasq[1]: 7 {ip}/5000 forwarded use-application-dns.net to 1.1.1.1",
+    ]
 
-    ingest_syslog_lines(db, [line.format(ip=V6_A)], timestamp=_ago())
-    assert _rows(db, "SELECT client_mac FROM dns_queries") == [(PHONE,)]
+    ingest_syslog_lines(db, [line.format(ip=V6_A) for line in lines], timestamp=_ago())
+    assert _rows(db, "SELECT client_mac FROM dns_queries") == [(PHONE,), (PHONE,)]
     assert db.list_alerts() == []
 
     # The same query from an unknown client does alert, so the mute did the work.
-    ingest_syslog_lines(db, [line.format(ip="2001:db8::99")], timestamp=_ago())
+    ingest_syslog_lines(db, [line.format(ip="2001:db8::99") for line in lines], timestamp=_ago())
     assert [a["rule_id"] for a in db.list_alerts()] == ["doh_canary"]
 
 

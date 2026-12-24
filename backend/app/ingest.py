@@ -20,6 +20,7 @@ from app.rules import (
     evaluate_dns_query,
     evaluate_new_device,
     evaluate_router_health,
+    evaluate_unblocked_query,
     evaluate_weak_wifi_signals,
     evaluate_wifi_event,
 )
@@ -59,8 +60,14 @@ CACHED_OR_REPLY_RE = re.compile(
 STATUS_RE = re.compile(
     rf"dnsmasq(?:\[\d+\])?:\s+{EXTRA_PREFIX}(?:cached|reply)\s+(?:query is duplicate|reply is truncated)$"
 )
+# `config` is the dnsmasq configuration, a path is a hosts file. In its hosts file mode,
+# adblock-fast answers with 127.0.0.1, which in any other hosts file is a normal entry.
+# `config ... is NODATA*` is left out: dnsmasq logs it for `filter_aaaa` too, on domains
+# that are not blocked. (?!\S) keeps `/etc/hosts localhost is ::1` out.
 BLOCKED_RE = re.compile(
-    rf"dnsmasq(?:\[\d+\])?:\s+{EXTRA_PREFIX}(?:config|/\S+)\s+(?P<domain>\S+)\s+is\s+(?P<reply>0\.0\.0\.0|::|NXDOMAIN)"
+    rf"dnsmasq(?:\[\d+\])?:\s+{EXTRA_PREFIX}"
+    r"(?:(?:config|/\S+)\s+(?P<domain>\S+)\s+is\s+(?P<reply>0\.0\.0\.0|::|NXDOMAIN)"
+    r"|/\S*adblock\S*\s+(?P<hosts_domain>\S+)\s+is\s+(?P<hosts_reply>127\.0\.0\.1))(?!\S)"
 )
 
 HOSTAPD_BASE_RE = re.compile(
@@ -353,8 +360,8 @@ def parse_dnsmasq_line(line: str) -> ParsedDnsLine | None:
 
     m = BLOCKED_RE.search(raw)
     if m:
-        reply = m.group("reply")
-        domain = m.group("domain").lower().rstrip(".")
+        reply = m.group("reply") or m.group("hosts_reply")
+        domain = (m.group("domain") or m.group("hosts_domain")).lower().rstrip(".")
         # dnsmasq logs unknown LAN names (`local=/lan/`) and private PTR lookups
         # (`bogus-priv`) exactly like blocklist hits. A dedicated rcode keeps this
         # routine noise out of blocked stats, error stats, and `nxdomain_burst`.
@@ -557,7 +564,19 @@ def bare_syslog_message(line: str) -> str:
 def store_dns_line(
     db: WatchdogDB, parsed: ParsedDnsLine, ts: str, **notify: Any
 ) -> list[dict[str, Any]]:
-    """Store a parsed DNS line, run the rules, and return the alerts."""
+    """Store a parsed DNS line, run the rules, and return the alerts.
+
+    Rules that ignore blocked lookups have to wait for the line after the query. They run
+    when it shows another outcome, or when the client's next query shows that there is no
+    such line: it was lost, or dnsmasq logged one that is not parsed.
+    """
+    alerts: list[dict[str, Any]] = []
+    is_query = parsed.action == "query"
+    if is_query:
+        # Before the new query is stored, whose own outcome is not known yet.
+        previous = db.pending_queries.take_previous(parsed.client_ip, parsed.query_id)
+        if previous is not None:
+            alerts += evaluate_unblocked_query(db, *previous, **notify)
     client_mac = db.resolve_mac_for_ip(parsed.client_ip) if parsed.client_ip else None
     analysis = analyze_domain(parsed.domain)
     query_row, is_new_domain = db.insert_dns_query(
@@ -573,7 +592,18 @@ def store_dns_line(
         upstream_or_reply=parsed.upstream_or_reply,
         raw_line=parsed.raw_line,
     )
-    return evaluate_dns_query(db, query_row, is_new_domain, **notify)
+    alerts += evaluate_dns_query(
+        db, query_row, is_new_domain, outcome_known=not is_query, **notify
+    )
+    if is_query:
+        db.pending_queries.add(query_row, is_new_domain)
+        return alerts
+    answered = db.pending_queries.take_answered(
+        parsed.client_ip, parsed.query_id, query_row["domain"]
+    )
+    if answered is not None and parsed.action != "blocked":
+        alerts += evaluate_unblocked_query(db, *answered, **notify)
+    return alerts
 
 
 def store_wifi_event(
