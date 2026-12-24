@@ -239,7 +239,9 @@ function releaseStatusMeta(
         hint:
           releaseStatus.hint ||
           "OpenWrt release series is currently supported.",
-        cls: "bg-[var(--success)]/15 text-[var(--success)] border-[var(--success)]/30",
+        cls: releaseStatus.update_version
+          ? "bg-[var(--warning)]/15 text-[var(--warning)] border-[var(--warning)]/30"
+          : "bg-[var(--success)]/15 text-[var(--success)] border-[var(--success)]/30",
       };
     case "eol":
       return {

@@ -56,6 +56,7 @@ const KNOWN_RULES = [
   "wan_down",
   "router_high_temp",
   "router_high_memory",
+  "openwrt_update",
 ];
 
 function SeverityPill({ severity }: { severity: AlertItem["severity"] }) {

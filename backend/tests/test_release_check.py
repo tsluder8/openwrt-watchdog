@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.db import WatchdogDB
 from app.enrichment import (
     OPENWRT_RELEASES_INDEX_URL,
     OPENWRT_VERSIONS_JSON_URL,
@@ -20,6 +22,7 @@ from app.enrichment import (
     parse_openwrt_versions_json,
 )
 from app.main import create_app
+from app.rules import evaluate_openwrt_update
 
 SAMPLE_VERSIONS_JSON = json.dumps(
     {
@@ -173,7 +176,10 @@ def test_classify_openwrt_release_invariants() -> None:
 
     sup = classify_openwrt_release("OpenWrt 24.10.1 r28597-0425664679", catalog)
     assert sup["status"] == "supported"
-    assert sup["label"] == "Supported"
+    assert sup["label"] == "Update available"
+    assert sup["installed_version"] == "24.10.1"
+    assert sup["update_version"] == "24.10.3"
+    assert sup["hint"] == "OpenWrt 24.10.3 is available. This router runs 24.10.1."
     assert sup["series"] == "24.10"
     assert sup["latest_stable"] == "24.10.3"
     assert sup["source"] == "upstream"
@@ -370,7 +376,8 @@ def test_api_router_status_release_check_enabled_end_to_end(tmp_path: Path) -> N
         assert client.get("/api/health").json()["release_check_enabled"] is True
 
         cases = [
-            ("OpenWrt 24.10.1 r28597-0425664679", "supported", "Supported", "24.10"),
+            ("OpenWrt 24.10.1 r28597-0425664679", "supported", "Update available", "24.10"),
+            ("OpenWrt 24.10.3 r28872-daca7c049b", "supported", "Supported", "24.10"),
             ("OpenWrt 23.05.5 r24106-10cc5fcd00", "eol", "EOL", "23.05"),
             ("OpenWrt SNAPSHOT r29000-abcdef1234", "unknown", "Unknown", None),
             ("OpenWrt 24.10.0-rc2 r28211-d55754ce0d", "unknown", "Unknown", None),
@@ -418,3 +425,144 @@ def test_api_router_status_upstream_failure_returns_unknown(tmp_path: Path) -> N
         assert rel["series"] == "24.10"
         assert rel["source"] == "error"
         assert rel["enabled"] is True
+
+
+def _catalog(*versions: str, stable: str) -> OpenWrtReleaseCatalog:
+    catalog = parse_openwrt_versions_json(
+        json.dumps(
+            {
+                "stable_version": stable,
+                "oldstable_version": "24.10.8",
+                "versions_list": list(versions),
+            }
+        )
+    )
+    assert catalog is not None
+    return catalog
+
+
+@pytest.mark.parametrize(
+    ("installed", "update"),
+    [
+        ("OpenWrt 25.12.9 r33311-981c978eff", "25.12.10"),  # not compared as text
+        ("OpenWrt 25.12.10 r33553-be3d18fc70", None),
+        ("OpenWrt 25.12.11 r33600-be3d18fc70", None),  # newer than the list
+        ("OpenWrt 24.10.7 r29000-be3d18fc70", "24.10.8"),  # stays in its own series
+        ("OpenWrt 24.10.8 r29100-be3d18fc70", None),
+        ("OpenWrt 25.12", None),  # no patch number to compare
+        ("OpenWrt 23.05.5 r24106-10cc5fcd00", None),  # end-of-life has its own label
+        ("OpenWrt 25.12.0-rc2 r32000-be3d18fc70", None),
+        ("OpenWrt SNAPSHOT r34000-be3d18fc70", None),
+    ],
+)
+def test_update_version(installed: str, update: str | None) -> None:
+    # 25.12.12 is listed, but not announced as the stable release yet.
+    catalog = _catalog("25.12.12", "25.12.10", "24.10.8", "23.05.6", stable="25.12.10")
+    res = classify_openwrt_release(installed, catalog)
+    assert res["update_version"] == update
+    assert (res["label"] == "Update available") is (update is not None)
+
+
+def test_openwrt_update_alert_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[str] = []
+    monkeypatch.setattr(
+        "app.rules._dispatch_alert_notifications",
+        lambda db, url, alert, *args, **kwargs: sent.append(alert["title"]),
+    )
+    db = WatchdogDB(tmp_path / "watchdog.db")
+
+    def run(installed: str, stable: str) -> None:
+        catalog = _catalog(stable, stable=stable)
+        evaluate_openwrt_update(
+            db, classify_openwrt_release(installed, catalog), router_name="main"
+        )
+
+    def open_versions() -> list[str]:
+        return [
+            a["evidence"]["update_version"]
+            for a in db.list_alerts(status="open")
+            if a["rule_id"] == "openwrt_update"
+        ]
+
+    def age_and_prune() -> None:
+        with db._lock:
+            db._conn.execute(
+                "UPDATE alerts SET created_at = ?, last_seen_at = ?",
+                ("2020-01-01T00:00:00+00:00", "2020-01-01T00:00:00+00:00"),
+            )
+        db.prune_old_records(14)
+
+    try:
+        run("25.12.7", "25.12.7")
+        assert open_versions() == [] and sent == []
+
+        db.create_mute_rule(rule_id="openwrt_update")
+        run("25.12.6", "25.12.7")
+        assert open_versions() == []
+        db.delete_mute_rule(db.list_mute_rules()[0]["id"])
+
+        # One alert per release, which does not expire by itself
+        run("25.12.6", "25.12.7")
+        run("25.12.6", "25.12.7")
+        age_and_prune()
+        assert open_versions() == ["25.12.7"]
+        assert sent == ["OpenWrt 25.12.7 is available (main)"]
+
+        # Being offline says nothing about the router
+        evaluate_openwrt_update(db, classify_openwrt_release("25.12.6", None))
+        assert open_versions() == ["25.12.7"]
+
+        # A newer release replaces it and notifies again
+        run("25.12.6", "25.12.8")
+        assert open_versions() == ["25.12.8"]
+        assert len(sent) == 2
+
+        # Once acknowledged, it stays away, also after the retention period
+        db.ack_all_alerts()
+        age_and_prune()
+        run("25.12.6", "25.12.8")
+        assert open_versions() == [] and len(sent) == 2
+
+        # Upgrading the router closes the alert
+        run("25.12.8", "25.12.9")
+        assert open_versions() == ["25.12.9"]
+        run("25.12.9", "25.12.9")
+        assert open_versions() == [] and len(sent) == 3
+    finally:
+        db.close()
+
+
+def test_release_loop_alerts_without_anyone_opening_the_dashboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("app.main.RELEASE_CHECK_INTERVAL_SECONDS", 0.02)
+    app = _make_app(tmp_path, enable_release_check=True)
+    app.state.release_checker = OpenWrtReleaseChecker(
+        enabled=True, fetcher=lambda url, timeout: SAMPLE_VERSIONS_JSON_SINGLE_SUPPORTED
+    )
+
+    def wait_for_open(client: TestClient, count: int) -> list[dict]:
+        deadline = time.monotonic() + 5
+        while True:
+            alerts = [
+                a
+                for a in client.get("/api/alerts").json()
+                if a["rule_id"] == "openwrt_update"
+            ]
+            if len(alerts) == count or time.monotonic() > deadline:
+                assert len(alerts) == count
+                return alerts
+            time.sleep(0.02)
+
+    with TestClient(app) as client:
+        for version, count in (("24.10.1", 1), ("24.10.3", 0)):
+            client.post(
+                "/api/ingest/telemetry",
+                json={"router_name": "main", "openwrt_version": f"OpenWrt {version}"},
+            )
+            alerts = wait_for_open(client, count)
+            if alerts:
+                assert alerts[0]["title"] == "OpenWrt 24.10.3 is available (main)"
+                assert alerts[0]["severity"] == "worth_a_look"

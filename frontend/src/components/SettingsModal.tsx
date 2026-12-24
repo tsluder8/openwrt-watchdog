@@ -157,7 +157,7 @@ const NOTIFY_CATEGORIES: {
   {
     key: "router",
     label: "Router & WAN Health",
-    description: "wan_down, router_high_temp, router_high_memory",
+    description: "wan_down, router_high_temp, router_high_memory, openwrt_update",
   },
   {
     key: "security",
@@ -185,6 +185,7 @@ const RULE_OVERRIDE_DEFS: { id: string; label: string; category: NotifyCategory 
   { id: "wan_down", label: "WAN Down", category: "router" },
   { id: "router_high_temp", label: "Router High Temp", category: "router" },
   { id: "router_high_memory", label: "Router High Memory", category: "router" },
+  { id: "openwrt_update", label: "OpenWrt Update", category: "router" },
   { id: "suspicious_domain", label: "Suspicious Domain", category: "security" },
   { id: "dns_tunneling", label: "DNS Tunneling", category: "security" },
   { id: "doh_canary", label: "DoH Canary", category: "security" },

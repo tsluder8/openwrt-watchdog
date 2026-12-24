@@ -26,7 +26,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
 - `backend/app/domain_heuristics.py` — Pure, zero-dependency benign cloud/CDN/streaming/OS/ad-tech parent suffix tables, local/reverse-DNS filters (`.lan`, `.local`, `.arpa`), token-level DGA/entropy inspection, DNS tunneling label-encoding checks, and parent-domain burst deduplication helpers.
 - `backend/app/wan_probe.py` — Zero-router-load ThinkPad-side TCP connect WAN latency/reachability probe and `WanOutageTracker` discrete outage episode state machine (no raw ICMP sockets; compatible with rootless Podman `--cap-drop=ALL`).
 - `backend/app/service_checks.py` — Opt-in, display-only HTTPS reachability checks for popular services (`WATCHDOG_ENABLE_SERVICE_CHECKS`), with their own table, loop, and sleep/resume handling. Connects only to validated public addresses.
-- `backend/app/rules.py` — 13 deterministic anomaly & health detection rules + `app_settings` threshold loading + mute/allowlist checks + global/per-category/per-rule webhook notification levels (`none`, `urgent`, `all`) + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`) + opt-in native Web Push dispatch.
+- `backend/app/rules.py` — 14 deterministic anomaly & health detection rules + `app_settings` threshold loading + mute/allowlist checks + global/per-category/per-rule webhook notification levels (`none`, `urgent`, `all`) + optional multi-format async webhooks (`generic`, `ntfy`, `discord`, `slack`) + opt-in native Web Push dispatch.
 - `backend/app/webpush.py` — Native Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID ES256) keypair persistence (`data/.vapid_keys.json`, mode `0600`), alert `tag` deduplication, push notification severity filtering (`push_notify_level`), and automatic HTTP `404`/`410` subscription cleanup.
 - `backend/app/explain.py` — Generates Markdown investigation prompts & `openwrt-explain://` URIs (alerts, devices, logs, filtered slices).
 - `backend/app/mcp.py` — Opt-in, disabled-by-default read-only MCP JSON-RPC 2.0 / Streamable HTTP endpoint (`/mcp`) with dedicated `WATCHDOG_MCP_TOKEN` bearer auth (rejecting cookies and admin/ingest tokens), per-IP rate limiting, structured audit logging (`app.mcp.audit`), and `<untrusted_network_data>` sanitization across 8 read-only tools (`overview`, `list_alerts`, `list_devices`, `get_device_detail`, `dns_analytics`, `query_dns_logs`, `router_status`, `wan_probes`).
@@ -118,7 +118,7 @@ Deterministic anomalies with configurable open-alert roll-up (`alert_rollup_wind
 | `created_at` / `last_seen_at` | TEXT | First and latest trigger timestamps |
 | `hit_count` | INTEGER | Roll-up count for repeated triggers |
 | `severity` | TEXT | `normal`, `worth_a_look`, or `suspicious` |
-| `rule_id` | TEXT | `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, `doh_canary`, `dns_tunneling`, `wifi_auth_failure_burst`, `wan_down`, `router_high_temp`, `router_high_memory`, `weak_wifi_signal` |
+| `rule_id` | TEXT | `new_device`, `suspicious_domain`, `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`, `doh_canary`, `dns_tunneling`, `wifi_auth_failure_burst`, `wan_down`, `router_high_temp`, `router_high_memory`, `openwrt_update`, `weak_wifi_signal` |
 | `title` / `summary` | TEXT | Plain-English description |
 | `client_mac` / `client_ip` | TEXT | Related device |
 | `evidence_json` | TEXT | JSON evidence object |
@@ -362,7 +362,7 @@ Webhook dispatch resolves the effective notification level (`none` = feed only, 
 - **`security`**: `suspicious_domain`, `dns_tunneling`, `doh_canary`
 - **`dns`**: `new_domain_burst`, `query_spike`, `nxdomain_burst`, `servfail_spike`
 - **`devices`**: `new_device`
-- **`router`**: `wan_down`, `router_high_temp`, `router_high_memory`
+- **`router`**: `wan_down`, `router_high_temp`, `router_high_memory`, `openwrt_update`
 - **`wifi`**: `wifi_auth_failure_burst`, `weak_wifi_signal`
 
 Alerts suppressed from webhooks remain visible in the dashboard alert feed.
@@ -376,7 +376,7 @@ When one or more browser/PWA devices are subscribed via Settings (`/api/push/sub
 ### Quiet-by-Default Alert Lifecycle & Learning Mode
 - **First-run learning mode (`learning_mode_hours`, default `24`, `0` disables):** On brand-new database initialization (no `devices` or `dns_queries`), `installed_at` is recorded as `now` in `app_settings`; when upgrading an existing database, `installed_at` is inferred from the earliest `devices.first_seen` / `dns_queries.timestamp` so established deployments are not unexpectedly muted. While `now < installed_at + learning_mode_hours`, Watchdog silently seeds LAN devices and warms up `device_domains` and 168-slot query baselines while suppressing `new_device`, `new_domain_burst`, and `query_spike` alerts. Critical security & infrastructure rules (`suspicious_domain`, `dns_tunneling`, `servfail_spike`, `wan_down`, `router_high_temp`, `router_high_memory`) remain active throughout. Exposed on `GET /api/health` as `learning_mode_active` and `learning_mode_until`.
 - **24-hour open-alert deduplication (`alert_rollup_window_hours`, default `24`):** `create_or_rollup_alert()` rolls repeated triggers for an already-open `(rule_id, client)` alert into the existing row (`hit_count += 1`, `last_seen_at` updated) across the configured window instead of creating duplicate rows.
-- **Stale low-severity auto-expiry (`alert_auto_expire_hours`, default `24`, `0` disables):** During `prune_old_records()`, open `normal` and `worth_a_look` alerts whose `last_seen_at` is older than `alert_auto_expire_hours` automatically transition to `status = 'acknowledged'`, leaving `suspicious` alerts open for explicit review.
+- **Stale low-severity auto-expiry (`alert_auto_expire_hours`, default `24`, `0` disables):** During `prune_old_records()`, open `normal` and `worth_a_look` alerts whose `last_seen_at` is older than `alert_auto_expire_hours` automatically transition to `status = 'acknowledged'`, leaving `suspicious` and `openwrt_update` alerts open for explicit review.
 
 ### Time Windows
 Rules count activity in the minutes **before the log line's own `timestamp`**, never after it and never by arrival time. So lines that arrive late or out of order do not cause false bursts, and their alerts carry the time of the event.
@@ -401,6 +401,7 @@ A lookup is blocked when `dnsmasq` answers it from its configuration or a hosts 
 11. **`router_high_temp` (`worth_a_look` / `suspicious`)**: Router SoC temperature remains at or above `70.0 °C` (`router_high_temp_warn_c`) or `80.0 °C` (`router_high_temp_suspicious_c`) across ≥ 2 consecutive telemetry snapshots within 30 minutes (`router_health_sustained_samples`; rolls up on `client_ip='router'` and escalates severity cleanly).
 12. **`router_high_memory` (`worth_a_look`)**: Router available RAM stays below `10.0%` free / >90% used (`router_min_free_mem_pct`) across ≥ 2 consecutive telemetry snapshots within 30 minutes (`router_health_sustained_samples`; rolls up on `client_ip='router'`).
 13. **`weak_wifi_signal` (`normal` / `worth_a_look`)**: Associated Wi-Fi client stays below `-75 dBm` (`weak_wifi_signal_dbm`; `worth_a_look` when `<= threshold - 7 dBm`, i.e. `<= -82 dBm`) across ≥ 3 consecutive telemetry readings within 60 minutes (`weak_wifi_sustained_samples`), rate-limited to at most one alert per 24 hours per client MAC (still supporting open-alert roll-up while open).
+14. **`openwrt_update` (`worth_a_look`)**: A newer release of the router's own OpenWrt series is out (`evidence.installed_version`, `evidence.update_version`). Only with `WATCHDOG_ENABLE_RELEASE_CHECK=1`. Alerts once per release, also after it is acknowledged, and closes by itself once the router reports that release. Its rows are never pruned, since they record which release was already announced. An end-of-life series only shows as `EOL` on the router card.
 
 ### Network Health Score Calibration (`frontend/src/lib/healthScore.ts`)
 The dashboard's composite Network Health Score (`0–100`; `>= 85` Healthy, `60–84` Degraded, `< 60` Critical) prioritizes **infrastructure availability and router vitals** over noisy DNS/advisory alert backlogs:
