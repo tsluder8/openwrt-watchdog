@@ -225,3 +225,14 @@ def test_allowlist_warning_names_only_open_ports(
     assert "8081" not in res.stdout + res.stderr
     assert "5514" not in res.stdout + res.stderr
     assert json.loads(podman.create_log.read_text())  # It still starts
+
+
+@pytest.mark.parametrize("allowed", ["", "192.168.1.1"])
+def test_missing_allowlist_is_the_last_thing_shown(
+    podman: RunPodman, tls_port: str, allowed: str  # noqa: F811
+) -> None:
+    """Not above the output of the image build, where nobody sees it."""
+    res = podman.run(WATCHDOG_INGEST_TLS_PORT=tls_port, WATCHDOG_ALLOWED_INGEST_IPS=allowed)
+    assert res.returncode == 0, res.stderr
+    last = res.stderr[res.stderr.rfind("WARNING") :] if "WARNING" in res.stderr else ""
+    assert last.startswith("WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set") is (not allowed)

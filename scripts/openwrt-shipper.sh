@@ -1,20 +1,23 @@
 #!/bin/sh
-# OpenWrt helper script: enables dnsmasq log-queries=extra, forwards UDP syslog to
-# your Watchdog container, ships /tmp/dhcp.leases, and pushes strictly passive
-# router telemetry (procfs/sysfs/ubus/iwinfo/wg) with zero flash writes.
+# OpenWrt helper script: enables dnsmasq log-queries=extra, sends the DNS and Wi-Fi logs
+# and /tmp/dhcp.leases to your Watchdog container, and pushes strictly passive router
+# telemetry (procfs/sysfs/ubus/iwinfo/wg) with zero flash writes.
+#
+# Settings go in /root/.watchdog-env (chmod 600), which keeps the token out of the crontab
+# and process lists. For a new install:
+#   WATCHDOG_HOST=192.168.1.20
+#   WATCHDOG_INGEST_TOKEN=<token>
+#   WATCHDOG_INGEST_MODE=encrypted
 #
 # Usage on OpenWrt:
-#   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --setup
-#   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --push-leases
-#   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --push-telemetry
-#   WATCHDOG_HOST=192.168.1.20 WATCHDOG_INGEST_TOKEN=<token> sh openwrt-shipper.sh --push-all
+#   sh openwrt-shipper.sh --setup           # Once, and after changing the host or mode
+#   sh openwrt-shipper.sh --push-all        # Leases and telemetry, by cron every 2 minutes
+#   sh openwrt-shipper.sh --push-logs       # Encrypted mode only, by cron every minute
+#   sh openwrt-shipper.sh --push-leases     # Only the leases
+#   sh openwrt-shipper.sh --push-telemetry  # Only the telemetry
 #
-# Encrypted mode (WATCHDOG_INGEST_MODE=encrypted in /root/.watchdog-env): everything goes
-# over HTTPS, and --push-logs, started by cron every minute, replaces UDP syslog. See
-# docs/router-setup.md.
-#
-# Tip: store secrets in /root/.watchdog-env (chmod 600) so cron does not expose
-# WATCHDOG_INGEST_TOKEN in crontab or process lists.
+# Encrypted mode sends everything over HTTPS. Plain mode sends the logs over UDP syslog and
+# the rest, with the token, over HTTP. See docs/router-setup.md.
 
 set -eu
 
@@ -29,6 +32,8 @@ WATCHDOG_INGEST_PORT="${WATCHDOG_INGEST_PORT:-8081}"
 WATCHDOG_SYSLOG_PORT="${WATCHDOG_SYSLOG_PORT:-5514}"
 WATCHDOG_INGEST_TOKEN="${WATCHDOG_INGEST_TOKEN:-}"
 WATCHDOG_LOG_SIZE_KB="${WATCHDOG_LOG_SIZE_KB:-}"
+# Keep "plain" here. New installs set "encrypted" in the file above. Without the setting, the
+# router was set up before that, and a new copy of this script must not switch it.
 WATCHDOG_INGEST_MODE="${WATCHDOG_INGEST_MODE:-plain}"
 WATCHDOG_INGEST_TLS_PORT="${WATCHDOG_INGEST_TLS_PORT:-8443}"
 
@@ -1301,9 +1306,12 @@ setup_openwrt() {
   echo "    WATCHDOG_INGEST_SCHEME=${WATCHDOG_INGEST_SCHEME}"
   echo "    WATCHDOG_INGEST_PORT=${WATCHDOG_INGEST_PORT}"
   echo "    WATCHDOG_INGEST_TOKEN=<token from data/.ingest_token>"
+  echo "    WATCHDOG_INGEST_MODE=plain"
   echo "==> Then add a cron entry to sync DHCP leases + passive telemetry every 2 minutes:"
-  echo "    */2 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1"
-  echo "    (or every 5 minutes: */5 * * * * /root/openwrt-shipper.sh --push-all >/dev/null 2>&1)"
+  echo "    */2 * * * * sh /root/openwrt-shipper.sh --push-all >/dev/null 2>&1"
+  echo "    (or every 5 minutes: */5 * * * * sh /root/openwrt-shipper.sh --push-all >/dev/null 2>&1)"
+  echo "==> This router uses plain mode: its logs, and without a TLS proxy also the token, cross your network unencrypted."
+  echo "    To encrypt them, see \"Switch to encrypted\" in docs/router-setup.md"
 }
 
 case "${WATCHDOG_INGEST_MODE}" in

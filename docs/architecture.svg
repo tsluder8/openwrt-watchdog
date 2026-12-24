@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-labelledby="title desc">
   <title id="title">OpenWrt Watchdog architecture</title>
-  <desc id="desc">The OpenWrt router sends DNS and Wi-Fi logs over UDP 5514, and pushes leases and telemetry to TCP 8081 with a bearer token. A rootless Podman container on a Linux host ingests both, runs 13 rules, probes the WAN, and stores everything in a SQLite database under ./data. The dashboard is served on 127.0.0.1:8080, optionally through Tailscale Serve. AI agents are optional: Explain prompts, read-only SQLite access, and an MCP endpoint that is off by default.</desc>
+  <desc id="desc">A script on the OpenWrt router sends DNS and Wi-Fi logs, leases, and telemetry over HTTPS to port 8443 with a bearer token. It trusts only the certificate that Watchdog created. In plain mode, logs go to UDP 5514 and the rest to TCP 8081, unencrypted. A rootless Podman container on a Linux host ingests both, runs 13 rules, probes the WAN, and stores everything in a SQLite database under ./data. The dashboard is served on 127.0.0.1:8080, optionally through Tailscale Serve. AI agents are optional: Explain prompts, read-only SQLite access, and an MCP endpoint that is off by default.</desc>
   <defs>
     <style>
       text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #c9d1d9; font-size: 15px; }
@@ -26,18 +26,19 @@
   <text class="s" x="60" y="134">System log</text>
   <text x="60" y="160">DNS lookups (dnsmasq)</text>
   <text x="60" y="183">Wi-Fi events (hostapd)</text>
-  <text class="m" x="60" y="214">Sent as they happen.</text>
-  <text class="m" x="60" y="235">Lost if the host is offline.</text>
+  <text class="m" x="60" y="214">Kept in the router's RAM.</text>
+  <text class="m" x="60" y="235">Short outages are recovered.</text>
   <rect class="in" x="44" y="276" width="248" height="238" rx="8"/>
   <text class="s" x="60" y="304">openwrt-shipper.sh</text>
-  <text class="m" x="60" y="326">Cron, every 2 minutes</text>
-  <text x="60" y="356">DHCP leases, neighbors</text>
-  <text x="60" y="379">Load, memory, temperature</text>
-  <text x="60" y="402">WAN, Ethernet ports, bridge</text>
-  <text x="60" y="425">Wi-Fi clients, WireGuard</text>
-  <text x="60" y="448">adblock-fast, DoH (if installed)</text>
-  <text class="m" x="60" y="480">Read-only. Temporary files</text>
-  <text class="m" x="60" y="500">go to /tmp (RAM).</text>
+  <text class="m" x="60" y="326">Logs: every 5 seconds</text>
+  <text class="m" x="60" y="346">The rest: every 2 minutes</text>
+  <text x="60" y="374">DHCP leases, neighbors</text>
+  <text x="60" y="396">Load, memory, temperature</text>
+  <text x="60" y="418">WAN, Ethernet ports, bridge</text>
+  <text x="60" y="440">Wi-Fi clients, WireGuard</text>
+  <text x="60" y="462">adblock-fast, DoH (if installed)</text>
+  <text class="m" x="60" y="484">Read-only. Temporary files</text>
+  <text class="m" x="60" y="503">go to /tmp (RAM).</text>
 
   <!-- Host -->
   <rect class="box" x="436" y="28" width="380" height="504" rx="12" stroke="#3fb950"/>
@@ -60,15 +61,17 @@
   <text class="m" x="472" y="494">Folder readable only by you (0700)</text>
 
   <!-- Router to host -->
-  <path class="ln" d="M292 180H434" stroke="#58a6ff" marker-end="url(#b)"/>
-  <text class="c" x="372" y="168" text-anchor="middle">UDP 5514</text>
-  <text class="m" x="372" y="202" text-anchor="middle">optional</text>
-  <text class="m" x="372" y="221" text-anchor="middle">allowlist</text>
+  <path class="ln" d="M168 256V274" stroke="#58a6ff" marker-end="url(#b)"/>
   <path class="ln" d="M292 340H372V240H434" stroke="#3fb950" marker-end="url(#g)"/>
-  <text class="c" x="372" y="364" text-anchor="middle">TCP 8081</text>
-  <text class="m" x="372" y="385" text-anchor="middle">token +</text>
-  <text class="m" x="372" y="404" text-anchor="middle">optional</text>
-  <text class="m" x="372" y="423" text-anchor="middle">allowlist</text>
+  <text class="s" x="372" y="184" text-anchor="middle">HTTPS</text>
+  <text class="c" x="372" y="206" text-anchor="middle">TCP 8443</text>
+  <text class="m" x="372" y="364" text-anchor="middle">token +</text>
+  <text class="m" x="372" y="383" text-anchor="middle">optional</text>
+  <text class="m" x="372" y="402" text-anchor="middle">IP allowlist</text>
+  <text class="m" x="372" y="436" text-anchor="middle">Plain mode,</text>
+  <text class="m" x="372" y="455" text-anchor="middle">unencrypted:</text>
+  <text class="m c" x="372" y="476" text-anchor="middle">TCP 8081</text>
+  <text class="m c" x="372" y="495" text-anchor="middle">UDP 5514</text>
 
   <!-- Host to user -->
   <path class="ln" d="M796 150H908" stroke="#58a6ff" marker-end="url(#b)"/>

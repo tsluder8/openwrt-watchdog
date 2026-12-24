@@ -66,6 +66,7 @@ def test_taken_port_only_turns_off_encryption(
     _assert_off(podman)
     assert f"port {port} cannot be used: address already in use" in res.stderr
     assert "WATCHDOG_INGEST_TLS_PORT to a free port" in res.stderr
+    assert "no certificate to copy" in res.stderr  # What a new install runs into
 
 
 def test_waits_for_the_replaced_container_to_release_the_port(

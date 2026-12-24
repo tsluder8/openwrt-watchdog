@@ -22,16 +22,20 @@ OpenWrt Watchdog is for people who run OpenWrt at home and have an always-on (or
 
 ## Why use it
 
-- **It is light on the router.** There is no packet capture and no extra package to install. The router sends its existing DNS and Wi-Fi logs over UDP, and one [shell script](./scripts/openwrt-shipper.sh) run by cron reads counters the system already keeps.
+- **It is light on the router.** There is no packet capture, and OpenWrt 24.10 and newer need no extra package. One [shell script](./scripts/openwrt-shipper.sh) run by cron sends the DNS and Wi-Fi logs that OpenWrt already writes, and counters the system already keeps.
 - **It stays out of the traffic path.** It adds no firewall rules, never scans Wi-Fi, and does not touch flow offloading. If the Watchdog host is off, your network keeps working.
 - **Your data stays with you.** Everything is in one SQLite file on your disk, kept for 14 days by default. There is no account, cloud service, or usage tracking. By default its only connection to the internet is a small [WAN probe](#what-leaves-your-network).
 - **Alerts are explainable.** Each one comes from a documented rule with adjustable thresholds and shows its evidence. Repeats are grouped for 24 hours, and the noisiest rules wait out a 24-hour learning period.
-- **It is locked down by default.** The dashboard listens only on `127.0.0.1`. The container is rootless, has a read-only filesystem, and drops all Linux capabilities. Router uploads need a token.
+- **It is locked down by default.** The dashboard listens only on `127.0.0.1`. The container is rootless, has a read-only filesystem, and drops all Linux capabilities. The router uploads over HTTPS, trusts only your Watchdog's certificate, and needs a token.
 - **AI is optional.** No model runs inside Watchdog. If you want help with an alert, it writes a prompt you can paste into any assistant. On [Omarchy](https://omarchy.org/), one click launches your default agent with it, after a [one-time setup](./docs/ai-agents.md#open-it-in-a-local-agent). 😉
 
 ## Quick start
 
 You need an OpenWrt router with SSH access, and a Linux host on the same network with `git`, `python3`, and rootless [Podman](https://podman.io/). The examples use `192.168.1.1` for the router and `192.168.1.20` for the host; change them to match yours.
+
+**On OpenWrt 23.05**, first install `curl` on the router: `opkg update && opkg install curl`. Newer versions need nothing extra.
+
+These steps are for a new install. If your router already sends data to Watchdog, it keeps working as it is; see [how to switch it to encrypted](./docs/router-setup.md#switch-to-encrypted).
 
 **1. Start Watchdog on the host.**
 
@@ -42,12 +46,17 @@ WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
 cat data/.ingest_token
 ```
 
-This builds and starts the container, then prints the token the router needs. If the host has a firewall, allow TCP `8081` and UDP `5514` from the router only.
+This builds and starts the container, then prints the token the router needs.
 
-**2. Copy the script to the router.** OpenWrt has no SFTP server by default, so newer `scp` versions need `-O`.
+- **`WATCHDOG_ALLOWED_INGEST_IPS` must be your router's address.** Without it, any device on your network can send fake log lines to Watchdog. Settings are not remembered, so pass it every time you run the script.
+- **If the host has a firewall**, allow only TCP `8443`, and only from the router. [Commands for ufw and firewalld](./docs/router-setup.md#open-the-firewall)
+- **If you see `Encrypted uploads are off`**, port `8443` is not available, and the certificate for step 2 may be missing. Run the script again with another port, such as `WATCHDOG_INGEST_TLS_PORT=9443`. Use that port in the firewall too, and add the same line to the file in step 3.
+
+**2. Copy the script and the certificate to the router.** Copy the `.crt` file, never `ingest-tls.key`. OpenWrt has no SFTP server by default, so newer `scp` versions need `-O`.
 
 ```bash
 scp -O scripts/openwrt-shipper.sh root@192.168.1.1:/root/openwrt-shipper.sh
+scp -O data/ingest-tls.crt root@192.168.1.1:/root/ingest-tls.crt
 ```
 
 **3. Set up the router.** Run this over SSH on the router, with your host address and token:
@@ -57,6 +66,7 @@ umask 077
 cat <<'EOT' > /root/.watchdog-env
 WATCHDOG_HOST=192.168.1.20
 WATCHDOG_INGEST_TOKEN=<token from data/.ingest_token>
+WATCHDOG_INGEST_MODE=encrypted
 EOT
 
 sh /root/openwrt-shipper.sh --setup
@@ -65,9 +75,13 @@ echo '*/2 * * * * sh /root/openwrt-shipper.sh --push-all >/dev/null 2>&1' >> /et
 /etc/init.d/cron restart
 ```
 
-`--setup` turns on DNS query logging, points the router's remote log at your host, and restarts the log and DNS services, so expect a brief DNS interruption. If you already send logs to another server, it replaces that setting. It also keeps the script and token across OpenWrt upgrades that keep settings, so router backups will contain the token. See [exactly what changes and how to undo it](./docs/router-setup.md#what---setup-changes).
+`--setup` first tests an encrypted upload. If that fails, it says why: fix it, then run only the `--setup` line again. If it works, it turns on DNS query logging, adds a cron job that sends the logs, and restarts the log and DNS services, so expect a brief DNS interruption. The `echo` line adds a second cron job, for devices and router status.
 
-**4. Open <http://127.0.0.1:8080> on the host.** Devices and router status appear straight away, and DNS lookups as they happen.
+The script, certificate, and token are kept across OpenWrt upgrades that keep settings, so router backups will contain the token. See [exactly what changes and how to undo it](./docs/router-setup.md#what---setup-changes).
+
+**4. Open <http://127.0.0.1:8080> on the host.** Devices and router status appear straight away, and new DNS lookups within about a minute.
+
+**5. Close the ports you do not use.** Ports `8081` and `5514` are for routers in [plain mode](./docs/router-setup.md#plain-mode), and stay open until you [close them](./docs/router-setup.md#close-the-plain-ports). On a new install, you can do that as soon as lookups appear.
 
 The container does not start again after a reboot until you [set that up](./docs/configuration.md#start-at-boot). To use the dashboard from your phone, see [remote access](./docs/remote-access.md).
 
@@ -117,14 +131,14 @@ Also included: WireGuard transfer history for 24 hours, 7 days, and 30 days, WAN
 
 ## How it works
 
-![Diagram: the router sends logs over UDP 5514 and status over TCP 8081 to a Podman container on your Linux host, which stores them in SQLite and serves the dashboard on 127.0.0.1:8080. AI agents and phone access are optional.](./docs/architecture.svg)
+![Diagram: a script on the router sends logs and status over HTTPS on port 8443 to a Podman container on your Linux host, which stores them in SQLite and serves the dashboard on 127.0.0.1:8080. AI agents and phone access are optional.](./docs/architecture.svg)
 
 | Port | Open to | Protection | Used for |
 |---|---|---|---|
 | `8080/tcp` | This computer only | Cross-site request checks, optional admin token | Dashboard and API |
-| `8081/tcp` | Local network | Token, plus an IP allowlist if set | Router leases and status. [Can be closed](./docs/router-setup.md#close-the-plain-ports) in encrypted mode. |
-| `8443/tcp` | Local network | HTTPS, and the same as `8081` | Encrypted uploads. Only used if you [turn on encrypted mode](./docs/router-setup.md#encrypted-mode). |
-| `5514/udp` | Local network | IP allowlist if set, rate limit | Router DNS and Wi-Fi logs. Can be closed like `8081`. |
+| `8443/tcp` | Local network | HTTPS, token, plus an IP allowlist if set | Everything the router sends |
+| `8081/tcp` | Local network | Token, plus the allowlist. Not encrypted. | Leases and status from a router in [plain mode](./docs/router-setup.md#plain-mode). [Can be closed](./docs/router-setup.md#close-the-plain-ports). |
+| `5514/udp` | Local network | Allowlist, rate limit. Not encrypted, no token. | Logs from a router in plain mode. Can be closed like `8081`. |
 
 ### What leaves your network
 
@@ -141,8 +155,9 @@ Each can be changed in the [configuration](./docs/configuration.md). Building th
 
 - **It only sees DNS that goes through the router.** Devices using their own encrypted DNS or a VPN bypass it. Watchdog flags lookups that suggest this, but does not block them.
 - **It does not inspect traffic.** You see which names were looked up, not what was sent or how much data each device used.
-- **Data is lost while the host is off.** The router does not store it for later, which avoids wearing its flash or filling its memory. The dashboard marks the gaps. In [encrypted mode](./docs/router-setup.md#encrypted-mode), logs from a short outage are recovered from the router's memory.
-- **Router logs cross your network unencrypted.** By default, UDP syslog has no encryption or login, and uploads use plain HTTP. Use a network you trust, and set the IP allowlist, or switch the router to [encrypted mode](./docs/router-setup.md#encrypted-mode).
+- **Data is lost while the host is off.** The router does not store it for later, which avoids wearing its flash or filling its memory. Only logs from a short outage are recovered, from the router's memory. The dashboard marks the gaps.
+- **Other devices on your network can try to send false data.** Set the IP allowlist, [close the plain ports](./docs/router-setup.md#close-the-plain-ports), and put IoT devices on [a separate network](./docs/router-setup.md#keep-other-devices-out).
+- **Plain mode is not encrypted.** Routers set up before encrypted mode became the default still use it, until you [switch them](./docs/router-setup.md#switch-to-encrypted). Other devices may be able to read their DNS logs and token.
 - **Rules are heuristics.** Expect some false alarms, and do not treat a quiet dashboard as proof that nothing is wrong.
 - **It watches; it does not protect.** It never blocks anything by itself.
 - **DNS history is sensitive.** Anyone who can open the dashboard can read it. On the host itself there is no sign-in by default. [Sign-in](./docs/remote-access.md#sign-in) turns on when you set it up for other devices.
@@ -152,7 +167,7 @@ Each can be changed in the [configuration](./docs/configuration.md). Building th
 | Guide | Covers |
 |---|---|
 | [Configuration](./docs/configuration.md) | All settings, start at boot, container hardening, Popular services |
-| [Router setup](./docs/router-setup.md) | What changes on the router, undo, updates, ad blocking and encrypted DNS badges |
+| [Router setup](./docs/router-setup.md) | What changes on the router, encrypted and plain mode, undo, updates, ad blocking and encrypted DNS badges |
 | [Remote access](./docs/remote-access.md) | Phone access with Tailscale, adding a phone with a QR code, installing the app, notifications |
 | [Setup guide for AI agents](./docs/agent-setup.md) | Guided install and troubleshooting, with errors and fixes |
 | [AI agents](./docs/ai-agents.md) | Explain prompts, one-click launch, MCP |

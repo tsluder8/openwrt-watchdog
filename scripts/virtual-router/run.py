@@ -5,7 +5,8 @@
 
 Each OpenWrt version gets its own Watchdog with an empty database and random ports on
 127.0.0.1. Every log line has a number, so that each one must be stored exactly once or be
-listed as missing. Needs Podman 5 or newer. Does not touch a running Watchdog or a router.
+listed as missing. A second container per version boots OpenWrt fully and follows the README's
+quick start, with the real openwrt-shipper.sh. Needs Podman 5 or newer. Does not touch a running Watchdog or a router.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -30,7 +32,8 @@ from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BACKEND = HERE.parents[1] / "backend"
+ROOT = HERE.parents[1]
+BACKEND = ROOT / "backend"
 IMAGE = "docker.io/openwrt/rootfs"
 VERSIONS = {"24.10": "x86-64-openwrt-24.10", "25.12": "x86-64-v25.12.0"}
 HOSTNAME = "openwrt-watchdog.internal"
@@ -75,6 +78,7 @@ class Watchdog:
             "WATCHDOG_INGEST_HOST": "127.0.0.1",
             "WATCHDOG_INGEST_TLS_PORT": str(self.tls),
             "WATCHDOG_INGEST_TOKEN": TOKEN,
+            "WATCHDOG_ALLOWED_INGEST_IPS": "127.0.0.1",
             "WATCHDOG_SYSLOG_HOST": "127.0.0.1",
             "WATCHDOG_SYSLOG_PORT": str(self.udp),
             "WATCHDOG_ENABLE_WAN_PROBE": "0",
@@ -172,6 +176,14 @@ class Proxy:
 class Router:
     """An OpenWrt container with the real ubusd and logd."""
 
+    # The loop also collects ended processes, and ends if this script cannot.
+    COMMAND = (
+        "sh", "-c",
+        "mkdir -p /var/run/ubus /var/lock; ubusd &"
+        "i=0; while [ $i -lt 600 ]; do sleep 1; i=$((i + 1)); done",
+    )  # fmt: skip
+    HOSTS = ("--add-host", f"{HOSTNAME}:127.0.0.1")
+
     def __init__(self, tag: str, name: str, watchdog: Watchdog, proxy: Proxy) -> None:
         self.name = name
         self.upload = {
@@ -184,15 +196,14 @@ class Router:
         subprocess.run(
             ["podman", "run", "-d", "--rm", "--name", name,
              "--network", f"pasta:-T,{proxy.port},-U,{watchdog.udp}",
-             "--add-host", f"{HOSTNAME}:127.0.0.1",
-             f"{IMAGE}:{tag}", "sh", "-c",
-             # The loop also collects ended processes, and ends if this script cannot.
-             "mkdir -p /var/run/ubus /var/lock; ubusd &"
-             "i=0; while [ $i -lt 600 ]; do sleep 1; i=$((i + 1)); done"],
+             *self.HOSTS, f"{IMAGE}:{tag}", *self.COMMAND],
             check=True, capture_output=True, text=True,
         )  # fmt: skip
-        for source, target in ((HERE / "sender.sh", "/sender.sh"), (watchdog.cert, "/watchdog.crt")):
-            subprocess.run(["podman", "cp", str(source), f"{name}:{target}"], check=True)
+        self.copy(HERE / "sender.sh", "/sender.sh")
+        self.copy(watchdog.cert, "/watchdog.crt")
+
+    def copy(self, source: Path, target: str) -> None:
+        subprocess.run(["podman", "cp", str(source), f"{self.name}:{target}"], check=True)
 
     def sh(self, command: str, *, text: str = "", env: dict | None = None, ok: bool = True):
         options = [f"--env={k}={v}" for k, v in (env or {}).items()]
@@ -226,9 +237,19 @@ class Router:
         subprocess.run(["podman", "rm", "-f", "-t", "0", self.name], capture_output=True)
 
 
+class BootedRouter(Router):
+    """The same, but booted with OpenWrt's own init, so that its services are real too."""
+
+    COMMAND = ("/sbin/init",)
+    HOSTS = ()  # --setup must add the name
+
+
 class Test:
+    ROUTER = Router
+
     def __init__(self, version: str, folder: Path) -> None:
         self.version = version
+        self.name = version
         self.watchdog = Watchdog(folder)
         self.router: Router | None = None
         self.next = 1
@@ -237,7 +258,7 @@ class Test:
         self.numbered_by_us: list[bool] = []
 
     def log(self, message: str) -> None:
-        print(f"[{self.version}] {message}", flush=True)
+        print(f"[{self.name}] {message}", flush=True)
 
     def write(self, count: int) -> None:
         numbers = range(self.next, self.next + count)
@@ -405,18 +426,28 @@ class Test:
         self.router.sh("killall logread")
         return "100 lines sent both ways, stored once"
 
+    def scenarios(self) -> tuple:
+        return (
+            self.full_batch, self.lost_reply, self.killed_during_batch,
+            self.simultaneous, self.restart, self.outage,
+            self.reboot_with_wrong_clock, self.udp_and_batches,
+        )  # fmt: skip
+
+    def summary(self) -> str:
+        missing = self.verify()
+        return (
+            f"All {self.next - 1:,} lines accounted for: "
+            f"{self.watchdog.count():,} stored once, {missing:,} listed as missing"
+        )
+
     def execute(self) -> bool:
-        name = f"watchdog-virtual-router-{self.version}-{os.getpid()}"
+        name = f"watchdog-virtual-router-{self.name}-{os.getpid()}"
         passed = False
         try:
             self.watchdog.start()
             self.proxy = Proxy(self.watchdog.tls)
-            self.router = Router(VERSIONS[self.version], name, self.watchdog, self.proxy)
-            for scenario in (
-                self.full_batch, self.lost_reply, self.killed_during_batch,
-                self.simultaneous, self.restart, self.outage,
-                self.reboot_with_wrong_clock, self.udp_and_batches,
-            ):  # fmt: skip
+            self.router = self.ROUTER(VERSIONS[self.version], name, self.watchdog, self.proxy)
+            for scenario in self.scenarios():
                 label = scenario.__name__.replace("_", " ")
                 try:
                     detail = scenario()
@@ -425,11 +456,7 @@ class Test:
                     self.log(f"FAILED {label}")
                     raise
                 self.log(f"ok     {label}: {detail}")
-            missing = self.verify()
-            self.log(
-                f"All {self.next - 1:,} lines accounted for: "
-                f"{self.watchdog.count():,} stored once, {missing:,} listed as missing"
-            )
+            self.log(self.summary())
             passed = True
         except Exception:
             self.log(traceback.format_exc())
@@ -440,6 +467,91 @@ class Test:
                 subprocess.run(["podman", "rm", "-f", "-i", "-t", "0", name], capture_output=True)
             self.watchdog.stop()
         return passed
+
+
+class QuickStart(Test):
+    """Steps 2 and 3 of the README's quick start, taken from the README itself."""
+
+    ROUTER = BootedRouter
+
+    def __init__(self, version: str, folder: Path) -> None:
+        super().__init__(version, folder)
+        self.name = f"{version}-quick-start"
+
+    def scenarios(self) -> tuple:
+        return self.boot, self.copy_files, self.set_up, self.cron_jobs
+
+    def verify(self) -> int:
+        """Every line is stored once. The log also has other lines, so gaps are not compared."""
+        rows = self.watchdog.query("SELECT query_id FROM dns_queries")
+        check(sorted(int(n) for (n,) in rows) == list(range(1, self.next)), f"Stored: {rows}")
+        return 0
+
+    def summary(self) -> str:
+        return "The documented new install works, encrypted"
+
+    def write(self, count: int) -> None:
+        self.runs.append([])
+        super().write(count)
+
+    def boot(self) -> str:
+        # The last service that OpenWrt starts here, and the log.
+        ready = "pidof uhttpd && ubus list log && [ -f /etc/config/system ]"
+        wait_for(lambda: self.router.sh(ready, ok=False).returncode == 0, "OpenWrt to boot", 60)
+        check(not self.router.sh("pidof crond", ok=False).stdout, "cron already runs")
+        self.router.sh(": > /tmp/dhcp.leases")
+        return "OpenWrt's own init, no jobs for cron yet"
+
+    def copy_files(self) -> str:
+        guide = (ROOT / "README.md").read_text(encoding="utf-8")
+        guide = guide[guide.index("## Quick start") : guide.index("## What you get")]
+        copies = re.findall(r"^scp -O (\S+) root@192\.168\.1\.1:(\S+)$", guide, re.M)
+        check(len(copies) == 2, f"Expected two files to copy, not {copies}")
+        for source, target in copies:
+            in_data = source.startswith("data/")
+            folder = self.watchdog.folder if in_data else ROOT
+            self.router.copy(folder / source.removeprefix("data/"), target)
+        [self.commands] = [b for b in re.findall(r"```sh\n(.*?)```", guide, re.S) if "--setup" in b]
+        return " and ".join(target for _, target in copies)
+
+    def set_up(self) -> str:
+        self.write(5)
+        commands = self.commands
+        for old, new in (
+            ("=192.168.1.20\n", "=127.0.0.1\n"),
+            ("<token from data/.ingest_token>\n", f"{TOKEN}\n"),
+            ("=encrypted\n", f"=encrypted\nWATCHDOG_INGEST_TLS_PORT={self.proxy.port}\n"),
+        ):
+            check(commands.count(old) == 1, f"The README's commands do not have {old!r} once")
+            commands = commands.replace(old, new)
+        result = self.router.sh(commands)
+        output = result.stdout + result.stderr
+        check("now go to Watchdog encrypted" in output, output)
+        check("ERROR" not in output and "WARNING" not in output, output)
+        check(self.watchdog.count() == 5, "--setup did not send the log")
+        for table in ("router_snapshots", "log_sources"):
+            [(rows,)] = self.watchdog.query(f"SELECT COUNT(*) FROM {table}")
+            check(rows == 1, f"{rows} rows in {table}")
+        log_ip = self.router.sh("uci -q get system.@system[0].log_ip", ok=False).stdout
+        check(not log_ip, f"The log also goes to {log_ip} over UDP")
+        mode = self.router.sh("ls -l /root/.watchdog-env").stdout
+        check(mode.startswith("-rw------- "), f"Others can read the token: {mode}")
+        return "log, leases and status arrived"
+
+    def cron_jobs(self) -> str:
+        jobs = self.router.sh("cat /etc/crontabs/root").stdout.splitlines()
+        check(len(jobs) == 2, f"Expected two jobs: {jobs}")
+        check(self.router.sh("pidof crond").stdout, "cron does not run")
+        [logs] = [job for job in jobs if "--push-logs" in job]
+        [status] = [job for job in jobs if "--push-all" in job]
+        self.write(20)
+        # What cron would run at the next minute, without waiting for it.
+        self.router.sh(logs.split(maxsplit=5)[5])
+        wait_for(lambda: self.watchdog.count() == 25, "new lines")
+        self.write(20)
+        wait_for(lambda: self.watchdog.count() == 45, "lines from a later poll")
+        self.router.sh(status.split(maxsplit=5)[5])
+        return "both added and working, cron runs"
 
 
 def pull(tag: str) -> bool:
@@ -471,10 +583,12 @@ def main() -> int:
         for version in versions:
             if pull(VERSIONS[version]):
                 pulled.append(VERSIONS[version])
-            (folder / version).mkdir()
-            tests.append(Test(version, folder / version))
+            for kind in (Test, QuickStart):
+                data = folder / f"{version}-{kind.__name__}"
+                data.mkdir()
+                tests.append(kind(version, data))
         threads = [
-            threading.Thread(target=lambda t=t: results.update({t.version: t.execute()}))
+            threading.Thread(target=lambda t=t: results.update({t.name: t.execute()}))
             for t in tests
         ]
         for thread in threads:
@@ -489,7 +603,7 @@ def main() -> int:
         if not options.keep_images:
             for tag in pulled:
                 subprocess.run(["podman", "rmi", f"{IMAGE}:{tag}"], capture_output=True)
-    passed = len(results) == len(versions) and all(results.values())
+    passed = len(results) == len(tests) and all(results.values())
     if passed:
         shutil.rmtree(folder)
     else:
