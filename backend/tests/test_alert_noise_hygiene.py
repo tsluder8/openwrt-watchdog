@@ -446,7 +446,7 @@ def test_doh_canary_normal_severity_7d_rate_limit_and_toggle(tmp_path: Path) -> 
         # 1. First DoH canary fires at severity='normal'
         ingest_syslog_lines(
             db,
-            [_query_line(1, "192.168.1.31", "mask.icloud.com", qtype="HTTPS")],
+            [_query_line(1, "192.168.1.31", "mask.icloud.com", qtype="HTTPS"), _reply_line(1, "192.168.1.31", "mask.icloud.com", "192.0.2.1")],
             timestamp=t0.isoformat(),
         )
         alerts = db.list_alerts(status="all", client_mac="a4:83:e7:91:33:12")
@@ -458,7 +458,7 @@ def test_doh_canary_normal_severity_7d_rate_limit_and_toggle(tmp_path: Path) -> 
         # 2. Repeat 3 hours later while open rolls up into the same row
         ingest_syslog_lines(
             db,
-            [_query_line(2, "192.168.1.31", "mask-h2.icloud.com", qtype="HTTPS")],
+            [_query_line(2, "192.168.1.31", "mask-h2.icloud.com", qtype="HTTPS"), _reply_line(2, "192.168.1.31", "mask-h2.icloud.com", "192.0.2.1")],
             timestamp=(t0 + timedelta(hours=3)).isoformat(),
         )
         alerts = db.list_alerts(status="all", client_mac="a4:83:e7:91:33:12")
@@ -469,7 +469,7 @@ def test_doh_canary_normal_severity_7d_rate_limit_and_toggle(tmp_path: Path) -> 
         db.set_alert_status(alerts[0]["id"], "acknowledged")
         ingest_syslog_lines(
             db,
-            [_query_line(3, "192.168.1.31", "mask.icloud.com", qtype="HTTPS")],
+            [_query_line(3, "192.168.1.31", "mask.icloud.com", qtype="HTTPS"), _reply_line(3, "192.168.1.31", "mask.icloud.com", "192.0.2.1")],
             timestamp=(t0 + timedelta(days=3)).isoformat(),
         )
         assert len(db.list_alerts(status="all", client_mac="a4:83:e7:91:33:12")) == 1
@@ -478,7 +478,7 @@ def test_doh_canary_normal_severity_7d_rate_limit_and_toggle(tmp_path: Path) -> 
         # 4. Another client alerts independently during client A's 7d rate-limit window
         ingest_syslog_lines(
             db,
-            [_query_line(4, "192.168.1.20", "use-application-dns.net")],
+            [_query_line(4, "192.168.1.20", "use-application-dns.net"), _reply_line(4, "192.168.1.20", "use-application-dns.net", "192.0.2.1")],
             timestamp=(t0 + timedelta(days=3, minutes=5)).isoformat(),
         )
         laptop_alerts = db.list_alerts(status="open", client_mac="54:e1:ad:42:10:01")
@@ -488,7 +488,7 @@ def test_doh_canary_normal_severity_7d_rate_limit_and_toggle(tmp_path: Path) -> 
         # 5. Past 7 days (+7d 4h from t0, >7d after last_seen_at at t0+3h), client A can alert again
         ingest_syslog_lines(
             db,
-            [_query_line(5, "192.168.1.31", "mask.icloud.com", qtype="HTTPS")],
+            [_query_line(5, "192.168.1.31", "mask.icloud.com", qtype="HTTPS"), _reply_line(5, "192.168.1.31", "mask.icloud.com", "192.0.2.1")],
             timestamp=(t0 + timedelta(days=7, hours=4)).isoformat(),
         )
         assert len(db.list_alerts(status="all", client_mac="a4:83:e7:91:33:12")) == 2
@@ -497,7 +497,7 @@ def test_doh_canary_normal_severity_7d_rate_limit_and_toggle(tmp_path: Path) -> 
         db.update_settings({"doh_canary_alerts_enabled": False})
         ingest_syslog_lines(
             db,
-            [_query_line(6, "192.168.1.31", "dns.google")],
+            [_query_line(6, "192.168.1.31", "dns.google"), _reply_line(6, "192.168.1.31", "dns.google", "192.0.2.1")],
             timestamp=(t0 + timedelta(days=20)).isoformat(),
         )
         assert len(db.list_alerts(status="all", client_mac="a4:83:e7:91:33:12")) == 2

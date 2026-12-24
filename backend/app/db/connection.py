@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, ContextManager, Iterator
 
 from app.baselines import QuerySpikeBaselineStore
+from app.db.dns import PendingQueries
 from app.db.log_batches import RecentBatchLines
 from app.db.schema import SCHEMA_SQL
 
@@ -58,6 +59,7 @@ class ConnectionMixin:
         # Held while a batch of router log entries is stored: one at a time.
         self.log_batch_lock = threading.Lock()
         self.recent_batch_lines = RecentBatchLines()
+        self.pending_queries = PendingQueries()
         self._conn = sqlite3.connect(
             raw_path if self._is_memory_db else str(self.db_path),
             check_same_thread=False,
@@ -199,6 +201,7 @@ class ConnectionMixin:
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
+                self.pending_queries.clear()  # May hold rows that are gone now
                 raise
             finally:
                 self._transaction_thread = None
