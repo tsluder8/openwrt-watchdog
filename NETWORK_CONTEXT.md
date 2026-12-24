@@ -4,7 +4,7 @@
 
 ## 1. System Overview
 
-This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) and `hostapd` Wi-Fi events over UDP syslog (`:5514`), `/tmp/dhcp.leases` snapshots (`/api/ingest/leases`), passive router/Wi-Fi/WireGuard/ARP/IPv6 telemetry (`/api/ingest/telemetry`), and host-side TCP WAN latency probes into a local **SQLite** database (`./data/watchdog.db`, WAL mode) running inside a Podman container on the host ThinkPad. Because `./data/` is bind-mounted from the host, inspect the SQLite database directly in **read-only mode** (`sqlite3 -readonly data/watchdog.db`).
+This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) and `hostapd` Wi-Fi events over HTTPS (`:8443`), or over UDP syslog (`:5514`) in plain mode, `/tmp/dhcp.leases` snapshots (`/api/ingest/leases`), passive router/Wi-Fi/WireGuard/ARP/IPv6 telemetry (`/api/ingest/telemetry`), and host-side TCP WAN latency probes into a local **SQLite** database (`./data/watchdog.db`, WAL mode) running inside a Podman container on the host ThinkPad. Because `./data/` is bind-mounted from the host, inspect the SQLite database directly in **read-only mode** (`sqlite3 -readonly data/watchdog.db`).
 
 ### Repository Layout
 - `backend/app/db/` — Modular SQLite repository package assembling `WatchdogDB` (re-exporting `WatchdogDB`, `SCHEMA_SQL`, `DEFAULT_APP_SETTINGS`, and time helpers from `app.db` for backwards compatibility):
@@ -407,7 +407,7 @@ The dashboard's composite Network Health Score (`0–100`; `>= 85` Healthy, `60�
 
 ## 4. Offline Host Behavior & Data Gaps
 
-- **Fire-and-forget UDP logging (plain mode, the default):** OpenWrt `logread` streams `dnsmasq` and `hostapd` logs over UDP `:5514` (`log_proto='udp'`) and resumes automatically when the ThinkPad wakes or rejoins the LAN. Logs and telemetry during host downtime are dropped (not buffered/replayed). With `WATCHDOG_PLAIN_INGEST=0`, nothing arrives this way.
+- **Fire-and-forget UDP logging (plain mode):** OpenWrt `logread` streams `dnsmasq` and `hostapd` logs over UDP `:5514` (`log_proto='udp'`) and resumes automatically when the ThinkPad wakes or rejoins the LAN. Logs and telemetry during host downtime are dropped (not buffered/replayed). With `WATCHDOG_PLAIN_INGEST=0`, nothing arrives this way.
 - **Timeline & telemetry gap markers:** `/api/timeline` includes `collector_online` per bucket (true when any `dns_queries`, `router_snapshots`, or `wan_probes` row exists in that window), and `/api/router/status` exposes `telemetry_age_seconds` / `telemetry_stale` (`> 600s`) while omitting instantaneous `rx_bps`/`tx_bps` and interface error/drop deltas & per-minute rates (`rx_errors_delta`, `tx_errors_delta`, `rx_drops_delta`, `tx_drops_delta`, `errors_per_min`, `drops_per_min`) when consecutive snapshots are more than 10 minutes apart.
 - **WAN outage sleep/resume & restart handling:** `WanOutageTracker` reloads any open `wan_outages` row (`ended_at IS NULL`) across collector restarts, caps pre-sleep/pre-gap outages at their last observed failed sweep instead of stretching them across host sleep or long collector downtime, and honors a 15-second post-resume settle grace window after wall-clock jumps (`> 30s`).
 - **Syslog timestamps:** `ingest_syslog_lines()` parses RFC 5424/ISO-8601 timestamps with explicit timezone offsets into UTC; RFC 3164 timestamps are parsed only when `WATCHDOG_SYSLOG_TZ` is configured (otherwise collector UTC ingest time is used).

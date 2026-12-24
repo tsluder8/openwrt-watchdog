@@ -14,10 +14,10 @@ A few options (webhook, notification level, alert thresholds) can also be change
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `WATCHDOG_ALLOWED_INGEST_IPS` | Empty: any address | IPs or CIDRs allowed to send data to ports `8081`, `8443`, and `5514`. **Set this to your router's IP.** |
-| `WATCHDOG_PLAIN_INGEST` | `1` | `0` closes the [plain ports](#plain-ports) `8081` and `5514`. Remembered until you set it again. |
+| `WATCHDOG_ALLOWED_INGEST_IPS` | Empty: any address | IPs or CIDRs allowed to send data to ports `8443`, `8081`, and `5514`. **Always set this to your router's IP.** Without it, any device can send fake logs to port `5514`. |
+| `WATCHDOG_PLAIN_INGEST` | `1` | `0` closes the [plain ports](#plain-ports) `8081` and `5514`, which only a router in plain mode needs. Remembered until you set it again. |
 | `WATCHDOG_REQUIRE_INGEST_ALLOWLIST` | `0` | `1` rejects all router data while the allowlist is empty |
-| `WATCHDOG_INGEST_TOKEN` | Created in `data/.ingest_token` | Token the router must send to ports `8081` and `8443` |
+| `WATCHDOG_INGEST_TOKEN` | Created in `data/.ingest_token` | Token the router must send to ports `8443` and `8081` |
 | `WATCHDOG_SYSLOG_MAX_PER_SEC` | `250` | Log messages accepted per second from each address. `0` removes the limit. |
 | `WATCHDOG_HTTP_BIND` | `127.0.0.1` | Address the dashboard listens on. Anything but this computer always requires sign-in. |
 | `WATCHDOG_ADMIN_TOKEN` | Read from `data/.admin_token` | Requires [sign-in](./remote-access.md#sign-in). Without a token or that file, there is no sign-in on this computer, and one is created when other devices can reach the dashboard. Scripts can send it as `Authorization: Bearer` or `X-Watchdog-Token`. |
@@ -32,9 +32,9 @@ A few options (webhook, notification level, alert thresholds) can also be change
 | `WATCHDOG_DATA_DIR` | `./data` | Folder for the database, tokens, notification keys, and HTTPS key |
 | `WATCHDOG_RETENTION_DAYS` | `14` | Days to keep detailed history. Open alerts are kept, and daily WireGuard totals stay for at least 90 days. |
 | `WATCHDOG_HTTP_PORT` | `8080` | Dashboard port on the host |
-| `WATCHDOG_INGEST_PORT` | `8081` | Upload port on the host. Set the same value on the router. |
-| `WATCHDOG_INGEST_TLS_PORT` | `8443` | [Encrypted upload port](#encrypted-upload-port) on the host. `0` turns it off. Set the same value on the router if it uses encrypted mode. |
-| `WATCHDOG_SYSLOG_PORT` | `5514` | Log port on the host. Set the same value on the router. |
+| `WATCHDOG_INGEST_PORT` | `8081` | Plain upload port on the host. Set the same value on the router if it uses plain mode. |
+| `WATCHDOG_INGEST_TLS_PORT` | `8443` | [Encrypted upload port](#encrypted-upload-port) on the host, which new installs use. Set the same value on the router. `0` turns it off. |
+| `WATCHDOG_SYSLOG_PORT` | `5514` | Plain log port on the host. Set the same value on the router if it uses plain mode. |
 | `WATCHDOG_SYSLOG_TZ` | Empty | Router time zone, such as `America/Denver`, if log times are wrong. Not needed for logs with full ISO timestamps. |
 | `WATCHDOG_USE_SYSTEMD` | `auto` | Start through `systemd --user`, so the container keeps running after you close the terminal. `0` turns this off. |
 | `WATCHDOG_SYSTEMD_UNIT` | `openwrt-watchdog-container` | Name of that systemd unit |
@@ -96,11 +96,11 @@ The first command starts containers with a restart policy, which this one has. T
 - limits of 512 MB of memory and 128 processes
 - the data folder set to `0700`, and the token and key files to `0600`
 
-Ports `8081`, `8443`, and `5514` listen on all of the host's network interfaces. Never forward them from the internet. If the host has a firewall, allow them only from the router.
+Ports `8443`, `8081`, and `5514` listen on all of the host's network interfaces. Never forward them from the internet. If the host has a firewall, [allow only the router](./router-setup.md#open-the-firewall), and only the ports it uses. Also [keep other devices out](./router-setup.md#keep-other-devices-out), such as IoT devices.
 
 ## Plain ports
 
-Ports `8081` (leases and router status) and `5514` (logs) are not encrypted, and `5514` cannot check a token. If your router uses [encrypted mode](./router-setup.md#encrypted-mode), [close both](./router-setup.md#close-the-plain-ports) with `WATCHDOG_PLAIN_INGEST=0`. The start script then does not publish them, and Watchdog does not listen on them.
+Ports `8081` (leases and router status) and `5514` (logs) are not encrypted, and `5514` cannot check a token. Only a router in [plain mode](./router-setup.md#plain-mode) needs them. They are open by default, also on new installs, so that an update never cuts off such a router. If yours uses [encrypted mode](./router-setup.md#encrypted-mode), [close both](./router-setup.md#close-the-plain-ports) with `WATCHDOG_PLAIN_INGEST=0`. The start script then does not publish them, and Watchdog does not listen on them.
 
 - **It is remembered** in `data/.plain_ingest`, so a later start without the variable does not open them again. `WATCHDOG_PLAIN_INGEST=1` opens them and is remembered too. The start script prints which applies and why. Other values are refused.
 - **If that file is damaged**, the start script stops and changes nothing. Set the variable to `0` or `1` to replace the file. If you run the app without the script, the ports stay closed instead.
@@ -111,7 +111,7 @@ Ports `8081` (leases and router status) and `5514` (logs) are not encrypted, and
 
 ## Encrypted upload port
 
-Watchdog also accepts router uploads over HTTPS (TLS 1.2 or newer) on port `8443`, with the same token, IP allowlist, and limits as port `8081`. The router uses it only after you [switch it to encrypted mode](./router-setup.md#encrypted-mode). Until then, it keeps using ports `8081` and `5514`.
+Watchdog accepts everything the router sends over HTTPS (TLS 1.2 or newer) on port `8443`, with the same token, IP allowlist, and limits as port `8081`. The [quick start](../README.md#quick-start) sets up the router to use it. A router that was set up for [plain mode](./router-setup.md#plain-mode) keeps using ports `8081` and `5514` until you [switch it](./router-setup.md#switch-to-encrypted).
 
 On first start, Watchdog creates two files in the data folder:
 
@@ -122,7 +122,7 @@ On first start, Watchdog creates two files in the data folder:
 
 Watchdog never replaces these files. If only the certificate is lost, the next start creates the same one again. To get a new key and certificate, delete both files and restart Watchdog. Routers that trust the old certificate then [need the new one](./router-setup.md#replace-the-certificate).
 
-**If the port is already in use**, the start script prints a warning and starts Watchdog without it. It does the same if `WATCHDOG_CORS_ORIGINS` contains that port, because Tailscale Serve or your proxy then needs it. If you closed the [plain ports](#plain-ports), it stops with an error instead. Choose another port with `WATCHDOG_INGEST_TLS_PORT`.
+**If the port is already in use**, the start script prints a warning and starts Watchdog without it. It does the same if `WATCHDOG_CORS_ORIGINS` contains that port, because Tailscale Serve or your proxy then needs it. If you closed the [plain ports](#plain-ports), it stops with an error instead. Choose another port with `WATCHDOG_INGEST_TLS_PORT`, and set it on the router too. On a new install, the two files above do not exist until this port works.
 
 **If something is wrong with the files**, only this port stays off. `ingest_tls_status` in `/api/health` is then `error` instead of `on` or `off`, and `podman logs openwrt-watchdog` says what to do.
 

@@ -320,6 +320,7 @@ def test_setup_tests_first_and_then_replaces_udp(router: Router) -> None:
     assert str(router.certificate) in listed and str(router.script) in listed
     assert "replace the ingest token" in res.stdout
     assert "Add the cron job" not in res.stdout  # --push-all is already there
+    assert "plain mode:" not in res.stdout and "WATCHDOG_INGEST_SCHEME" not in res.stdout
     assert {c["action"] for c in router.calls("cron")} == {"enable", "restart"}
 
     posts = router.calls("post")
@@ -581,6 +582,65 @@ def test_setup_stops_runs_with_old_settings(router: Router, mode: str) -> None:
             process.kill()
         for reaper in reapers:
             reaper.join()
+
+
+# --- New installs, and routers that were set up before encrypted mode was the default ---
+
+
+def _quick_start_commands() -> str:
+    guide = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    guide = guide[guide.index("## Quick start") : guide.index("## What you get")]
+    (commands,) = [
+        block for block in re.findall(r"```sh\n(.*?)```", guide, re.S) if "--setup" in block
+    ]
+    return commands
+
+
+def test_quick_start_leads_to_encrypted_mode(router: Router) -> None:
+    """Runs the README's own commands. scripts/virtual-router does so on real OpenWrt."""
+    router.crontab.unlink()
+    (router.root / "root/.watchdog-env").unlink()
+    router.save("log", {"first": 0, "count": 3, "limit": 4000})
+    commands = _quick_start_commands().replace("<token from data/.ingest_token>", TOKEN)
+    # Every path, so that nothing here can reach this computer's own files.
+    commands = re.sub(r"/(etc|root)/", lambda m: f"{router.root}{m.group(0)}", commands)
+    res = subprocess.run(
+        ["sh", "-e", "-c", commands],
+        env={"PATH": f"{router.bin}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert (router.root / "root/.watchdog-env").stat().st_mode & 0o777 == 0o600
+    assert router.crontab.read_text() == (
+        f"* * * * * sh {router.script} --push-logs >/dev/null 2>&1 &\n"
+        f"*/2 * * * * sh {router.script} --push-all >/dev/null 2>&1\n"
+    )
+    assert not {k for k in router.load("uci") if "log_ip" in k}
+    assert router.stored() == [0, 1, 2]
+
+    router.ok("--push-all")
+    assert all(p["url"].startswith(f"https://{NAME}:8443/") for p in router.calls("post"))
+
+
+@pytest.mark.parametrize("command", ["--setup", "--push-all"])
+def test_existing_router_is_not_switched_by_a_new_script(router: Router, command: str) -> None:
+    """Even with the certificate already copied, only the user changes the mode."""
+    assert router.certificate.exists()
+    router.settings(mode=None)
+    router.save("uci", PLAIN_LOG | {"dhcp.@dnsmasq[0].logqueries": "1"})
+    settings = (router.root / "root/.watchdog-env").read_bytes()
+    before = router.hosts.read_bytes(), router.crontab.read_bytes()
+    res = router.ok(command)
+    assert router.load("uci").items() >= PLAIN_LOG.items()
+    assert (router.hosts.read_bytes(), router.crontab.read_bytes()) == before
+    assert (router.root / "root/.watchdog-env").read_bytes() == settings
+    posts = router.calls("post")
+    assert posts and all(p["url"].startswith(f"http://{HOST}:8081/") for p in posts)
+    if command == "--setup":
+        assert "This router uses plain mode" in res.stdout
+        assert "WATCHDOG_INGEST_MODE=plain" in res.stdout
 
 
 # --- Without encrypted mode ---

@@ -4,9 +4,23 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+New installs now send everything from the router encrypted. Existing setups are not switched.
+
+**If you already run Watchdog**
+
+- Nothing changes for your router. It keeps the mode it uses now, also if you copy the new script to it or run `--setup` again. You do not need to copy the script again.
+- If it still uses plain mode, its logs and token cross your network unencrypted. To change that, follow [Switch to encrypted](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#switch-to-encrypted).
+
 **New**
 
 - **Add a device:** sign in a phone without the admin token. In a signed-in browser, open **Settings → Add a device**, scan the QR code with the phone, and confirm. For an app on the home screen, or if you cannot scan, choose **Use a code** on the sign-in page and type the short code. A code works once, for 5 minutes. Needs [sign-in](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/remote-access.md#sign-in) and an address the phone can open. See [Add a phone or another device](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/remote-access.md#add-a-phone-or-another-device).
+
+**Changed**
+
+- **New installs are encrypted:** the [quick start](https://github.com/tsluder8/openwrt-watchdog#quick-start) now sets up encrypted mode, so the router sends its logs, leases, and status over HTTPS. It needs only port `8443`. OpenWrt 23.05 also needs `curl`. [Plain mode](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#plain-mode) is still available.
+- Ports `8081` and `5514` stay open until you [close them](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#close-the-plain-ports), also on new installs.
+- The start script now shows the warning about a missing `WATCHDOG_ALLOWED_INGEST_IPS` at the end, where it is easier to see.
+- The router guide explains how to [keep other devices out](https://github.com/tsluder8/openwrt-watchdog/blob/main/docs/router-setup.md#keep-other-devices-out), such as IoT devices.
 
 ## 0.6.0 - 2026-12-23
 

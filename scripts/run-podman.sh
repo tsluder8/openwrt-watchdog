@@ -25,7 +25,8 @@ if [[ ! "$INGEST_TLS_PORT" =~ ^(0|[1-9][0-9]{0,4})$ ]] || (( INGEST_TLS_PORT > 6
   exit 1
 fi
 
-# 1 = also accept unencrypted uploads and logs (the default), 0 = close both plain ports.
+# 1 = also accept unencrypted uploads and logs, 0 = close both plain ports. Open is the default,
+# although new installs do not need them: closing them would cut off a router in plain mode.
 # Unlike other settings, this one is remembered: forgetting it would reopen the ports.
 PLAIN_INGEST="${WATCHDOG_PLAIN_INGEST:-}"
 if [[ -n "$PLAIN_INGEST" ]]; then
@@ -206,15 +207,6 @@ if [[ -z "$ADMIN_TOKEN" ]]; then
   fi
 fi
 
-if [[ -z "${WATCHDOG_ALLOWED_INGEST_IPS:-}" ]]; then
-  if [[ "$PLAIN_INGEST" == "1" ]]; then
-    echo "WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set; HTTP ingest (:${INGEST_PORT}), HTTPS ingest (:${INGEST_TLS_PORT}, 0 = off) and UDP syslog (:${SYSLOG_PORT}) will accept traffic from any LAN IP." >&2
-  else
-    echo "WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set; HTTPS ingest (:${INGEST_TLS_PORT}) will accept traffic from any LAN IP." >&2
-  fi
-  echo "         Set WATCHDOG_ALLOWED_INGEST_IPS=\"192.168.1.1\" (your OpenWrt router IP) and optionally WATCHDOG_REQUIRE_INGEST_ALLOWLIST=1." >&2
-fi
-
 mkdir -p "$DATA_DIR"
 chmod 700 "$DATA_DIR"
 for dbfile in "$DATA_DIR"/watchdog.db "$DATA_DIR"/watchdog.db-shm "$DATA_DIR"/watchdog.db-wal; do
@@ -353,25 +345,26 @@ fi
 if [[ "${WATCHDOG_ENABLE_MCP:-0}" == "1" && -n "${WATCHDOG_MCP_TOKEN:-}" ]]; then
   echo "==> Read-only MCP endpoint:              http://${HTTP_BIND}:${HTTP_PORT}/mcp (bearer token required)"
 fi
-if [[ "$PLAIN_INGEST" == "1" ]]; then
-  echo "==> Plain ports: OPEN ($PLAIN_INGEST_SOURCE)"
-  echo "    For routers in plain mode: http://<HOST_LAN_IP>:${INGEST_PORT}, and UDP ${SYSLOG_PORT} for logs"
-else
-  echo "==> Plain ports: CLOSED ($PLAIN_INGEST_SOURCE)"
-  echo "    A router in plain mode cannot send anything. WATCHDOG_PLAIN_INGEST=1 opens them again."
-fi
 if [[ -n "$TLS_PROBLEM" ]]; then
   echo "WARNING: Encrypted uploads are off, because port ${INGEST_TLS_PORT} cannot be used: ${TLS_PROBLEM}." >&2
   if [[ "$PLAIN_INGEST" == "0" ]]; then
     echo "         NO ROUTER CAN SEND DATA NOW, because the plain ports are closed too. The dashboard still works." >&2
     echo "         Set WATCHDOG_INGEST_TLS_PORT to a free port, or WATCHDOG_PLAIN_INGEST=1, and run this again." >&2
   else
-    echo "         A router in encrypted mode cannot send data. Everything else works as before." >&2
-    echo "         Set WATCHDOG_INGEST_TLS_PORT to a free port, or to 0 to hide this." >&2
+    echo "         A router in encrypted mode cannot send data, and a new install has no certificate to copy." >&2
+    echo "         Set WATCHDOG_INGEST_TLS_PORT to a free port, here and in /root/.watchdog-env on the router." >&2
+    echo "         If your router uses plain mode, it works as before, and 0 hides this." >&2
   fi
 elif [[ "$INGEST_TLS_PORT" != "0" ]]; then
-  echo "==> Encrypted port: https://<HOST_LAN_IP>:${INGEST_TLS_PORT}, for routers in encrypted mode"
+  echo "==> Encrypted port: https://<HOST_LAN_IP>:${INGEST_TLS_PORT}"
   echo "    Certificate for the router: $DATA_DIR/ingest-tls.crt"
+fi
+if [[ "$PLAIN_INGEST" == "1" ]]; then
+  echo "==> Plain ports: OPEN ($PLAIN_INGEST_SOURCE)"
+  echo "    Only needed for routers in plain mode: http://<HOST_LAN_IP>:${INGEST_PORT}, and UDP ${SYSLOG_PORT} for logs"
+else
+  echo "==> Plain ports: CLOSED ($PLAIN_INGEST_SOURCE)"
+  echo "    A router in plain mode cannot send anything. WATCHDOG_PLAIN_INGEST=1 opens them again."
 fi
 echo "==> Ingest token stored at (0600):       $TOKEN_FILE"
 echo "==> Host SQLite DB (read-only for agents): $DATA_DIR/watchdog.db"
@@ -396,4 +389,20 @@ EOF
   fi
 elif [[ -n "$ADMIN_TOKEN" ]]; then
   echo "==> Sign-in required; admin token from:  $ADMIN_TOKEN_SOURCE"
+fi
+
+# Last, because the build output above would push it out of sight.
+if [[ -z "${WATCHDOG_ALLOWED_INGEST_IPS:-}" ]]; then
+  if [[ "$PLAIN_INGEST" == "1" ]]; then
+    OPEN_PORTS="HTTP ingest (:${INGEST_PORT}), HTTPS ingest (:${INGEST_TLS_PORT}, 0 = off) and UDP syslog (:${SYSLOG_PORT})"
+  else
+    OPEN_PORTS="HTTPS ingest (:${INGEST_TLS_PORT})"
+  fi
+  cat >&2 <<EOF
+
+WARNING: WATCHDOG_ALLOWED_INGEST_IPS is not set.
+         ${OPEN_PORTS} will accept traffic from any LAN IP.
+         Run this again with WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" (your OpenWrt router's IP)
+         and your other settings. Optionally add WATCHDOG_REQUIRE_INGEST_ALLOWLIST=1.
+EOF
 fi
