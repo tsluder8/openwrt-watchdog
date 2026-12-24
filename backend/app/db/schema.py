@@ -55,6 +55,10 @@ def _parse_iso_dt(value: str | None) -> datetime | None:
     return dt
 
 
+# These alerts stay open until acknowledged or resolved. Their rows are kept, because they
+# record which release was already announced, so that it is not announced again.
+OPENWRT_UPDATE_RULE_ID = "openwrt_update"
+
 WIREGUARD_RAW_RETENTION_DAYS = 7
 WIREGUARD_DAILY_RETENTION_DAYS = 90
 DEFAULT_ALERT_ROLLUP_WINDOW_HOURS = 24

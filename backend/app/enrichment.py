@@ -625,12 +625,7 @@ def _parse_stable_semver(version: str | None) -> tuple[int, int, int] | None:
     return (major, int(m.group("minor")), int(m.group("patch")))
 
 
-def parse_openwrt_series(version: str | None) -> str | None:
-    """Extract the OpenWrt ``major.minor`` release series from ``openwrt_version``.
-
-    Returns ``None`` for missing values, ``SNAPSHOT`` builds, release candidates
-    (``-rcN``), or unrecognized version strings.
-    """
+def _match_openwrt_stable(version: str | None) -> re.Match[str] | None:
     raw = (version or "").strip()
     if not raw:
         return None
@@ -642,10 +637,27 @@ def parse_openwrt_series(version: str | None) -> str | None:
     suffix = m.group("suffix") or ""
     if suffix and _OPENWRT_PRERELEASE_SUFFIX_RE.search(suffix):
         return None
-    major = int(m.group("major"))
-    if major < 10:
+    if int(m.group("major")) < 10:
         return None
-    return f"{m.group('major')}.{m.group('minor')}"
+    return m
+
+
+def parse_openwrt_series(version: str | None) -> str | None:
+    """Extract the OpenWrt ``major.minor`` release series from ``openwrt_version``.
+
+    Returns ``None`` for missing values, ``SNAPSHOT`` builds, release candidates
+    (``-rcN``), or unrecognized version strings.
+    """
+    m = _match_openwrt_stable(version)
+    return f"{m.group('major')}.{m.group('minor')}" if m else None
+
+
+def parse_openwrt_point_release(version: str | None) -> str | None:
+    """Like ``parse_openwrt_series``, but the full ``major.minor.patch`` version."""
+    m = _match_openwrt_stable(version)
+    if not m or m.group("patch") is None:
+        return None
+    return f"{m.group('major')}.{m.group('minor')}.{int(m.group('patch'))}"
 
 
 def parse_openwrt_versions_json(raw_text: str) -> OpenWrtReleaseCatalog | None:
@@ -764,8 +776,11 @@ def classify_openwrt_release(
     """Classify a router's OpenWrt release series as ``supported``, ``eol``, or ``unknown``.
 
     Never reports ``unknown``, disabled, or offline states as ``supported``.
+    ``update_version`` is the newest release of the router's own series, if that is
+    supported and newer than the installed one.
     """
     series = parse_openwrt_series(openwrt_version)
+    installed = parse_openwrt_point_release(openwrt_version)
 
     if not enabled:
         return {
@@ -778,6 +793,8 @@ def classify_openwrt_release(
             "series": series,
             "latest_stable": None,
             "supported_series": [],
+            "installed_version": installed,
+            "update_version": None,
             "enabled": False,
             "checked_at": None,
             "source": "disabled",
@@ -794,6 +811,8 @@ def classify_openwrt_release(
             "series": None,
             "latest_stable": catalog.latest_stable if catalog else None,
             "supported_series": list(catalog.supported_series) if catalog else [],
+            "installed_version": installed,
+            "update_version": None,
             "enabled": True,
             "checked_at": checked_at,
             "source": "unparsed",
@@ -811,6 +830,8 @@ def classify_openwrt_release(
             "series": series,
             "latest_stable": None,
             "supported_series": [],
+            "installed_version": installed,
+            "update_version": None,
             "enabled": True,
             "checked_at": checked_at,
             "source": "error",
@@ -832,13 +853,28 @@ def classify_openwrt_release(
                 parts.append(f"current stable: {latest_stable}")
             detail = f" ({'; '.join(parts)})" if parts else ""
             hint = f"OpenWrt {series} is a supported release series{detail}."
+        # The version list can name a release before OpenWrt makes it the stable one.
+        newest = (
+            latest_stable
+            if parse_openwrt_series(latest_stable) == series
+            else latest_in_series
+        )
+        newest_key = _parse_stable_semver(newest)
+        installed_key = _parse_stable_semver(installed)
+        update = (
+            newest if newest_key and installed_key and newest_key > installed_key else None
+        )
+        if update:
+            hint = f"OpenWrt {update} is available. This router runs {installed}."
         return {
             "status": "supported",
-            "label": "Supported",
+            "label": "Update available" if update else "Supported",
             "hint": hint,
             "series": series,
             "latest_stable": latest_stable,
             "supported_series": supported_list,
+            "installed_version": installed,
+            "update_version": update,
             "enabled": True,
             "checked_at": checked_at,
             "source": "upstream",
@@ -858,6 +894,8 @@ def classify_openwrt_release(
             "series": series,
             "latest_stable": latest_stable,
             "supported_series": supported_list,
+            "installed_version": installed,
+            "update_version": None,
             "enabled": True,
             "checked_at": checked_at,
             "source": "upstream",
@@ -874,6 +912,8 @@ def classify_openwrt_release(
         "series": series,
         "latest_stable": latest_stable,
         "supported_series": supported_list,
+        "installed_version": installed,
+        "update_version": None,
         "enabled": True,
         "checked_at": checked_at,
         "source": "upstream",

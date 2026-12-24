@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.db.schema import (
+    OPENWRT_UPDATE_RULE_ID,
     DEFAULT_APP_SETTINGS,
     WIREGUARD_DAILY_RETENTION_DAYS,
     WIREGUARD_RAW_RETENTION_DAYS,
@@ -39,7 +40,7 @@ class MaintenanceMixin:
     ) -> int:
         """Auto-acknowledge open ``normal`` and ``worth_a_look`` alerts older than ``max_age_hours``.
 
-        Leaves ``suspicious`` alerts open for explicit review. ``max_age_hours <= 0`` disables expiry.
+        Leaves ``suspicious`` and ``openwrt_update`` alerts open for explicit review. ``max_age_hours <= 0`` disables expiry.
         """
         if max_age_hours is None:
             cfg = self.get_settings()
@@ -73,8 +74,9 @@ class MaintenanceMixin:
                 WHERE status = 'open'
                   AND severity IN ('normal', 'worth_a_look')
                   AND last_seen_at < ?
+                  AND rule_id != ?
                 """,
-                (cutoff,),
+                (cutoff, OPENWRT_UPDATE_RULE_ID),
             )
             expired = cur.rowcount
         if expired > 0:
@@ -114,8 +116,11 @@ class MaintenanceMixin:
                 "DELETE FROM device_events WHERE created_at < ?", (cutoff,)
             ).rowcount
             extra_deleted += self._conn.execute(
-                "DELETE FROM alerts WHERE status = 'acknowledged' AND last_seen_at < ?",
-                (cutoff,),
+                """
+                DELETE FROM alerts
+                WHERE status = 'acknowledged' AND last_seen_at < ? AND rule_id != ?
+                """,
+                (cutoff, OPENWRT_UPDATE_RULE_ID),
             ).rowcount
             extra_deleted += self._conn.execute(
                 "DELETE FROM mute_rules WHERE expires_at IS NOT NULL AND expires_at < ?",

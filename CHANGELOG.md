@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**New**
+
+- **OpenWrt update reminder:** with `WATCHDOG_ENABLE_RELEASE_CHECK=1`, the router card shows **Update available** when a newer release of your OpenWrt series is out, and you get one alert per release. The alert closes by itself after you upgrade the router. Before, the card only said whether the series was still supported. To also get it as a push notification, set **Web Push Alert Level** in Settings to **Follow notification levels**. The default only sends urgent alerts.
+
 ## 0.7.0 - 2026-12-23
 
 New installs now send everything from the router encrypted. Existing setups are not switched. You can also sign in a phone with a QR code, and lookups that your router blocks cause fewer false alerts.

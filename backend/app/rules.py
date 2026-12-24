@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.baselines import compute_spike_threshold, compute_z_score
 from app.db import DEFAULT_ALERT_ROLLUP_WINDOW_HOURS, WatchdogDB, utc_now_iso
+from app.db.schema import OPENWRT_UPDATE_RULE_ID
 from app.domain_heuristics import (
     assess_suspicious_domain,
     is_benign_infra_domain,
@@ -87,6 +88,7 @@ RULE_CATEGORIES: dict[str, str] = {
     "wan_down": "router",
     "router_high_temp": "router",
     "router_high_memory": "router",
+    OPENWRT_UPDATE_RULE_ID: "router",
     "wifi_auth_failure_burst": "wifi",
     "weak_wifi_signal": "wifi",
 }
@@ -1260,6 +1262,67 @@ def evaluate_router_health(
     for alert in created_alerts:
         _emit_alert_sse(sse_hub, alert, read_cache=read_cache)
     return created_alerts
+
+
+def evaluate_openwrt_update(
+    db: WatchdogDB,
+    release_status: dict[str, Any],
+    *,
+    router_name: str = "",
+    webhook_url: str = "",
+    webhook_format: str = "generic",
+    sse_hub: SSEHub | None = None,
+    read_cache: SingleFlightTTLCache | None = None,
+) -> dict[str, Any] | None:
+    """Alert once per OpenWrt release, and close the alert when the router is up to date.
+
+    Returns the alert if a new one was created.
+    """
+    if release_status.get("source") != "upstream":
+        return None  # Off, offline, or not a stable release: nothing is known.
+
+    update = release_status.get("update_version")
+    if update:
+        if db.is_muted(rule_id=OPENWRT_UPDATE_RULE_ID):
+            return None
+        last = db.get_latest_alert_for_rule(
+            rule_id=OPENWRT_UPDATE_RULE_ID, client_ip="router"
+        )
+        if last and last["evidence"].get("update_version") == update:
+            return None
+
+    # The router was upgraded, or an even newer release replaces the one in the open alert.
+    closed = db.ack_all_alerts(rule_id=OPENWRT_UPDATE_RULE_ID)
+    if not update:
+        if closed:
+            _emit_alert_sse(
+                sse_hub, {"rule_id": OPENWRT_UPDATE_RULE_ID}, read_cache=read_cache
+            )
+        return None
+
+    installed = release_status.get("installed_version")
+    name = router_name or "OpenWrt"
+    settings = _load_rule_settings(db)
+    eff_url, eff_fmt = _resolve_webhook(settings, webhook_url, webhook_format)
+    alert, _ = db.create_or_rollup_alert(
+        severity="worth_a_look",
+        rule_id=OPENWRT_UPDATE_RULE_ID,
+        title=f"OpenWrt {update} is available ({name})",
+        summary=(
+            f"{name} runs OpenWrt {installed}, and {update} is out. Updates often fix "
+            "security problems. Read the release notes and back up the router first."
+        ),
+        client_mac=None,
+        client_ip="router",
+        evidence={
+            "router_name": name,
+            "installed_version": installed,
+            "update_version": update,
+        },
+    )
+    _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
+    _emit_alert_sse(sse_hub, alert, read_cache=read_cache)
+    return alert
 
 
 def evaluate_weak_wifi_signals(

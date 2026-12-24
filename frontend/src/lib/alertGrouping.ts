@@ -28,6 +28,7 @@ export const RULE_LABELS: Readonly<Record<string, string>> = Object.freeze({
   eth_port_degraded: "Ethernet Port Degraded",
   router_high_temp: "Router High Temp",
   router_high_memory: "Router High Memory",
+  openwrt_update: "OpenWrt Update",
   suspicious_domain: "Suspicious Domain",
   dns_tunneling: "DNS Tunneling",
   doh_canary: "DoH Canary",

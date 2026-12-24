@@ -377,6 +377,9 @@ export interface RouterReleaseStatus {
   series: string | null;
   latest_stable: string | null;
   supported_series: string[];
+  installed_version?: string | null;
+  /** A newer release of the same series, or `null` if there is none. */
+  update_version?: string | null;
   enabled: boolean;
   checked_at: string | null;
   source: "upstream" | "disabled" | "unparsed" | "error";

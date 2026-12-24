@@ -50,7 +50,7 @@ A few options (webhook, notification level, alert thresholds) can also be change
 | `WATCHDOG_WEBHOOK_URL` | Empty | Send alerts to this `http://` or `https://` address |
 | `WATCHDOG_WEBHOOK_FORMAT` | `generic` | `generic` (JSON), `ntfy`, `discord`, or `slack` |
 | `WATCHDOG_ALLOW_PRIVATE_WEBHOOKS` | `0` | `1` allows webhooks on your LAN or tailnet, such as your own ntfy server. Loopback, link-local, and cloud metadata addresses stay blocked. |
-| `WATCHDOG_ENABLE_RELEASE_CHECK` | `0` | `1` checks `downloads.openwrt.org` for new OpenWrt releases, at most once a day |
+| `WATCHDOG_ENABLE_RELEASE_CHECK` | `0` | `1` checks `downloads.openwrt.org` for new OpenWrt releases, at most once a day. The router card then shows **Update available**, and you get one alert per release |
 | `WATCHDOG_ENABLE_SERVICE_CHECKS` | `0` | `1` turns on [Popular services](#popular-services) |
 | `WATCHDOG_SERVICE_CHECKS` | Netflix, YouTube, Facebook, Instagram | Up to 8 `Name=hostname` pairs, separated by commas. Invalid entries are skipped with a warning in the log. |
 | `WATCHDOG_SERVICE_CHECK_INTERVAL_SECONDS` | `300` | Seconds between checks, at least `60` |

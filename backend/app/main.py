@@ -52,6 +52,7 @@ from app.rules import (
     VALID_NOTIFY_CATEGORIES,
     VALID_NOTIFY_LEVELS,
     VALID_WEBHOOK_FORMATS,
+    evaluate_openwrt_update,
     process_wan_probe_sweep,
     send_test_webhook,
 )
@@ -100,6 +101,9 @@ from app.tls import IngestTLSServer
 from app.version import __version__
 
 logger = logging.getLogger(__name__)
+
+# Only how often to compare versions. The release list itself is cached for a day.
+RELEASE_CHECK_INTERVAL_SECONDS = 300
 
 MAX_TELEMETRY_PAYLOAD_BYTES = 1_048_576
 # Leases may hold 512,000 characters, which JSON escaping can grow to about 3 MB.
@@ -676,6 +680,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         syslog_worker_task: asyncio.Task[None] | None = None
         wan_probe_task: asyncio.Task[None] | None = None
         service_check_task: asyncio.Task[None] | None = None
+        release_check_task: asyncio.Task[None] | None = None
         ingest_server: uvicorn.Server | None = None
         ingest_task: asyncio.Task[None] | None = None
 
@@ -896,6 +901,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ", ".join(host for _, host in db.active_service_checks),
             )
 
+        if cfg.enable_release_check:
+
+            def _check_release() -> None:
+                latest = db.get_recent_router_snapshots(limit=1)
+                if not latest:
+                    return
+                evaluate_openwrt_update(
+                    db,
+                    _app.state.release_checker.check(latest[0].get("openwrt_version")),
+                    router_name=str(latest[0].get("router_name") or ""),
+                    webhook_url=cfg.webhook_url,
+                    webhook_format=cfg.webhook_format,
+                    sse_hub=_app.state.sse_hub,
+                    read_cache=_app.state.read_cache,
+                )
+
+            async def _release_check_loop() -> None:
+                while True:
+                    try:
+                        await asyncio.to_thread(_check_release)
+                    except Exception:
+                        logger.exception("OpenWrt release check failed")
+                    await asyncio.sleep(RELEASE_CHECK_INTERVAL_SECONDS)
+
+            release_check_task = asyncio.create_task(_release_check_loop())
+
         def _ingest_app(port: str) -> FastAPI:
             return create_ingest_app(
                 db,
@@ -949,6 +980,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             service_check_task.cancel()
             try:
                 await service_check_task
+            except asyncio.CancelledError:
+                pass
+        if release_check_task is not None:
+            release_check_task.cancel()
+            try:
+                await release_check_task
             except asyncio.CancelledError:
                 pass
         if ingest_server is not None:
