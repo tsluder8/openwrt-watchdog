@@ -177,10 +177,13 @@ def run_simulation(db: WatchdogDB) -> dict[str, Any]:
     lines.append(
         f"<30>Dec 21 19:45:01 OpenWrt dnsmasq[1234]: {qid} 192.168.1.31/52110 query[HTTPS] mask.icloud.com from 192.168.1.31"
     )
+    lines.append(
+        f"<30>Dec 21 19:45:01 OpenWrt dnsmasq[1234]: {qid} 192.168.1.31/52110 forwarded mask.icloud.com to 1.1.1.1"
+    )
 
     # 3. Smart TV newly-seen telemetry domain burst + blocked ad tracker
     suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=4))
-    for idx in range(12):
+    for idx in range(18):  # 12 are not blocked, which is enough for new_domain_burst
         qid += 1
         dom = f"telemetry-{suffix}.smarttv-metrics-{idx}.net"
         lines.append(
