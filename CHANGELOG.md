@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-24
+
+Watchdog can now tell you when an OpenWrt update is available, and "query spike" alerts are less noisy. You do not need to copy the router script again.
+
 **New**
 
 - **OpenWrt update reminder:** with `WATCHDOG_ENABLE_RELEASE_CHECK=1`, the router card shows **Update available** when a newer release of your OpenWrt series is out, and you get one alert per release. The alert closes by itself after you upgrade the router. Before, the card only said whether the series was still supported. To also get it as a push notification, set **Web Push Alert Level** in Settings to **Follow notification levels**. The default only sends urgent alerts.
