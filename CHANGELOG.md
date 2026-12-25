@@ -6,6 +6,8 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 **Changed**
 
+- The dashboard loads faster, especially over a slow connection. Its files and larger responses are now compressed (the main script is about 105 KB instead of 355 KB), and browsers keep unchanged files instead of checking them on every visit. Sign-in, pairing, and settings responses are never compressed.
+- The API description pages (`/docs`, `/redoc`, and `/openapi.json`) are turned off. They listed every endpoint without asking for sign-in.
 - The container image is about 49 MB smaller (174 MB instead of 223 MB). Nothing changes in how Watchdog works.
 
 ## 0.8.0 - 2026-12-24
