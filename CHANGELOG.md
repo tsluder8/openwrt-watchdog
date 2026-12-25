@@ -7,6 +7,7 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 **Changed**
 
 - The overview, analytics, and time-filtered DNS log load faster on databases with a long history, because they no longer read all stored DNS queries to show recent ones.
+- The 24-hour and 7-day analytics and timeline load much faster, and stay fast as the history grows. Watchdog now counts each finished hour of DNS history once, with the same exact results. After you update, it counts the existing history in the background, which can take a few minutes. This adds a few MB per day of history to the database.
 - The dashboard loads faster, especially over a slow connection. Its files and larger responses are now compressed (the main script is about 105 KB instead of 355 KB), and browsers keep unchanged files instead of checking them on every visit. Sign-in, pairing, and settings responses are never compressed.
 - The API description pages (`/docs`, `/redoc`, and `/openapi.json`) are turned off. They listed every endpoint without asking for sign-in.
 - The database needs about 25% less space. Watchdog now keeps the original text of DNS log lines for about 24 hours; all other details stay for the full retention period. You can still find older entries by domain, client IP, upstream, or reply. After you update, one index is rebuilt in the background, and new log lines may wait a few seconds. An existing large database stops growing but does not shrink by itself; `NETWORK_CONTEXT.md` explains how to compact it once.
