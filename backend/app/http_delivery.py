@@ -58,10 +58,10 @@ def _may_compress(scope: Scope) -> bool:
 
 
 def _accepts_gzip(scope: Scope) -> bool:
-    for item in Headers(scope=scope).get("accept-encoding", "").split(","):
-        coding, _, params = item.partition(";")
-        if coding.strip().lower() == "gzip":
-            return not re.fullmatch(r"\s*q\s*=\s*0(\.0*)?\s*", params, re.IGNORECASE)
+    for item in ",".join(Headers(scope=scope).getlist("accept-encoding")).split(","):
+        coding, *params = (part.strip().lower() for part in item.split(";"))
+        if coding == "gzip":
+            return not any(re.fullmatch(r"q\s*=\s*0(\.0*)?", param) for param in params)
     return False
 
 
@@ -83,6 +83,12 @@ class SelectiveGZipMiddleware:
             await self.app(scope, receive, send)
             return
 
+        accepts_gzip = _accepts_gzip(scope)
+        if accepts_gzip:
+            # GZipMiddleware reads only the first of these headers, and only in lowercase.
+            others = [h for h in scope["headers"] if h[0].lower() != b"accept-encoding"]
+            scope["headers"] = [*others, (b"accept-encoding", b"gzip")]
+
         async def send_adjusted(message: Message) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(raw=message["headers"])
@@ -91,16 +97,17 @@ class SelectiveGZipMiddleware:
                 if "accept-encoding" not in headers.get("vary", "").lower():
                     headers.add_vary_header("Accept-Encoding")
                 if headers.get("content-encoding") == "gzip":
+                    del headers["accept-ranges"]
+                etag = headers.get("etag")
+                if accepts_gzip and etag and not etag.startswith("W/"):
                     # Byte ranges are served from the uncompressed file. A weak ETag
                     # still revalidates, but cannot be used to resume a download by
-                    # joining the two.
-                    del headers["accept-ranges"]
-                    etag = headers.get("etag")
-                    if etag and not etag.startswith("W/"):
-                        headers["etag"] = f"W/{etag}"
+                    # joining the two. Not only on compressed responses: a browser
+                    # replaces its stored ETag with the one from a 304.
+                    headers["etag"] = f"W/{etag}"
             await send(message)
 
-        app = self.gzip if _accepts_gzip(scope) else self.app
+        app = self.gzip if accepts_gzip else self.app
         await app(scope, receive, send_adjusted)
 
 

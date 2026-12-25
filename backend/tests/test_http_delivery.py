@@ -104,7 +104,9 @@ def test_large_asset_is_compressed_and_cached_for_good(client: TestClient) -> No
         assert resp.headers[name] == value
 
 
-@pytest.mark.parametrize("accept", ["identity", "", "br", "gzip;q=0", "gzip; q=0.0, br"])
+@pytest.mark.parametrize(
+    "accept", ["identity", "", "br", "gzip;q=0", "gzip; q=0.0, br", "gzip;x=1;q=0"]
+)
 def test_client_without_gzip_gets_plain_bytes(client: TestClient, accept: str) -> None:
     resp = client.get(f"/assets/{HASHED}", headers={"Accept-Encoding": accept})
     assert "content-encoding" not in resp.headers
@@ -112,6 +114,14 @@ def test_client_without_gzip_gets_plain_bytes(client: TestClient, accept: str) -
     assert int(resp.headers["content-length"]) == len(SCRIPT)
     # A shared cache must keep this copy apart from the compressed one.
     assert "accept-encoding" in _vary(resp)
+
+
+@pytest.mark.parametrize("accept", [["GZIP"], ["br", "gzip"], ["br, GZip;q=0.5"]])
+def test_every_way_to_accept_gzip_works(client: TestClient, accept: list[str]) -> None:
+    headers = [("Accept-Encoding", value) for value in accept]
+    resp = client.get(f"/assets/{HASHED}", headers=headers)
+    assert resp.headers["content-encoding"] == "gzip"
+    assert resp.content == SCRIPT
 
 
 @pytest.mark.parametrize("path", ["/assets/style-CqZPuRLP.css", "/icon.png"])
@@ -150,6 +160,7 @@ def test_revalidation(client: TestClient, encoding: dict[str, str]) -> None:
     assert etag.startswith("W/") == (encoding is GZIP)
     resp = client.get(url, headers={**encoding, "If-None-Match": etag})
     assert resp.status_code == 304
+    assert resp.headers["etag"] == etag  # Replaces the one the browser stored.
     assert resp.content == b""
     assert "content-encoding" not in resp.headers
     assert resp.headers["cache-control"] == IMMUTABLE_CACHE_CONTROL
@@ -206,6 +217,16 @@ def test_large_json_is_compressed_and_small_json_is_not(client: TestClient) -> N
     assert "accept-encoding" in _vary(small)
 
 
+def test_device_detail_and_log_export_are_compressed(client: TestClient) -> None:
+    _login(client)
+    assert client.post("/api/simulate", headers=FETCH).status_code == 200
+    mac = client.get("/api/devices").json()[0]["mac"]
+    for path in (f"/api/devices/{mac}", "/api/logs/export"):
+        resp = client.get(path, headers=GZIP)
+        assert resp.headers["content-encoding"] == "gzip", path
+        assert resp.content == client.get(path, headers=IDENTITY).content, path
+
+
 def test_every_compressed_path_is_a_real_get_endpoint(client: TestClient) -> None:
     _login(client)
     for path in COMPRESSED_API_PATHS:
@@ -235,6 +256,11 @@ def test_responses_with_secrets_are_never_compressed(
     explained = call("GET", f"/api/alerts/{alert_id}/explain")
     assert explained.status_code == 200
     assert "nonce" in explained.text
+    mac = client.get("/api/devices").json()[0]["mac"]
+    log_id = client.get("/api/logs").json()[0]["id"]
+    for path in (f"/api/devices/{mac}/explain", f"/api/logs/{log_id}/explain"):
+        assert "nonce" in call("GET", path).text
+    assert call("GET", "/api/push/status").status_code == 200
     assert len(explained.content) > 1024
     tools = call(
         "POST",

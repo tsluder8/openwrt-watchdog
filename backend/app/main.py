@@ -1962,7 +1962,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not candidate.is_relative_to(dist_root):
                     raise HTTPException(status_code=404, detail="Not found")
                 if candidate.is_file() and candidate != dist_root / "index.html":
-                    if full_path == "sw.js":
+                    if candidate == dist_root / "sw.js":
                         return FileResponse(
                             candidate,
                             media_type="application/javascript",
