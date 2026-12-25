@@ -59,6 +59,27 @@ def _parse_iso_dt(value: str | None) -> datetime | None:
 # record which release was already announced, so that it is not announced again.
 OPENWRT_UPDATE_RULE_ID = "openwrt_update"
 
+# How long the original text of a DNS log line is kept. Its parsed columns stay for the
+# full retention period.
+RAW_LINE_HOURS = 24
+# The original line of a `dns_queries` row. Rows stored by 0.8.0 or older have their own.
+DNS_RAW_LINE_SQL = """COALESCE(
+    NULLIF(raw_line, ''),
+    (SELECT r.raw_line FROM dns_raw_lines r WHERE r.id = dns_queries.id),
+    ''
+)"""
+
+# The response codes that are looked up through an index: about 1 in 12 rows. SQLite only
+# uses this partial index if the query repeats its condition, INDEXED_RCODE_SQL.
+INDEXED_RCODES = ("BLOCKED", "LOCAL_NXDOMAIN", "NXDOMAIN", "SERVFAIL")
+INDEXED_RCODE_SQL = f"rcode IN {INDEXED_RCODES}"
+# Not `idx_dns_queries_rcode`, the full index that 0.8.0 creates if it is missing.
+RCODE_INDEX = "idx_dns_queries_rcode_lookup"
+CREATE_RCODE_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS {RCODE_INDEX} ON dns_queries(rcode, timestamp DESC)
+WHERE {INDEXED_RCODE_SQL}
+"""
+
 WIREGUARD_RAW_RETENTION_DAYS = 7
 WIREGUARD_DAILY_RETENTION_DAYS = 90
 DEFAULT_ALERT_ROLLUP_WINDOW_HOURS = 24
@@ -121,6 +142,13 @@ CREATE TABLE IF NOT EXISTS dns_queries (
     domain_tag TEXT NOT NULL DEFAULT '',
     upstream_or_reply TEXT NOT NULL DEFAULT '',
     raw_line TEXT NOT NULL DEFAULT ''
+);
+
+-- The original line of a `dns_queries` row, by its `id`, for RAW_LINE_HOURS. In its own
+-- table, because blanking a column leaves gaps in pages that SQLite does not reuse.
+CREATE TABLE IF NOT EXISTS dns_raw_lines (
+    id INTEGER PRIMARY KEY,
+    raw_line TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS device_domains (
@@ -369,7 +397,6 @@ CREATE INDEX IF NOT EXISTS idx_dns_queries_ts ON dns_queries(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_ip_ts ON dns_queries(client_ip, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_mac_ts ON dns_queries(client_mac, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_domain ON dns_queries(domain);
-CREATE INDEX IF NOT EXISTS idx_dns_queries_rcode ON dns_queries(rcode, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_qid_ts ON dns_queries(query_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_device_domains_key_first ON device_domains(client_key, first_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_device_addresses_mac ON device_addresses(mac, last_seen DESC);
@@ -441,6 +468,9 @@ class SchemaMixin:
         self._conn.execute(
             "UPDATE alerts SET last_seen_at = created_at WHERE last_seen_at = ''"
         )
+        # With rows, building it can take a while: `upgrade_rcode_index()` does it later.
+        if self._conn.execute("SELECT 1 FROM dns_queries LIMIT 1").fetchone() is None:
+            self._conn.execute(CREATE_RCODE_INDEX_SQL)
 
     def _ensure_installed_at(self) -> None:
         """Persist ``installed_at`` in ``app_settings`` once on DB initialization.

@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 
 from app.config import Settings
 from app.db import WatchdogDB
+from app.db.schema import RAW_LINE_HOURS
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _TAG_ESCAPE_RE = re.compile(r"</?\s*untrusted_network_data\b[^>]*>", re.IGNORECASE)
@@ -411,6 +412,12 @@ def build_log_prompt(
         else ""
     )
 
+    raw_line = (
+        f"`{_sanitize_inline(log['raw_line'], max_len=512)}`"
+        if log["raw_line"]
+        else f"(no longer stored: original lines are kept for {RAW_LINE_HOURS} hours)"
+    )
+
     markdown = f"""# Investigate DNS Log Entry #{log['id']}
 
 {_SAFETY_PREAMBLE}
@@ -423,7 +430,7 @@ Read `{settings.repo_root}/NETWORK_CONTEXT.md` first, and query `{settings.db_pa
 - **Client IP:** `{ip_safe}` | **Client MAC:** `{_sanitize_inline(log['client_mac'] or 'unknown', max_len=64)}`
 - **Action / Type / Rcode:** `{_sanitize_inline(log['action'], max_len=24)}` / `{_sanitize_inline(log['query_type'] or '-', max_len=24)}` / `{_sanitize_inline(log['rcode'] or '-', max_len=24)}`
 - **Domain:** `{domain_safe}`{tag_part}
-{upstream_line}- **Raw Line:** `{_sanitize_inline(log['raw_line'], max_len=512)}`
+{upstream_line}- **Raw Line:** {raw_line}
 
 ## Candidate Domains Observed
 {_format_candidate_domains_section(candidate_domains)}

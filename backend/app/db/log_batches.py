@@ -10,7 +10,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.db.schema import _parse_iso_dt, utc_now, utc_now_iso
+from app.db.schema import DNS_RAW_LINE_SQL, _parse_iso_dt, utc_now, utc_now_iso
 
 # The same message, received over UDP and in a batch at most this far apart, is one line.
 UDP_MATCH_SECONDS = 30
@@ -266,25 +266,31 @@ class LogBatchesMixin:
         if low is None or high is None:
             return []
         margin = timedelta(seconds=UDP_MATCH_SECONDS)
+        raw_line = DNS_RAW_LINE_SQL if table == "dns_queries" else "raw_line"
         with self._read_connection() as conn:
             rows = conn.execute(
                 f"""
-                SELECT id, timestamp, raw_line FROM {table}
-                WHERE timestamp >= ? AND timestamp <= ? AND raw_line LIKE '<%'
+                SELECT id, timestamp, {raw_line} AS line FROM {table}
+                WHERE timestamp >= ? AND timestamp <= ? AND line LIKE '<%'
                 ORDER BY id
                 """,
                 ((low - margin).isoformat(), (high + margin).isoformat()),
             ).fetchall()
         times = ((row, _parse_iso_dt(row["timestamp"])) for row in rows)
-        return [(int(r["id"]), at, str(r["raw_line"])) for r, at in times if at]
+        return [(int(r["id"]), at, str(r["line"])) for r, at in times if at]
 
     def claim_udp_line(self, table: str, row_id: int, message: str) -> None:
         """Mark a UDP row as also received in a batch, by dropping its syslog prefix."""
         assert table in ("dns_queries", "wifi_events")
+        update = "UPDATE {} SET raw_line = ? WHERE id = ?"
         with self._lock:
-            self._conn.execute(
-                f"UPDATE {table} SET raw_line = ? WHERE id = ?", (message, row_id)
-            )
+            if table == "dns_queries":
+                moved = self._conn.execute(
+                    update.format("dns_raw_lines"), (message, row_id)
+                ).rowcount
+                if moved:
+                    return
+            self._conn.execute(update.format(table), (message, row_id))
 
     # --- For the dashboard ---
 

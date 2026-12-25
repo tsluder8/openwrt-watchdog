@@ -716,17 +716,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 logger.exception("Failed to prune old records")
 
-        async def _prune_loop() -> None:
-            while True:
+        async def _maintenance() -> None:
+            try:
+                await asyncio.to_thread(db.upgrade_rcode_index)
+            except Exception:
+                logger.exception("Failed to upgrade a DNS index; the next start retries")
+            while cfg.prune_interval_seconds > 0:
                 await asyncio.sleep(cfg.prune_interval_seconds)
                 await _prune_once()
                 await _cleanup_sessions()
 
         await _cleanup_sessions()
-        if cfg.retention_days > 0:
-            await _prune_once()
-            if cfg.prune_interval_seconds > 0:
-                prune_task = asyncio.create_task(_prune_loop())
+        await _prune_once()  # Without a retention period, only the original DNS lines
+        prune_task = asyncio.create_task(_maintenance())
 
         if cfg.plain_ingest_problem:
             logger.error("%s", cfg.plain_ingest_problem)

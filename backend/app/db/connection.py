@@ -25,6 +25,7 @@ class ConnectionMixin:
     CLOSE_WAIT_SECONDS = 5.0  # how long close() waits for reads in other threads
     VACUUM_MIN_FREELIST_RATIO = 0.25
     VACUUM_MIN_FREELIST_PAGES = 1000
+    VACUUM_MAX_USED_PAGES = 32_768  # 128 MiB
 
     def __init__(self, db_path: Path | str) -> None:
         raw_path = str(db_path)
@@ -215,7 +216,10 @@ class ConnectionMixin:
 
     @contextmanager
     def savepoint(self) -> Iterator[None]:
-        """Undo only this block if it fails. Use inside ``write_transaction()``."""
+        """Undo only this block if it fails. Hold ``self._lock``.
+
+        Outside ``write_transaction()``, it is a transaction of its own.
+        """
         callbacks = len(self._after_commit)
         self._conn.execute("SAVEPOINT entry")
         try:

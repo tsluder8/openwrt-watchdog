@@ -118,7 +118,8 @@ export function DnsStream({
               onFiltersChange({ ...filters, search: e.target.value || undefined })
             }
             type="text"
-            placeholder="Search domain, IP, raw line..."
+            placeholder="Search domain, IP, log line (24h)..."
+            title="Original log lines are kept for 24 hours. Older entries are found by domain, client IP, upstream, or reply."
             className="w-full sm:w-64 text-xs px-3 py-1.5 rounded-md bg-[var(--card)] border border-[var(--border)] text-[var(--fg)] placeholder:text-[var(--muted)] focus:outline-none focus:border-[var(--primary)]"
           />
 

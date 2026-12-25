@@ -710,9 +710,8 @@ class DevicesMixin:
                     (mac_norm, since_24h),
                 ).fetchall()
             ]
-            recent_queries = [
-                dict(r)
-                for r in conn.execute(
+            recent_queries = self._with_raw_lines(
+                conn.execute(
                     """
                     SELECT * FROM dns_queries
                     WHERE client_mac = ? OR (client_mac IS NULL AND client_ip = ?)
@@ -720,8 +719,9 @@ class DevicesMixin:
                     LIMIT 60
                     """,
                     (mac_norm, ip),
-                ).fetchall()
-            ]
+                ).fetchall(),
+                conn,
+            )
             events = [
                 dict(r)
                 for r in conn.execute(

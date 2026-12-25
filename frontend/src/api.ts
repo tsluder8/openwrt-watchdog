@@ -562,6 +562,7 @@ export interface DnsLogItem {
   rcode: string;
   domain_tag: string;
   upstream_or_reply: string;
+  /** Empty for entries older than about 24 hours. */
   raw_line: string;
   upstream?: string;
   upstream_provider?: string | null;

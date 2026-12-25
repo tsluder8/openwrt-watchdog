@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from app.db import WatchdogDB, utc_now
+from app.db.schema import RCODE_INDEX
 
 IP = "192.168.1.50"
 MAC = "02:00:00:00:00:01"
@@ -119,7 +120,48 @@ def test_time_slices_read_only_the_slice(
 
     _assert_no_full_scan(db, read)
     # Finding the first row would read everything from the start of the slice until now.
-    assert not [sql for sql in _dns_statements(db, read) if "MIN(" in sql]
+    assert not [sql for sql in _dns_statements(db, read) if "MIN(+id)" in sql]
+
+
+@pytest.mark.parametrize("rcode", ["NXDOMAIN", "SERVFAIL", "BLOCKED", "LOCAL_NXDOMAIN"])
+@pytest.mark.parametrize(
+    "client", [{}, {"client_ip": IP}, {"client_ip": IP, "client_mac": MAC}]
+)
+def test_rcode_lookups_use_the_partial_index(
+    db: WatchdogDB, rcode: str, client: dict[str, str]
+) -> None:
+    _add(db, "a.example", rcode=rcode)
+    since = (utc_now() - timedelta(hours=1)).isoformat()
+    assert db.count_recent_rcode(rcode=rcode, since_iso=since, **client) == 1
+    (sql,) = _dns_statements(
+        db, lambda: db.count_recent_rcode(rcode=rcode, since_iso=since, **client)
+    )
+    (step,) = [str(r["detail"]) for r in db._conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    assert f"INDEX {RCODE_INDEX} (rcode=? AND timestamp>? AND timestamp<?)" in step
+
+
+def test_blocked_lookups_use_the_partial_index(db: WatchdogDB) -> None:
+    since = (utc_now() - timedelta(minutes=5)).isoformat()
+    client = {"client_mac": MAC, "client_ip": IP, "since_iso": since}
+    for read in (
+        lambda: db.get_recent_blocked_domains(MAC, since),
+        lambda: db.count_recent_spike_queries(**client),
+        lambda: db.get_client_spike_bucket_counts(**client, before_iso="9999"),
+    ):
+        (sql,) = _dns_statements(db, read)
+        plan = [str(r["detail"]) for r in db._conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+        steps = [step for step in plan if RCODE_INDEX in step]
+        assert len(steps) == 1, plan
+        assert "(rcode=? AND timestamp>? AND timestamp<?)" in steps[0]
+
+
+def test_other_rcodes_are_counted_too(db: WatchdogDB) -> None:
+    _add(db, "a.example", rcode="NOERROR")
+    since = (utc_now() - timedelta(hours=1)).isoformat()
+    assert db.count_recent_rcode(rcode="NOERROR", since_iso=since) == 1
+    _assert_no_full_scan(
+        db, lambda: db.count_recent_rcode(rcode="NOERROR", since_iso=since)
+    )
 
 
 def test_empty_database(db: WatchdogDB) -> None:
