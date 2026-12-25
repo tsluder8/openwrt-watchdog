@@ -36,6 +36,11 @@ SPIKE_QUERY_SQL = """(query_id || ' ' || domain) NOT IN (
       AND timestamp >= ? AND timestamp <= ?
 )"""
 
+# Keeps a read in `id` order inside a time window. Without it, SQLite walks the table by
+# `id` and may read all history when few rows match. Its parameter is the window start.
+# The `+` makes SQLite find the first row through the timestamp index.
+FIRST_ID_SQL = "id >= (SELECT MIN(+id) FROM dns_queries WHERE timestamp >= ?)"
+
 
 class PendingQueries:
     """The latest query of each client whose outcome is not known yet.
@@ -705,6 +710,23 @@ class DnsMixin:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         return where, params
 
+    @staticmethod
+    def _bound_newest_first(
+        where: str,
+        params: list[Any],
+        *,
+        since: str | None,
+        client_ip: str | None,
+        client_mac: str | None,
+    ) -> tuple[str, list[Any]]:
+        """Stop a newest-first read of log rows at the start of its time window.
+
+        Reads for one client already use that client's timestamp index.
+        """
+        if not since or client_ip or client_mac:
+            return where, params
+        return f"{where} AND {FIRST_ID_SQL}", [*params, since]
+
     def list_dns_logs(
         self,
         *,
@@ -726,11 +748,13 @@ class DnsMixin:
             since=since,
             until=until,
         )
-        params.append(limit)
+        where, params = self._bound_newest_first(
+            where, params, since=since, client_ip=client_ip, client_mac=client_mac
+        )
         with self._read_connection() as conn:
             rows = conn.execute(
                 f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ?",
-                params,
+                [*params, limit],
             ).fetchall()
             return self._with_upstream_names([dict(r) for r in rows], conn)
 
@@ -871,6 +895,9 @@ class DnsMixin:
             since=since,
             until=until,
         )
+        page_where, page_params = self._bound_newest_first(
+            where, params, since=since, client_ip=client_ip, client_mac=client_mac
+        )
         with self._read_connection() as conn:
             if not grouped:
                 total = int(
@@ -879,8 +906,8 @@ class DnsMixin:
                     ).fetchone()[0]
                 )
                 rows = conn.execute(
-                    f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ? OFFSET ?",
-                    [*params, limit, offset],
+                    f"SELECT * FROM dns_queries {page_where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                    [*page_params, limit, offset],
                 ).fetchall()
                 return {
                     "items": self._with_upstream_names([dict(r) for r in rows], conn),
@@ -906,8 +933,8 @@ class DnsMixin:
             )
             fetch_limit = min(max((offset + limit) * 4, 400), 6000)
             rows = conn.execute(
-                f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ?",
-                [*params, fetch_limit],
+                f"SELECT * FROM dns_queries {page_where} ORDER BY id DESC LIMIT ?",
+                [*page_params, fetch_limit],
             ).fetchall()
             correlated = self._correlate_dns_rows([dict(r) for r in rows])
             page = self._with_upstream_names(
@@ -1095,51 +1122,37 @@ class DnsMixin:
                     "SELECT COUNT(*) FROM devices WHERE vendor LIKE 'Randomized%'"
                 ).fetchone()[0]
             )
-            queries_24h = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM dns_queries WHERE action = 'query' AND timestamp >= ?",
-                    (since_24h,),
-                ).fetchone()[0]
-            )
-            total_events_24h = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM dns_queries WHERE timestamp >= ?",
-                    (since_24h,),
-                ).fetchone()[0]
-            )
-            forwarded_24h = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM dns_queries WHERE action = 'forwarded' AND timestamp >= ?",
-                    (since_24h,),
-                ).fetchone()[0]
-            )
-            cached_24h = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM dns_queries WHERE action = 'cached' AND timestamp >= ?",
-                    (since_24h,),
-                ).fetchone()[0]
-            )
-            blocked_24h = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM dns_queries WHERE (action = 'blocked' OR rcode = 'BLOCKED') AND timestamp >= ?",
-                    (since_24h,),
-                ).fetchone()[0]
-            )
-            nxdomain_24h = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM dns_queries WHERE rcode = 'NXDOMAIN' AND timestamp >= ?",
-                    (since_24h,),
-                ).fetchone()[0]
-            )
-            servfail_24h = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM dns_queries WHERE rcode = 'SERVFAIL' AND timestamp >= ?",
-                    (since_24h,),
-                ).fetchone()[0]
-            )
+            # SUM() is NULL when no row matches.
+            totals = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_events,
+                    COALESCE(SUM(action = 'query'), 0) AS queries,
+                    COALESCE(SUM(action = 'forwarded'), 0) AS forwarded,
+                    COALESCE(SUM(action = 'cached'), 0) AS cached,
+                    COALESCE(SUM(action = 'blocked' OR rcode = 'BLOCKED'), 0) AS blocked,
+                    COALESCE(SUM(rcode = 'NXDOMAIN'), 0) AS nxdomain,
+                    COALESCE(SUM(rcode = 'SERVFAIL'), 0) AS servfail
+                FROM dns_queries
+                WHERE timestamp >= ?
+                """,
+                (since_24h,),
+            ).fetchone()
+            total_events_24h = int(totals["total_events"])
+            queries_24h = int(totals["queries"])
+            forwarded_24h = int(totals["forwarded"])
+            cached_24h = int(totals["cached"])
+            blocked_24h = int(totals["blocked"])
+            nxdomain_24h = int(totals["nxdomain"])
+            servfail_24h = int(totals["servfail"])
+            # `+domain` keeps SQLite from scanning the whole domain index.
             unique_domains_24h = int(
                 conn.execute(
-                    "SELECT COUNT(DISTINCT domain) FROM dns_queries WHERE timestamp >= ?",
+                    """
+                    SELECT COUNT(*) FROM (
+                        SELECT DISTINCT +domain FROM dns_queries WHERE timestamp >= ?
+                    )
+                    """,
                     (since_24h,),
                 ).fetchone()[0]
             )
@@ -1225,6 +1238,9 @@ class DnsMixin:
             )
             action_filter = "AND action = 'query'" if has_query_rows else ""
 
+            # `GROUP BY +domain` keeps SQLite from scanning the whole domain index. The
+            # second sort keys in this method fix the order in which SQLite already
+            # returned equal counts: domains ascending, everything else descending.
             top_domains = [
                 {
                     "domain": str(r["domain"]),
@@ -1236,8 +1252,8 @@ class DnsMixin:
                     SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
                     FROM dns_queries
                     WHERE timestamp >= ? {action_filter} AND domain != ''
-                    GROUP BY domain
-                    ORDER BY hits DESC
+                    GROUP BY +domain
+                    ORDER BY hits DESC, domain
                     LIMIT 15
                     """,
                     (since_iso,),
@@ -1257,8 +1273,8 @@ class DnsMixin:
                     WHERE timestamp >= ?
                       AND (action = 'blocked' OR rcode = 'BLOCKED')
                       AND domain != ''
-                    GROUP BY domain
-                    ORDER BY hits DESC
+                    GROUP BY +domain
+                    ORDER BY hits DESC, domain
                     LIMIT 15
                     """,
                     (since_iso,),
@@ -1278,8 +1294,8 @@ class DnsMixin:
                     WHERE timestamp >= ?
                       AND UPPER(rcode) = 'NXDOMAIN'
                       AND domain != ''
-                    GROUP BY domain
-                    ORDER BY hits DESC
+                    GROUP BY +domain
+                    ORDER BY hits DESC, domain
                     LIMIT 15
                     """,
                     (since_iso,),
@@ -1302,7 +1318,7 @@ class DnsMixin:
                 WHERE q.timestamp >= ? {action_filter.replace('action', 'q.action')}
                   AND (q.client_mac IS NOT NULL OR q.client_ip != '')
                 GROUP BY client_key
-                ORDER BY hits DESC
+                ORDER BY hits DESC, client_key DESC
                 LIMIT 12
                 """,
                 (since_iso,),
@@ -1333,7 +1349,7 @@ class DnsMixin:
                     FROM dns_queries
                     WHERE timestamp >= ? {action_filter} AND query_type != ''
                     GROUP BY UPPER(query_type)
-                    ORDER BY cnt DESC
+                    ORDER BY cnt DESC, UPPER(query_type) DESC
                     LIMIT 15
                     """,
                     (since_iso,),
@@ -1348,7 +1364,7 @@ class DnsMixin:
                     FROM dns_queries
                     WHERE timestamp >= ? {action_filter} AND domain_tag != ''
                     GROUP BY domain_tag
-                    ORDER BY cnt DESC
+                    ORDER BY cnt DESC, domain_tag DESC
                     LIMIT 15
                     """,
                     (since_iso,),
@@ -1361,7 +1377,7 @@ class DnsMixin:
                 FROM dns_queries
                 WHERE timestamp >= ? AND action = 'forwarded' AND upstream_or_reply != ''
                 GROUP BY upstream_or_reply
-                ORDER BY cnt DESC
+                ORDER BY cnt DESC, upstream_or_reply DESC
                 LIMIT 15
                 """,
                 (since_iso,),
@@ -1371,16 +1387,17 @@ class DnsMixin:
 
             # Estimate upstream latency by matching query_id between forwarded -> reply
             latency_rows = conn.execute(
-                """
+                f"""
                 SELECT query_id, domain, action, upstream_or_reply, timestamp
                 FROM dns_queries
-                WHERE timestamp >= ?
+                WHERE {FIRST_ID_SQL}
+                  AND timestamp >= ?
                   AND query_id != ''
                   AND action IN ('forwarded', 'reply')
                 ORDER BY id ASC
                 LIMIT 20000
                 """,
-                (since_iso,),
+                (since_iso, since_iso),
             ).fetchall()
 
         pending_fwd: dict[tuple[str, str], tuple[str, datetime, bool]] = {}
