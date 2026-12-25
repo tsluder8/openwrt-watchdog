@@ -99,11 +99,13 @@ class SelectiveGZipMiddleware:
                 if headers.get("content-encoding") == "gzip":
                     del headers["accept-ranges"]
                 etag = headers.get("etag")
-                if accepts_gzip and etag and not etag.startswith("W/"):
+                weak = accepts_gzip and message["status"] != 206
+                if weak and etag and not etag.startswith("W/"):
                     # Byte ranges are served from the uncompressed file. A weak ETag
                     # still revalidates, but cannot be used to resume a download by
                     # joining the two. Not only on compressed responses: a browser
-                    # replaces its stored ETag with the one from a 304.
+                    # replaces its stored ETag with the one from a 304. A 206 is always
+                    # plain and keeps its strong ETag, which fetching more parts needs.
                     headers["etag"] = f"W/{etag}"
             await send(message)
 

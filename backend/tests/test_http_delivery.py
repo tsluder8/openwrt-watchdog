@@ -185,6 +185,11 @@ def test_ranges_are_plain_and_never_mix_with_a_compressed_copy(client: TestClien
     assert "content-encoding" not in part.headers
     assert part.content == SCRIPT[10:4010]
     assert part.headers["content-range"] == f"bytes 10-4009/{len(SCRIPT)}"
+    more = client.get(
+        url, headers={**GZIP, "Range": "bytes=4010-4999", "If-Range": part.headers["etag"]}
+    )
+    assert more.status_code == 206
+    assert more.content == SCRIPT[4010:5000]
 
     full = client.get(url, headers=GZIP)
     assert "accept-ranges" not in full.headers
@@ -246,6 +251,8 @@ def test_responses_with_secrets_are_never_compressed(
             method, path, headers={**FETCH, **GZIP, **kw.pop("headers", {})}, **kw
         )
         assert "content-encoding" not in resp.headers, path
+        # Set for every path that may be compressed, also when the response is small.
+        assert "accept-encoding" not in _vary(resp), path
         return resp
 
     assert call("GET", "/api/auth/session").status_code == 200
