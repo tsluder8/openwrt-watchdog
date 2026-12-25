@@ -6,6 +6,7 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 **Changed**
 
+- The overview, analytics, and time-filtered DNS log load faster on databases with a long history, because they no longer read all stored DNS queries to show recent ones.
 - The dashboard loads faster, especially over a slow connection. Its files and larger responses are now compressed (the main script is about 105 KB instead of 355 KB), and browsers keep unchanged files instead of checking them on every visit. Sign-in, pairing, and settings responses are never compressed.
 - The API description pages (`/docs`, `/redoc`, and `/openapi.json`) are turned off. They listed every endpoint without asking for sign-in.
 - The container image is about 49 MB smaller (174 MB instead of 223 MB). Nothing changes in how Watchdog works.
