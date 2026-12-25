@@ -1,0 +1,3 @@
+# Built in the image. A local copy could bring in other versions of the build tools.
+frontend/node_modules
+frontend/dist
