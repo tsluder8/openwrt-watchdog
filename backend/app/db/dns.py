@@ -716,14 +716,16 @@ class DnsMixin:
         params: list[Any],
         *,
         since: str | None,
+        until: str | None,
         client_ip: str | None,
         client_mac: str | None,
     ) -> tuple[str, list[Any]]:
         """Stop a newest-first read of log rows at the start of its time window.
 
-        Reads for one client already use that client's timestamp index.
+        Reads with an end time or for one client already use a timestamp index, so
+        looking up the first row would only cost time.
         """
-        if not since or client_ip or client_mac:
+        if not since or until or client_ip or client_mac:
             return where, params
         return f"{where} AND {FIRST_ID_SQL}", [*params, since]
 
@@ -749,7 +751,12 @@ class DnsMixin:
             until=until,
         )
         where, params = self._bound_newest_first(
-            where, params, since=since, client_ip=client_ip, client_mac=client_mac
+            where,
+            params,
+            since=since,
+            until=until,
+            client_ip=client_ip,
+            client_mac=client_mac,
         )
         with self._read_connection() as conn:
             rows = conn.execute(
@@ -896,7 +903,12 @@ class DnsMixin:
             until=until,
         )
         page_where, page_params = self._bound_newest_first(
-            where, params, since=since, client_ip=client_ip, client_mac=client_mac
+            where,
+            params,
+            since=since,
+            until=until,
+            client_ip=client_ip,
+            client_mac=client_mac,
         )
         with self._read_connection() as conn:
             if not grouped:
@@ -1122,7 +1134,8 @@ class DnsMixin:
                     "SELECT COUNT(*) FROM devices WHERE vendor LIKE 'Randomized%'"
                 ).fetchone()[0]
             )
-            # SUM() is NULL when no row matches.
+            # SUM() is NULL when no row matches. `+domain` keeps SQLite from scanning the
+            # whole domain index.
             totals = conn.execute(
                 """
                 SELECT
@@ -1132,7 +1145,8 @@ class DnsMixin:
                     COALESCE(SUM(action = 'cached'), 0) AS cached,
                     COALESCE(SUM(action = 'blocked' OR rcode = 'BLOCKED'), 0) AS blocked,
                     COALESCE(SUM(rcode = 'NXDOMAIN'), 0) AS nxdomain,
-                    COALESCE(SUM(rcode = 'SERVFAIL'), 0) AS servfail
+                    COALESCE(SUM(rcode = 'SERVFAIL'), 0) AS servfail,
+                    COUNT(DISTINCT +domain) AS unique_domains
                 FROM dns_queries
                 WHERE timestamp >= ?
                 """,
@@ -1145,17 +1159,7 @@ class DnsMixin:
             blocked_24h = int(totals["blocked"])
             nxdomain_24h = int(totals["nxdomain"])
             servfail_24h = int(totals["servfail"])
-            # `+domain` keeps SQLite from scanning the whole domain index.
-            unique_domains_24h = int(
-                conn.execute(
-                    """
-                    SELECT COUNT(*) FROM (
-                        SELECT DISTINCT +domain FROM dns_queries WHERE timestamp >= ?
-                    )
-                    """,
-                    (since_24h,),
-                ).fetchone()[0]
-            )
+            unique_domains_24h = int(totals["unique_domains"])
             open_alert_rows = conn.execute(
                 """
                 SELECT severity, rule_id, last_seen_at, created_at

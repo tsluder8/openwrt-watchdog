@@ -52,10 +52,12 @@ def _dns_statements(db: WatchdogDB, read: Callable[[], object]) -> list[str]:
 def _assert_no_full_scan(db: WatchdogDB, read: Callable[[], object]) -> None:
     for sql in _dns_statements(db, read):
         plan = [str(r["detail"]) for r in db._conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
-        assert any("SEARCH" in step for step in plan), (sql, plan)
         # An alias replaces the table name in a plan (`q` for the top clients).
-        scans = [s for s in plan if s.startswith(("SCAN dns_queries", "SCAN q"))]
-        assert not scans, (sql, plan)
+        reads = [s for s in plan if s.split()[1:2] in (["dns_queries"], ["q"])]
+        assert reads, (sql, plan)
+        # MIN(id) without the `+` walks the table, but shows up as a bare SEARCH.
+        for step in reads:
+            assert step.startswith("SEARCH") and " USING " in step, (sql, plan)
 
 
 @pytest.mark.parametrize("with_queries", [False, True])
@@ -71,8 +73,7 @@ def test_analytics_and_timeline_do_not_scan_history(
 
 def test_overview_does_not_scan_history_and_counts_totals_once(db: WatchdogDB) -> None:
     _assert_no_full_scan(db, db.get_overview)
-    # One statement for all totals and one for the unique domains.
-    assert len(_dns_statements(db, db.get_overview)) == 2
+    assert len(_dns_statements(db, db.get_overview)) == 1
 
 
 @pytest.mark.parametrize(
@@ -97,6 +98,28 @@ def test_time_limited_log_lists_do_not_scan_history(
             db,
             lambda: db.list_dns_logs_paged(since=since, grouped=grouped, **filters),
         )
+
+
+@pytest.mark.parametrize(
+    "filters", [{}, {"outcome": "blocked"}, {"tag": "ads"}, {"search": "example"}]
+)
+def test_time_slices_read_only_the_slice(
+    db: WatchdogDB, filters: dict[str, Any]
+) -> None:
+    now = utc_now()
+    window = {
+        "since": (now - timedelta(days=6)).isoformat(),
+        "until": (now - timedelta(days=6, hours=-1)).isoformat(),
+    }
+
+    def read() -> None:
+        db.list_dns_logs(**window, **filters)
+        db.list_dns_logs_paged(**window, **filters)
+        db.list_dns_logs_paged(**window, grouped=True, **filters)
+
+    _assert_no_full_scan(db, read)
+    # Finding the first row would read everything from the start of the slice until now.
+    assert not [sql for sql in _dns_statements(db, read) if "MIN(" in sql]
 
 
 def test_empty_database(db: WatchdogDB) -> None:
