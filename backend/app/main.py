@@ -16,7 +16,6 @@ import uvicorn
 from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
 from app.cache import SingleFlightTTLCache
@@ -31,6 +30,7 @@ from app.explain import (
     build_log_prompt,
     build_slice_prompt,
 )
+from app.http_delivery import HashedAssetFiles, SelectiveGZipMiddleware
 from app.ingest import (
     CollectorStats,
     SyslogUDPProtocol,
@@ -120,6 +120,10 @@ LOG_BATCH_WAIT_SECONDS = 4.0
 CACHE_KEY_OVERVIEW = "overview"
 CACHE_PREFIX_TIMELINE = "timeline:"
 CACHE_PREFIX_ANALYTICS = "analytics:"
+
+# The dashboard page never answers for these, so a missing endpoint is a plain 404. The
+# last three are FastAPI's schema pages, which are turned off.
+_NOT_DASHBOARD_PATHS = frozenset({"api", "mcp", "docs", "redoc", "openapi.json"})
 
 _SECURITY_HEADERS: dict[str, str] = {
     "X-Frame-Options": "DENY",
@@ -1012,13 +1016,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
         db.close()
 
-    app = FastAPI(title="OpenWrt Network Watchdog", version=__version__, lifespan=lifespan)
+    app = FastAPI(
+        title="OpenWrt Network Watchdog",
+        version=__version__,
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     app.state.db = db
     app.state.settings = cfg
     app.state.collector_stats = collector_stats
     app.state.release_checker = release_checker
     app.state.read_cache = read_cache
     app.state.sse_hub = sse_hub
+
+    # Added first, so it runs innermost (see its docstring).
+    app.add_middleware(SelectiveGZipMiddleware)
 
     @app.middleware("http")
     async def add_security_headers(request: Request, call_next):
@@ -1929,7 +1943,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dist_root = cfg.frontend_dist.resolve()
         assets_dir = dist_root / "assets"
         if assets_dir.exists():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+            app.mount("/assets", HashedAssetFiles(directory=str(assets_dir)), name="assets")
 
         @app.get("/{full_path:path}")
         def serve_spa(full_path: str):
@@ -1937,10 +1951,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 full_path.startswith("/")
                 or "\\" in full_path
                 or "\x00" in full_path
-                or full_path == "api"
-                or full_path.startswith("api/")
-                or full_path == "mcp"
-                or full_path.startswith("mcp/")
+                or full_path.split("/", 1)[0] in _NOT_DASHBOARD_PATHS
             ):
                 raise HTTPException(status_code=404, detail="Not found")
             if full_path:
@@ -1950,7 +1961,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     raise HTTPException(status_code=404, detail="Not found")
                 if not candidate.is_relative_to(dist_root):
                     raise HTTPException(status_code=404, detail="Not found")
-                if candidate.is_file():
+                if candidate.is_file() and candidate != dist_root / "index.html":
                     if full_path == "sw.js":
                         return FileResponse(
                             candidate,
