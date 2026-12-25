@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**Changed**
+
+- The container image is about 49 MB smaller (174 MB instead of 223 MB). Nothing changes in how Watchdog works.
+
 ## 0.8.0 - 2026-12-24
 
 Watchdog can now tell you when an OpenWrt update is available, and "query spike" alerts are less noisy. You do not need to copy the router script again.
