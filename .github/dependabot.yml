@@ -1,5 +1,5 @@
 # Minor and patch updates arrive as one grouped PR per ecosystem.
-# Major updates (where allowed) arrive as separate PRs.
+# Major updates (where allowed) arrive as separate PRs, except for base images.
 version: 2
 updates:
   - package-ecosystem: uv
