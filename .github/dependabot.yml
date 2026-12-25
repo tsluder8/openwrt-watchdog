@@ -32,9 +32,10 @@ updates:
         patterns: ["*"]
     ignore:
       # Stay on Python 3.12 and Node 22 until someone decides to move.
-      - dependency-name: python
+      # The names must match docker.io/library/<name> without the registry.
+      - dependency-name: library/python
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
-      - dependency-name: node
+      - dependency-name: library/node
         update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
