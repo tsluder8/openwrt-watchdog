@@ -11,6 +11,13 @@ from datetime import datetime, timedelta
 from typing import Any, Sequence
 
 from app.db.devices import _is_device_online
+from app.db.dns_hours import (
+    CLIENTS,
+    DOMAIN_LISTS,
+    TIMELINE_SQL,
+    UPSTREAMS,
+    domain_lists_sql,
+)
 from app.db.schema import (
     INDEXED_RCODE_SQL,
     INDEXED_RCODES,
@@ -1050,56 +1057,10 @@ class DnsMixin:
         start_epoch = start.timestamp()
         bucket_secs = (total_minutes * 60.0) / bucket_count
 
-        with self._read_connection() as conn:
+        bucket_starts = [bucket["since"] for bucket in buckets]
+        with self._dns_counts_since(start.isoformat(), bucket_starts) as (conn, values):
             rows = conn.execute(
-                """
-                SELECT
-                    CAST((CAST(strftime('%s', timestamp) AS REAL) - ?) / ? AS INTEGER) AS bucket_idx,
-                    SUM(
-                        CASE
-                            WHEN UPPER(rcode) IN ('NXDOMAIN', 'SERVFAIL', 'REFUSED') THEN 1
-                            ELSE 0
-                        END
-                    ) AS error_cnt,
-                    SUM(
-                        CASE
-                            WHEN UPPER(rcode) NOT IN ('NXDOMAIN', 'SERVFAIL', 'REFUSED')
-                                 AND (LOWER(action) = 'blocked' OR UPPER(rcode) = 'BLOCKED')
-                            THEN 1
-                            ELSE 0
-                        END
-                    ) AS blocked_cnt,
-                    SUM(
-                        CASE
-                            WHEN UPPER(rcode) NOT IN ('NXDOMAIN', 'SERVFAIL', 'REFUSED')
-                                 AND NOT (LOWER(action) = 'blocked' OR UPPER(rcode) = 'BLOCKED')
-                                 AND LOWER(action) = 'cached'
-                            THEN 1
-                            ELSE 0
-                        END
-                    ) AS cached_cnt,
-                    SUM(
-                        CASE
-                            WHEN UPPER(rcode) NOT IN ('NXDOMAIN', 'SERVFAIL', 'REFUSED')
-                                 AND NOT (LOWER(action) = 'blocked' OR UPPER(rcode) = 'BLOCKED')
-                                 AND LOWER(action) = 'forwarded'
-                            THEN 1
-                            ELSE 0
-                        END
-                    ) AS forwarded_cnt,
-                    SUM(
-                        CASE
-                            WHEN LOWER(action) = 'query' THEN 1
-                            ELSE 0
-                        END
-                    ) AS query_cnt,
-                    COUNT(*) AS total_cnt
-                FROM dns_queries
-                WHERE timestamp >= ?
-                  AND strftime('%s', timestamp) IS NOT NULL
-                GROUP BY bucket_idx
-                """,
-                (start_epoch, bucket_secs, start.isoformat()),
+                TIMELINE_SQL, {**values, "start": start_epoch, "step": bucket_secs}
             ).fetchall()
             online_rows = conn.execute(
                 """
@@ -1130,13 +1091,12 @@ class DnsMixin:
             if raw_idx is None or int(raw_idx) < 0:
                 continue
             idx = min(int(raw_idx), bucket_count - 1)
-            buckets[idx]["error"] += int(r["error_cnt"] or 0)
-            buckets[idx]["blocked"] += int(r["blocked_cnt"] or 0)
-            buckets[idx]["cached"] += int(r["cached_cnt"] or 0)
-            buckets[idx]["forwarded"] += int(r["forwarded_cnt"] or 0)
-            query_only_counts[idx] += int(r["query_cnt"] or 0)
-            if int(r["total_cnt"] or 0) > 0:
-                buckets[idx]["collector_online"] = True
+            buckets[idx]["error"] += int(r["errors"])
+            buckets[idx]["blocked"] += int(r["blocked"])
+            buckets[idx]["cached"] += int(r["cached"])
+            buckets[idx]["forwarded"] += int(r["forwarded"])
+            query_only_counts[idx] += int(r["queries"])
+            buckets[idx]["collector_online"] = True
 
         for r in online_rows:
             raw_idx = r["bucket_idx"]
@@ -1284,102 +1244,47 @@ class DnsMixin:
             delta = timedelta(hours=24)
         since_iso = (now - delta).isoformat()
 
-        with self._read_connection() as conn:
-            has_query_rows = (
-                int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM dns_queries WHERE action = 'query' AND timestamp >= ?",
-                        (since_iso,),
-                    ).fetchone()[0]
-                )
-                > 0
+        with self._dns_counts_since(since_iso) as (conn, values):
+            has_query_rows = conn.execute(
+                f"SELECT EXISTS (SELECT 1 FROM {CLIENTS.rows_sql()} WHERE queries)", values
+            ).fetchone()[0]
+            # Without `query` rows, as in logs that have none, count every row.
+            hits = "queries" if has_query_rows else "total"
+
+            domain_lists: dict[str, list[dict[str, Any]]] = {name: [] for name in DOMAIN_LISTS}
+            for r in conn.execute(domain_lists_sql(hits), values):
+                domain_lists[r["list"]].append(dict(r))
+            top_domains, top_blocked, top_nxdomain = (
+                [
+                    {"domain": r["name"], "hits": r["hits"], "tag": r["tag"]}
+                    for r in domain_lists[name]
+                ]
+                for name in ("top_domains", "top_blocked", "top_nxdomain")
             )
-            action_filter = "AND action = 'query'" if has_query_rows else ""
-
-            # `GROUP BY +domain` keeps SQLite from scanning the whole domain index. The
-            # second sort keys in this method fix the order in which SQLite already
-            # returned equal counts: domains ascending, everything else descending.
-            top_domains = [
-                {
-                    "domain": str(r["domain"]),
-                    "hits": int(r["hits"]),
-                    "tag": str(r["tag"] or ""),
-                }
-                for r in conn.execute(
-                    f"""
-                    SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
-                    FROM dns_queries
-                    WHERE timestamp >= ? {action_filter} AND domain != ''
-                    GROUP BY +domain
-                    ORDER BY hits DESC, domain
-                    LIMIT 15
-                    """,
-                    (since_iso,),
-                ).fetchall()
+            domain_tags = [
+                {"tag": r["name"], "count": r["hits"]} for r in domain_lists["domain_tags"]
             ]
 
-            top_blocked = [
-                {
-                    "domain": str(r["domain"]),
-                    "hits": int(r["hits"]),
-                    "tag": str(r["tag"] or ""),
-                }
-                for r in conn.execute(
-                    """
-                    SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
-                    FROM dns_queries
-                    WHERE timestamp >= ?
-                      AND (action = 'blocked' OR rcode = 'BLOCKED')
-                      AND domain != ''
-                    GROUP BY +domain
-                    ORDER BY hits DESC, domain
-                    LIMIT 15
-                    """,
-                    (since_iso,),
-                ).fetchall()
-            ]
-
-            top_nxdomain = [
-                {
-                    "domain": str(r["domain"]),
-                    "hits": int(r["hits"]),
-                    "tag": str(r["tag"] or ""),
-                }
-                for r in conn.execute(
-                    """
-                    SELECT domain, COUNT(*) AS hits, MAX(domain_tag) AS tag
-                    FROM dns_queries
-                    WHERE timestamp >= ?
-                      AND UPPER(rcode) = 'NXDOMAIN'
-                      AND domain != ''
-                    GROUP BY +domain
-                    ORDER BY hits DESC, domain
-                    LIMIT 15
-                    """,
-                    (since_iso,),
-                ).fetchall()
-            ]
-
+            # The second sort key in each statement decides between equal counts.
             talker_rows = conn.execute(
                 f"""
                 SELECT
-                    COALESCE(NULLIF(q.client_mac, ''), q.client_ip) AS client_key,
-                    MAX(q.client_mac) AS client_mac,
-                    MAX(q.client_ip) AS client_ip,
-                    COUNT(*) AS hits,
+                    COALESCE(NULLIF(t.client_mac, ''), t.client_ip) AS client_key,
+                    MAX(t.client_mac) AS client_mac,
+                    MAX(t.client_ip) AS client_ip,
+                    SUM(t.{hits}) AS hits,
                     d.custom_name,
                     d.hostname,
                     d.category,
                     d.vendor
-                FROM dns_queries q
-                LEFT JOIN devices d ON d.mac = q.client_mac
-                WHERE q.timestamp >= ? {action_filter.replace('action', 'q.action')}
-                  AND (q.client_mac IS NOT NULL OR q.client_ip != '')
+                FROM {CLIENTS.rows_sql()} t
+                LEFT JOIN devices d ON d.mac = t.client_mac
+                WHERE t.{hits} AND (t.client_mac IS NOT NULL OR t.client_ip != '')
                 GROUP BY client_key
                 ORDER BY hits DESC, client_key DESC
                 LIMIT 12
                 """,
-                (since_iso,),
+                values,
             ).fetchall()
             top_talkers = [
                 {
@@ -1400,45 +1305,29 @@ class DnsMixin:
             ]
 
             query_types = [
-                {"query_type": str(r["query_type"]), "count": int(r["cnt"])}
+                dict(r)
                 for r in conn.execute(
                     f"""
-                    SELECT UPPER(query_type) AS query_type, COUNT(*) AS cnt
-                    FROM dns_queries
-                    WHERE timestamp >= ? {action_filter} AND query_type != ''
+                    SELECT UPPER(query_type) AS query_type, SUM({hits}) AS count
+                    FROM {CLIENTS.rows_sql()}
+                    WHERE {hits} AND query_type != ''
                     GROUP BY UPPER(query_type)
-                    ORDER BY cnt DESC, UPPER(query_type) DESC
+                    ORDER BY count DESC, UPPER(query_type) DESC
                     LIMIT 15
                     """,
-                    (since_iso,),
-                ).fetchall()
-            ]
-
-            domain_tags = [
-                {"tag": str(r["domain_tag"]), "count": int(r["cnt"])}
-                for r in conn.execute(
-                    f"""
-                    SELECT domain_tag, COUNT(*) AS cnt
-                    FROM dns_queries
-                    WHERE timestamp >= ? {action_filter} AND domain_tag != ''
-                    GROUP BY domain_tag
-                    ORDER BY cnt DESC, domain_tag DESC
-                    LIMIT 15
-                    """,
-                    (since_iso,),
-                ).fetchall()
+                    values,
+                )
             ]
 
             upstream_rows = conn.execute(
-                """
-                SELECT upstream_or_reply AS upstream, COUNT(*) AS cnt
-                FROM dns_queries
-                WHERE timestamp >= ? AND action = 'forwarded' AND upstream_or_reply != ''
-                GROUP BY upstream_or_reply
-                ORDER BY cnt DESC, upstream_or_reply DESC
+                f"""
+                SELECT upstream, SUM(forwarded) AS cnt
+                FROM {UPSTREAMS.rows_sql()}
+                GROUP BY upstream
+                ORDER BY cnt DESC, upstream DESC
                 LIMIT 15
                 """,
-                (since_iso,),
+                values,
             ).fetchall()
 
             upstream_names = self._doh_upstream_names(conn)

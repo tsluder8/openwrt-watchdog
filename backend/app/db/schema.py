@@ -80,6 +80,27 @@ CREATE INDEX IF NOT EXISTS {RCODE_INDEX} ON dns_queries(rcode, timestamp DESC)
 WHERE {INDEXED_RCODE_SQL}
 """
 
+# Delete the mark of the hour that a changed row belongs to: the last one that starts
+# before the timestamp, if it has not ended by then. As triggers, they cannot be forgotten
+# in new code, and also run for other programs that write to the file, such as 0.8.0.
+# `id`, `query_id`, and `raw_line` are not counted. claim_udp_line() changes the last one.
+_UNMARK_HOUR_SQL = """
+    DELETE FROM dns_counted_hours
+    WHERE hour = (
+        SELECT hour FROM dns_counted_hours
+        WHERE hour <= {row}.timestamp ORDER BY hour DESC LIMIT 1
+    ) AND until > {row}.timestamp;"""
+DNS_HOUR_TRIGGERS_SQL = f"""
+CREATE TRIGGER IF NOT EXISTS dns_queries_insert_unmarks_hour AFTER INSERT ON dns_queries
+BEGIN {_UNMARK_HOUR_SQL.format(row="NEW")} END;
+CREATE TRIGGER IF NOT EXISTS dns_queries_delete_unmarks_hour AFTER DELETE ON dns_queries
+BEGIN {_UNMARK_HOUR_SQL.format(row="OLD")} END;
+CREATE TRIGGER IF NOT EXISTS dns_queries_update_unmarks_hour AFTER UPDATE OF
+    timestamp, client_ip, client_mac, query_type, domain, action, rcode, domain_tag,
+    upstream_or_reply ON dns_queries
+BEGIN {_UNMARK_HOUR_SQL.format(row="OLD")} {_UNMARK_HOUR_SQL.format(row="NEW")} END;
+"""
+
 WIREGUARD_RAW_RETENTION_DAYS = 7
 WIREGUARD_DAILY_RETENTION_DAYS = 90
 DEFAULT_ALERT_ROLLUP_WINDOW_HOURS = 24
@@ -150,6 +171,55 @@ CREATE TABLE IF NOT EXISTS dns_raw_lines (
     id INTEGER PRIMARY KEY,
     raw_line TEXT NOT NULL
 );
+
+-- Hours of `dns_queries` that are counted in the four tables below, see dns_hours.py.
+-- Only use counts whose hour has the state `complete` here. `counting`: not finished.
+-- `odd`: has timestamps that cannot be counted by minute, so its rows are always read.
+CREATE TABLE IF NOT EXISTS dns_counted_hours (
+    hour TEXT PRIMARY KEY,
+    until TEXT NOT NULL,
+    state TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS dns_minute_counts (
+    hour TEXT NOT NULL,
+    minute TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    queries INTEGER NOT NULL,
+    forwarded INTEGER NOT NULL,
+    cached INTEGER NOT NULL,
+    blocked INTEGER NOT NULL,
+    errors INTEGER NOT NULL,
+    PRIMARY KEY (hour, minute)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS dns_hourly_domains (
+    hour TEXT NOT NULL,
+    domain TEXT NOT NULL,
+    domain_tag TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    queries INTEGER NOT NULL,
+    blocked INTEGER NOT NULL,
+    nxdomain INTEGER NOT NULL,
+    PRIMARY KEY (hour, domain, domain_tag)
+) WITHOUT ROWID;
+
+-- With row IDs, because `client_mac` can be NULL, which a primary key here cannot be.
+CREATE TABLE IF NOT EXISTS dns_hourly_clients (
+    hour TEXT NOT NULL,
+    client_mac TEXT,
+    client_ip TEXT NOT NULL,
+    query_type TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    queries INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dns_hourly_upstreams (
+    hour TEXT NOT NULL,
+    upstream TEXT NOT NULL,
+    forwarded INTEGER NOT NULL,
+    PRIMARY KEY (hour, upstream)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS device_domains (
     client_key TEXT NOT NULL,
@@ -398,6 +468,7 @@ CREATE INDEX IF NOT EXISTS idx_dns_queries_ip_ts ON dns_queries(client_ip, times
 CREATE INDEX IF NOT EXISTS idx_dns_queries_mac_ts ON dns_queries(client_mac, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_domain ON dns_queries(domain);
 CREATE INDEX IF NOT EXISTS idx_dns_queries_qid_ts ON dns_queries(query_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_dns_hourly_clients_hour ON dns_hourly_clients(hour);
 CREATE INDEX IF NOT EXISTS idx_device_domains_key_first ON device_domains(client_key, first_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_device_addresses_mac ON device_addresses(mac, last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_device_events_mac ON device_events(mac, id DESC);
@@ -456,6 +527,7 @@ class SchemaMixin:
             }
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+        self._conn.executescript(DNS_HOUR_TRIGGERS_SQL)  # After their columns exist
         # After the column exists. Finds the latest listener map without scanning
         # every snapshot on installs that never report one.
         self._conn.execute(

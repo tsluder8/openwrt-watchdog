@@ -13,6 +13,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
   - `backend/app/db/schema.py` — `SCHEMA_SQL`, defaults (`DEFAULT_APP_SETTINGS`), time helpers, and backwards-compatible migrations.
   - `backend/app/db/devices.py` — Device inventory, DHCP/neighbor/wired-port/switch detection, device events, and detail queries.
   - `backend/app/db/dns.py` — DNS query inserts, correlated/paged logs, timeline, overview, analytics, and `query_spike_baselines` persistence.
+  - `backend/app/db/dns_hours.py` — Hourly DNS counts for the timeline and analytics: counting in the background, and reading them together with single rows.
   - `backend/app/db/alerts.py` — Alert roll-up/triage, mute rules, `app_settings`, learning mode, and Web Push subscriptions.
   - `backend/app/db/telemetry.py` — Router snapshots, Ethernet ports, Wi-Fi clients/radios/RSSI/roaming, WireGuard delta/daily history, and WAN probes/outages.
   - `backend/app/db/sessions.py` — Stored "stay signed in" dashboard sessions (hashes only).
@@ -119,6 +120,22 @@ The original syslog line of recent `dns_queries` rows, kept for 24 hours. `prune
 - The API, MCP tools, and JSON export return it as `raw_line`, or `""` once it is gone. In SQL, use `LEFT JOIN dns_raw_lines r ON r.id = q.id` and `COALESCE(NULLIF(q.raw_line, ''), r.raw_line, '')`, which also covers rows from 0.8.0 or older.
 - Search covers the domain, client IP, and `upstream_or_reply` of every row, and the original line while it exists.
 - A `suspicious_domain` alert keeps its own copy of the line in `evidence_json`.
+
+### `dns_counted_hours` and the hourly DNS counts
+Once an hour of `dns_queries` is over, a background task counts it, about two minutes later. After an upgrade, it also counts the existing history, newest hours first. The 24-hour and 7-day analytics and timeline add up these counts and read single rows only for the rest: the partial hours at both ends of the range, hours that are not counted, and the minutes in which a timeline bucket starts.
+
+| Table | One row per | Columns |
+|---|---|---|
+| `dns_counted_hours` | hour | `hour` (the first 13 characters of `timestamp`, e.g. `2026-01-31T09`), `until` (the next hour), `state` |
+| `dns_minute_counts` | `hour`, `minute` (the first 16 characters of `timestamp`) | `total`, `queries`, `forwarded`, `cached`, `blocked`, `errors`. As in the timeline, a row is an error (`NXDOMAIN`, `SERVFAIL`, `REFUSED`), or else blocked, or else cached or forwarded. `queries` is separate |
+| `dns_hourly_domains` | `hour`, `domain`, `domain_tag` | `total`, `queries` (`action = 'query'`), `blocked` (`action = 'blocked'` or `rcode = 'BLOCKED'`), `nxdomain` |
+| `dns_hourly_clients` | `hour`, `client_mac`, `client_ip`, `query_type` | `total`, `queries` |
+| `dns_hourly_upstreams` | `hour`, `upstream` | `forwarded` |
+
+- **Only use counts of hours whose `state` is `complete`:** always join `dns_counted_hours`, as in the example in section 6. Without that mark, a count can be old, partial, or missing. `counting` means that the task has not finished. `odd` means that the hour has a timestamp SQLite cannot read, or one that is not UTC, so its rows are always read.
+- **Do not use them** for the current hour, for part of an hour, or for anything they do not hold: single lookups, other `rcode` values, which client asked for which domain, or latency. An hour without a mark may still have rows, so read `dns_queries` for it.
+- **Changes clear the mark:** triggers on `dns_queries` delete it in the same transaction as any insert, delete, or change of a counted column. The task then counts the hour again within about a minute. The triggers are stored in the file, so they also run for version 0.8.0 and for manual edits. Never drop them.
+- Retention deletes the counts of an hour together with its rows: the mark goes with the first row, the counts after the last. With `WATCHDOG_RETENTION_DAYS=0`, both stay.
 
 ### `device_domains`
 Tracks `(client_key, domain)` first/last seen and `query_count` to detect newly seen domains and subdomain fanout cheaply.
@@ -601,6 +618,12 @@ FROM dns_queries
 WHERE client_ip = '192.168.1.119' AND rcode = 'BLOCKED' AND rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN', 'NXDOMAIN', 'SERVFAIL')
   AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 minutes')
 ORDER BY timestamp DESC LIMIT 50;
+
+-- Top domains over 7 days from hourly counts: fast, but only finished and counted hours
+SELECT d.domain, SUM(d.queries) AS queries, SUM(d.blocked) AS blocked
+FROM dns_counted_hours h JOIN dns_hourly_domains d ON d.hour = h.hour
+WHERE h.state = 'complete' AND h.hour >= strftime('%Y-%m-%dT%H', 'now', '-7 days')
+GROUP BY d.domain ORDER BY queries DESC LIMIT 25;
 
 -- DNS upstreams in use over 1h (match loopback ports to doh_listeners_json below)
 SELECT upstream_or_reply AS upstream, COUNT(*) AS forwards, MAX(timestamp) AS last_used
