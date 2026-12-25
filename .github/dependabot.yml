@@ -1,0 +1,46 @@
+# Minor and patch updates arrive as one grouped PR per ecosystem.
+# Major updates (where allowed) arrive as separate PRs.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /backend
+    schedule:
+      interval: monthly
+    groups:
+      backend:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: monthly
+    groups:
+      frontend:
+        update-types: [minor, patch]
+
+  # Reads the FROM lines in Containerfile. It does not read image names in
+  # `COPY --from=<image>`: https://github.com/dependabot/dependabot-core/issues/5103
+  # Weekly, so rebuilt base images with security fixes are picked up soon.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # No update-types here: a new digest for the same tag is not a minor or
+      # patch update, so that filter would put each one in its own PR.
+      base-images:
+        patterns: ["*"]
+    ignore:
+      # Stay on Python 3.12 and Node 22 until someone decides to move.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        update-types: [minor, patch]
