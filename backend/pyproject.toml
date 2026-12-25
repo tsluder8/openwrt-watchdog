@@ -5,7 +5,10 @@ description = "Local-first OpenWrt DNS/DHCP watchdog collector and API"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.32.0",
+    "uvicorn>=0.32.0",
+    # uvicorn uses both when installed. uvloop does not support Windows.
+    "uvloop>=0.24.0; sys_platform != 'win32' and sys_platform != 'cygwin' and platform_python_implementation != 'PyPy'",
+    "httptools>=0.9.0",
     "pydantic>=2.9.0",
     "cryptography>=45.0.0",
 ]
