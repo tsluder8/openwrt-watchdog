@@ -222,6 +222,7 @@ class ConnectionMixin:
         block do not see its rows and ``after_commit()`` does not wait for it.
         """
         callbacks = len(self._after_commit)
+        nested = self._conn.in_transaction
         self._conn.execute("SAVEPOINT entry")
         try:
             yield
@@ -229,7 +230,7 @@ class ConnectionMixin:
         except BaseException:
             # SQLite may already have ended the transaction, e.g. on a full disk.
             if self._conn.in_transaction:
-                if self._in_own_transaction():
+                if nested:
                     self._conn.execute("ROLLBACK TO entry")
                     self._conn.execute("RELEASE entry")
                 else:  # RELEASE would commit, which may be what just failed

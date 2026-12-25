@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import sqlite3
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -26,6 +28,24 @@ PRUNE_BATCH_ROWS = 1000
 PRUNE_PAUSE_SECONDS = 0.005
 # Rows read at a time before the index is built.
 READ_AHEAD_ROWS = 50_000
+
+
+def _stop_when_closed(method: Callable[..., int]) -> Callable[..., int]:
+    """End background work quietly, with 0, once the database is closed on shutdown.
+
+    The app does not wait for it. The next start does what is left.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: MaintenanceMixin, *args: object, **kwargs: object) -> int:
+        try:
+            return method(self, *args, **kwargs)
+        except sqlite3.ProgrammingError:
+            if self._closed:
+                return 0
+            raise
+
+    return wrapper
 
 
 class MaintenanceMixin:
@@ -100,8 +120,6 @@ class MaintenanceMixin:
         deleted = 0
         while True:
             with self._lock:
-                if self._closed:
-                    return deleted
                 count = self._conn.execute(
                     f"""
                     DELETE FROM {table} WHERE id IN (
@@ -138,7 +156,8 @@ class MaintenanceMixin:
             ).fetchone()[0]
         return self._delete_in_batches("dns_raw_lines", "id < ?", "id", first_kept)
 
-    def upgrade_rcode_index(self) -> None:
+    @_stop_when_closed
+    def upgrade_rcode_index(self) -> int:
         """Replace the ``rcode`` index of Watchdog 0.8.0 and older with a smaller one.
 
         Run it in the background after startup. Building the index makes new logs wait, so
@@ -152,8 +171,6 @@ class MaintenanceMixin:
             ).fetchone()
         if RCODE_INDEX not in indexes:
             for start in range(first or 0, (last or 0) + 1, READ_AHEAD_ROWS):
-                if self._closed:
-                    return
                 with self._read_connection() as conn:
                     conn.execute(
                         "SELECT COUNT(*) FROM dns_queries WHERE id >= ? AND id < ?",
@@ -162,15 +179,15 @@ class MaintenanceMixin:
             self._change_index(CREATE_RCODE_INDEX_SQL)
         if "idx_dns_queries_rcode" in indexes:
             self._change_index("DROP INDEX IF EXISTS idx_dns_queries_rcode")
+        return 0
 
     def _change_index(self, sql: str) -> None:
         with self._lock:
-            if self._closed:
-                return
             started = time.monotonic()
             self._conn.execute(sql)
             logger.info("Changed a DNS index in %.1f s", time.monotonic() - started)
 
+    @_stop_when_closed
     def prune_old_records(
         self,
         retention_days: int,

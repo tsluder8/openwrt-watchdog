@@ -209,13 +209,43 @@ def test_file_stops_growing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     assert max(pages[6:]) <= pages[5] * 1.03
 
 
-def test_close_during_pruning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("closing_pause", [1, 3])  # Original lines, then whole rows
+def test_close_during_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closing_pause: int
+) -> None:
     db = WatchdogDB(tmp_path / "watchdog.db")
     monkeypatch.setattr(maintenance, "PRUNE_BATCH_ROWS", 2)
     for n in range(5):
-        _add(db, n, hours=30)
-    monkeypatch.setattr(maintenance.time, "sleep", lambda _seconds: db.close())
-    assert db._delete_in_batches("dns_raw_lines", "id < ?", "id", 99) == 2
+        _add(db, n, hours=24 * 20)
+    pauses: list[float] = []
+
+    def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        if len(pauses) == closing_pause:
+            db.close()
+
+    monkeypatch.setattr(maintenance.time, "sleep", pause)
+    db.prune_old_records(14)
+    assert len(pauses) == closing_pause
+    db.prune_old_records(14)  # Started just after closing
+    db.upgrade_rcode_index()
+    db = WatchdogDB(tmp_path / "watchdog.db")
+    try:
+        db.prune_old_records(14)
+        assert db.list_dns_logs() == [] and _raw_ids(db) == []
+    finally:
+        db.close()
+
+
+def test_a_nested_savepoint_undoes_only_itself(db: WatchdogDB) -> None:
+    with db._lock, db.savepoint():
+        _add(db, 1)
+        with pytest.raises(KeyError), db.savepoint():
+            _add(db, 2)
+            raise KeyError
+        _add(db, 3)
+    assert not db._conn.in_transaction
+    assert [r["domain"] for r in db.list_dns_logs()] == ["d3.example", "d1.example"]
 
 
 def test_a_failed_commit_ends_the_transaction(tmp_path: Path) -> None:
