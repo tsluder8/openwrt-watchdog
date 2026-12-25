@@ -249,7 +249,13 @@ class DnsHoursMixin:
         started = time.monotonic()
         counted = 0
         for hour in reversed(self._uncounted_hours()):
-            counted += self._count_dns_hour(hour)
+            try:
+                counted += self._count_dns_hour(hour)
+            except sqlite3.Error:
+                if self._closed:
+                    raise
+                # Its rows are read instead. The next run tries again.
+                logger.exception("Failed to count the DNS history of %s", hour)
             time.sleep(HOUR_PAUSE_SECONDS)
         if counted > 1:
             logger.info(
@@ -286,7 +292,7 @@ class DnsHoursMixin:
         return found
 
     def _count_dns_hour(self, hour: str) -> bool:
-        """Count one hour. Return False if its rows changed meanwhile.
+        """Count one hour. Return False if its rows changed meanwhile or are gone.
 
         Reading takes longest, so it does not hold the write lock. The `counting` mark is
         committed before the rows are read. Any later change deletes it, and without it
@@ -313,6 +319,13 @@ class DnsHoursMixin:
                     batch = rows[start : start + WRITE_BATCH_ROWS]
                     if not self._write_counts(hour, kind.insert_sql(), batch):
                         return False
+            if not odd and not counts[0][1]:
+                # Retention deleted the rows since the hour was found. Nothing would ever
+                # clear a mark without rows.
+                self._write_counts(
+                    hour, "DELETE FROM dns_counted_hours WHERE hour = :hour", [window]
+                )
+                return False
             return self._write_counts(
                 hour,
                 "UPDATE dns_counted_hours SET state = ? WHERE hour = ?",

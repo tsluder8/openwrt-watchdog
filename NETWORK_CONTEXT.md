@@ -122,7 +122,7 @@ The original syslog line of recent `dns_queries` rows, kept for 24 hours. `prune
 - A `suspicious_domain` alert keeps its own copy of the line in `evidence_json`.
 
 ### `dns_counted_hours` and the hourly DNS counts
-Once an hour of `dns_queries` is over, a background task counts it, about two minutes later. After an upgrade, it also counts the existing history, newest hours first. The 24-hour and 7-day analytics and timeline add up these counts and read single rows only for the rest: the partial hours at both ends of the range, hours that are not counted, and the minutes in which a timeline bucket starts.
+Once an hour of `dns_queries` is over, a background task counts it, about two minutes later. After an upgrade, it also counts the existing history, newest hours first. The analytics and timeline add up these counts and read single rows only for the rest: the partial hours at both ends of the range, hours that are not counted, and the minutes in which a timeline bucket starts.
 
 | Table | One row per | Columns |
 |---|---|---|

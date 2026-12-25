@@ -675,3 +675,57 @@ def test_the_app_counts_in_the_background(tmp_path: Path) -> None:
             reader.close()
         (domain,) = client.get("/api/analytics?range=7d").json()["top_domains"]
         assert domain["hits"] == 2
+
+
+def test_retention_during_a_run_leaves_no_empty_marks(
+    db: WatchdogDB, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for hours in (240, 239, 5):
+        _add(db, _ago(clock, hours))
+    count = db._count_dns_hour
+
+    def count_then_prune(hour: str) -> bool:
+        done = count(hour)
+        db.prune_old_records(7)
+        return done
+
+    monkeypatch.setattr(db, "_count_dns_hour", count_then_prune)
+    assert db.count_dns_hours() == 1
+    assert _states(db) == {_ago(clock, 5).isoformat()[:13]: "complete"}
+    _check(db, clock)
+
+
+def test_an_hour_that_fails_does_not_stop_older_ones(
+    db: WatchdogDB, clock: Clock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    for hours in (5, 4, 3, 2):
+        _add(db, _ago(clock, hours))
+    bad = _ago(clock, 3).isoformat()[:13]
+    write = db._write_counts
+
+    def fail(hour: str, *args: Any) -> bool:
+        if hour == bad:
+            raise sqlite3.OperationalError("database is locked")
+        return write(hour, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "_write_counts", fail)
+        assert db.count_dns_hours() == 3
+    assert bad in caplog.text and _states(db)[bad] == "counting"
+    _check(db, clock)
+    assert db.count_dns_hours() == 1
+    _check(db, clock)
+
+
+def test_replacing_a_row_clears_both_hours(db: WatchdogDB, clock: Clock) -> None:
+    _counted_history(db, clock)
+    row_id = db._conn.execute(
+        "SELECT id FROM dns_queries WHERE timestamp = ?", (_ago(clock, 5).isoformat(),)
+    ).fetchone()[0]
+    db._conn.execute(
+        "INSERT OR REPLACE INTO dns_queries (id, timestamp, client_ip, domain, action)"
+        " VALUES (?, ?, '192.168.1.50', 'new.example', 'query')",
+        (row_id, _ago(clock, 4).isoformat()),
+    )
+    assert len(_states(db)) == 2
+    _check(db, clock)

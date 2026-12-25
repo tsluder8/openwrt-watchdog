@@ -73,6 +73,8 @@ class ConnectionMixin:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
+            # Rows that INSERT OR REPLACE deletes run delete triggers too.
+            self._conn.execute("PRAGMA recursive_triggers=ON;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute(
                 f"PRAGMA journal_size_limit={self.SQLITE_JOURNAL_SIZE_LIMIT};"
