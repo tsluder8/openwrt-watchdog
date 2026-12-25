@@ -25,12 +25,15 @@ DNS_ENCRYPTION_MAX_FORWARDS = 200
 # Sorts after every stored timestamp: a time window without an end.
 LATEST = "9999"
 
-# Condition for a `query` row whose lookup was not blocked locally. Its two parameters
-# are the time window. A joined text key, because SQLite searches a list of
-# `(query_id, domain)` row values one by one. The domain matters for logs without IDs.
-NOT_BLOCKED_SQL = """(query_id || ' ' || domain) NOT IN (
+# Condition for a `query` row that `query_spike` counts: its lookup was neither blocked
+# nor for an unknown local name, such as the retry with the local search suffix that
+# follows a block. Its two parameters are the time window. A joined text key, because
+# SQLite searches a list of `(query_id, domain)` row values one by one. The domain
+# matters for logs without IDs.
+SPIKE_QUERY_SQL = """(query_id || ' ' || domain) NOT IN (
     SELECT query_id || ' ' || domain FROM dns_queries
-    WHERE rcode = 'BLOCKED' AND timestamp >= ? AND timestamp <= ?
+    WHERE rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN')
+      AND timestamp >= ? AND timestamp <= ?
 )"""
 
 
@@ -167,7 +170,7 @@ class DnsMixin:
             ).fetchone()
             return dict(row), is_new_domain
 
-    def count_recent_unblocked_queries(
+    def count_recent_spike_queries(
         self,
         *,
         client_mac: str | None,
@@ -175,7 +178,7 @@ class DnsMixin:
         since_iso: str,
         until_iso: str = LATEST,
     ) -> int:
-        """Count a client's queries, except those that were blocked locally."""
+        """Count a client's queries, except blocked lookups and unknown local names."""
         window = (since_iso, until_iso)
         with self._read_connection() as conn:
             if client_mac:
@@ -184,7 +187,7 @@ class DnsMixin:
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE action = 'query' AND (client_mac = ? OR client_ip = ?)
                       AND timestamp >= ? AND timestamp <= ?
-                      AND {NOT_BLOCKED_SQL}
+                      AND {SPIKE_QUERY_SQL}
                     """,
                     (client_mac, client_ip, *window, *window),
                 ).fetchone()
@@ -194,7 +197,7 @@ class DnsMixin:
                     SELECT COUNT(*) AS cnt FROM dns_queries
                     WHERE action = 'query' AND client_ip = ?
                       AND timestamp >= ? AND timestamp <= ?
-                      AND {NOT_BLOCKED_SQL}
+                      AND {SPIKE_QUERY_SQL}
                     """,
                     (client_ip, *window, *window),
                 ).fetchone()
@@ -306,7 +309,7 @@ class DnsMixin:
             buckets = max(span_minutes / 5.0, 1.0)
             return float(row["cnt"]) / buckets
 
-    def get_client_unblocked_bucket_counts(
+    def get_client_spike_bucket_counts(
         self,
         *,
         client_mac: str | None,
@@ -318,7 +321,7 @@ class DnsMixin:
     ) -> dict[int, int]:
         """Return ``{bucket_id: query_count}`` for a client over ``[since_iso, before_iso)``.
 
-        Leaves out blocked queries, like ``count_recent_unblocked_queries()``, which is
+        Leaves out the same queries as ``count_recent_spike_queries()``, which is
         compared with the baseline learned from these counts.
         """
         window = (since_iso, before_iso)
@@ -333,7 +336,7 @@ class DnsMixin:
                       AND (client_mac = ? OR client_ip = ?)
                       AND timestamp >= ? AND timestamp < ?
                       AND strftime('%s', timestamp) IS NOT NULL
-                      AND {NOT_BLOCKED_SQL}
+                      AND {SPIKE_QUERY_SQL}
                     GROUP BY bucket
                     """,
                     (client_mac, client_ip, *window, *window),
@@ -348,7 +351,7 @@ class DnsMixin:
                       AND client_ip = ?
                       AND timestamp >= ? AND timestamp < ?
                       AND strftime('%s', timestamp) IS NOT NULL
-                      AND {NOT_BLOCKED_SQL}
+                      AND {SPIKE_QUERY_SQL}
                     GROUP BY bucket
                     """,
                     (client_ip, *window, *window),

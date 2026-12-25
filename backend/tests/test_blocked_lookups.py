@@ -1,7 +1,11 @@
-"""Issue #54: lookups that the router blocks locally do not cause burst or canary alerts."""
+"""Lookups that the router blocks do not cause burst or canary alerts (issue #54).
+
+Nor do unknown local names cause a query spike (issue #104).
+"""
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import sqlite3
 import time
@@ -151,6 +155,51 @@ def test_blocked_retries_are_not_a_query_spike(db, ingest) -> None:
     assert alert["evidence"]["query_count_5m"] == 20
 
 
+def _blocked_with_retry(n: int, name: str = "ads.example.net") -> list[str]:
+    """A blocked lookup, and the retry with the local search suffix that follows it."""
+    return _lookup(n, name, "blocked") + _lookup(n + 1, f"{name}.lan", "blocked")
+
+
+def test_local_suffix_retries_are_not_a_query_spike(db, ingest) -> None:
+    db.update_settings({"query_spike_floor": 20})
+    mixed = [x for n in range(1, 20) for x in _lookup(n, "www.example.com", "cached")]
+    ingest(mixed + [x for n in range(100, 160, 2) for x in _blocked_with_retry(n)])
+    assert _alerts(db, "query_spike") == []
+
+    ingest(_lookup(200, "www.example.com", "cached"))
+    [alert] = _alerts(db, "query_spike")
+    assert alert["hit_count"] == 1
+    assert alert["evidence"]["query_count_5m"] == 20
+
+    ingest(_blocked_with_retry(300))  # Does not trigger the rule either
+    [alert] = _alerts(db, "query_spike")
+    assert alert["hit_count"] == 1
+
+
+@pytest.mark.parametrize("with_ids", [True, False])
+@pytest.mark.parametrize("address", ["192.168.1.77", "fd00::77"])
+def test_unknown_private_addresses_are_not_a_query_spike(db, address, with_ids) -> None:
+    """dnsmasq logs the query with the `.arpa` name, and its answer with the address."""
+    db.update_settings({"query_spike_floor": 5})
+    name = ipaddress.ip_address(address).reverse_pointer
+    for n in range(1, 11):
+        prefix = f"dnsmasq[1]: {n} {IP}/40000" if with_ids else "dnsmasq[1]:"
+        ingest_syslog_lines(db, [f"{prefix} query[PTR] {name} from {IP}"])
+        ingest_syslog_lines(db, [f"{prefix} config {address} is NXDOMAIN"])
+    ingest_syslog_lines(db, _lookup(50, "www.example.com", "cached"))
+    assert db.list_alerts(status="all") == []
+
+
+def test_known_local_names_still_count(db, ingest) -> None:
+    db.update_settings({"query_spike_floor": 20})
+    lines = []
+    for n in range(1, 21):
+        lines += [_query(n, "nas.lan"), f"dnsmasq[1]: {n} {IP}/40000 cached nas.lan is 192.168.1.5"]
+    ingest(lines)
+    [alert] = _alerts(db, "query_spike")
+    assert alert["evidence"]["query_count_5m"] == 20
+
+
 def test_queries_without_an_outcome_still_count(db, ingest) -> None:
     """dnsmasq logs `query is duplicate` for retries, and a line can get lost."""
     db.update_settings({"query_spike_floor": 20})
@@ -162,12 +211,14 @@ def test_queries_without_an_outcome_still_count(db, ingest) -> None:
     assert alert["evidence"]["query_count_5m"] == 20
 
 
-def test_baseline_learns_from_unblocked_queries_only(db) -> None:
+def test_baseline_leaves_out_the_same_queries(db) -> None:
     start = datetime(2026, 12, 7, 3, 0, tzinfo=timezone.utc)
     for bucket in range(6):
         at = (start + timedelta(minutes=5 * bucket)).isoformat()
         base = 1000 * bucket
-        lines = _lookups(base, 3, "forwarded") + _lookups(base + 100, 50, "blocked", "ads")
+        lines = _lookups(base, 3, "forwarded")
+        for n in range(base + 100, base + 200, 2):
+            lines += _blocked_with_retry(n)
         ingest_syslog_lines(db, lines, timestamp=at)
     baseline = db.query_baselines.get_client_baseline(MAC)
     slot = baseline.estimate_for_dt(start)
@@ -319,10 +370,10 @@ def test_queries_use_indexes(db) -> None:
     conn = db._read_conn()
     conn.set_trace_callback(seen.append)
     window = ("2026-12-01T00:00:00+00:00", "2026-12-02T00:00:00+00:00")
-    db.count_recent_unblocked_queries(
+    db.count_recent_spike_queries(
         client_mac=MAC, client_ip=IP, since_iso=window[0], until_iso=window[1]
     )
-    db.get_client_unblocked_bucket_counts(
+    db.get_client_spike_bucket_counts(
         client_mac=MAC, client_ip=IP, since_iso=window[0], before_iso=window[1]
     )
     db.get_recent_blocked_domains(MAC, *window)

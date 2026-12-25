@@ -339,6 +339,14 @@ def _is_local_lookup(domain: str) -> bool:
     return True
 
 
+def _asked_name(domain: str) -> str:
+    """Return the name in the query line: dnsmasq answers PTR lookups as an address."""
+    try:
+        return ipaddress.ip_address(domain).reverse_pointer
+    except ValueError:
+        return domain
+
+
 def parse_dnsmasq_line(line: str) -> ParsedDnsLine | None:
     raw = line.strip()[:MAX_SYSLOG_LINE_CHARS]
     if not raw or "dnsmasq" not in raw:
@@ -370,7 +378,7 @@ def parse_dnsmasq_line(line: str) -> ParsedDnsLine | None:
             action="reply" if local_miss else "blocked",
             query_id=m.group("qid") or "",
             client_ip=m.group("extra_ip") or "",
-            domain=domain,
+            domain=_asked_name(domain) if local_miss else domain,
             rcode="LOCAL_NXDOMAIN" if local_miss else "BLOCKED",
             upstream_or_reply=reply,
             raw_line=raw,
@@ -602,7 +610,8 @@ def store_dns_line(
         parsed.client_ip, parsed.query_id, query_row["domain"]
     )
     if answered is not None and parsed.action != "blocked":
-        alerts += evaluate_unblocked_query(db, *answered, **notify)
+        local_miss = parsed.rcode == "LOCAL_NXDOMAIN"
+        alerts += evaluate_unblocked_query(db, *answered, local_miss=local_miss, **notify)
     return alerts
 
 

@@ -506,7 +506,7 @@ class QuerySpikeBaselineStore:
         start_iso = bucket_start_iso(query_start_bucket)
         end_iso = bucket_start_iso(cutoff_bucket + 1)
 
-        client_counts = self._db.get_client_unblocked_bucket_counts(
+        client_counts = self._db.get_client_spike_bucket_counts(
             client_mac=client_mac,
             client_ip=client_ip,
             since_iso=start_iso,

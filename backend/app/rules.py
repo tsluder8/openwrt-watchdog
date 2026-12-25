@@ -808,12 +808,17 @@ def evaluate_unblocked_query(
     query_row: dict[str, Any],
     is_new_domain: bool,
     *,
+    local_miss: bool = False,
     webhook_url: str = "",
     webhook_format: str = "generic",
     sse_hub: SSEHub | None = None,
     read_cache: SingleFlightTTLCache | None = None,
 ) -> list[dict[str, Any]]:
-    """Run the rules that ignore blocked lookups, for a query that was not blocked."""
+    """Run the rules that ignore blocked lookups, for a query that was not blocked.
+
+    ``local_miss`` means the router answered that it does not know this local name.
+    ``query_spike`` ignores such a query too.
+    """
     created_alerts: list[dict[str, Any]] = []
     ts = str(query_row["timestamp"])
     client_ip = str(query_row.get("client_ip") or "")
@@ -967,7 +972,7 @@ def evaluate_unblocked_query(
                 _dispatch_alert_notifications(db, eff_url, alert, eff_fmt, settings=settings)
 
     # Rule F: Time-of-week log1p(x) Welford->EWMA per-device query volume spike (5 min)
-    if client_key:
+    if client_key and not local_miss:
         # Always advance the 168-slot baseline so diurnal/weekly patterns warm up
         # even during first-run learning mode or temporary mute windows.
         estimate = db.query_baselines.evaluate_client(
@@ -980,7 +985,7 @@ def evaluate_unblocked_query(
             rule_id="query_spike", client_mac=client_mac, domain=domain
         ):
             five_min_ago = _minutes_ago_iso(ts, 5)
-            recent_count = db.count_recent_unblocked_queries(
+            recent_count = db.count_recent_spike_queries(
                 client_mac=client_mac,
                 client_ip=client_ip,
                 since_iso=five_min_ago,
@@ -1016,7 +1021,8 @@ def evaluate_unblocked_query(
                         rule_id="query_spike",
                         title=f"DNS query spike from {label} ({recent_count} queries in 5 min)",
                         summary=(
-                            f"Device {label} ({client_ip}) issued {recent_count} DNS queries in 5 minutes, not counting blocked ones "
+                            f"Device {label} ({client_ip}) issued {recent_count} DNS queries in 5 minutes, "
+                            "not counting blocked ones and unknown local names "
                             f"(threshold: {dynamic_threshold}, time-of-week 5m baseline: {estimate.baseline_5m:.1f}, "
                             f"slot {estimate.slot}/168)."
                         ),
