@@ -155,6 +155,14 @@ def test_blocked_lookups_use_the_partial_index(db: WatchdogDB) -> None:
         assert "(rcode=? AND timestamp>? AND timestamp<?)" in steps[0]
 
 
+def test_device_list_uses_the_partial_index(db: WatchdogDB) -> None:
+    (sql,) = _dns_statements(db, db.list_devices)
+    plan = [str(r["detail"]) for r in db._conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    steps = [step for step in plan if RCODE_INDEX in step]
+    assert len(steps) == 1, plan
+    assert "(rcode=? AND timestamp>?)" in steps[0]
+
+
 def test_other_rcodes_are_counted_too(db: WatchdogDB) -> None:
     _add(db, "a.example", rcode="NOERROR")
     since = (utc_now() - timedelta(hours=1)).isoformat()

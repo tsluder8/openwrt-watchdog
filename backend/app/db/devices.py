@@ -9,7 +9,7 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.db.schema import _parse_iso_dt, utc_now, utc_now_iso
+from app.db.schema import INDEXED_RCODE_SQL, _parse_iso_dt, utc_now, utc_now_iso
 
 # A weak claim (e.g. a STALE neighbor entry) cannot take an address from another
 # device that was seen holding it this recently.
@@ -615,7 +615,7 @@ class DevicesMixin:
                     ) AS queries_24h,
                     (
                         SELECT COUNT(*) FROM dns_queries q
-                        WHERE q.rcode = 'NXDOMAIN'
+                        WHERE q.rcode = 'NXDOMAIN' AND q.{INDEXED_RCODE_SQL}
                           AND (q.client_mac = d.mac OR (q.client_mac IS NULL AND q.client_ip = d.ip))
                           AND q.timestamp >= ?
                     ) AS nxdomain_24h,

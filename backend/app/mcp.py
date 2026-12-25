@@ -210,7 +210,10 @@ MCP_TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
                 "search": {
                     "type": "string",
                     "maxLength": 255,
-                    "description": "Substring filter across domain, client IP, and raw line.",
+                    "description": (
+                        "Substring filter across domain, client IP, upstream or reply, and "
+                        "the original log line, which is kept for about 24 hours."
+                    ),
                 },
                 "client_ip": {
                     "type": "string",
