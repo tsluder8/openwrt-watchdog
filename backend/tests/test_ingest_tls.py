@@ -477,7 +477,7 @@ def test_stalled_handshakes_are_limited_and_dropped(
         # This address used up its share, but another one is served right away.
         with socket.create_connection(("127.0.0.1", server.port), timeout=1) as extra:
             assert _closed_by_server(extra)
-        assert "refused one from 127.0.0.1" in caplog.text
+        _wait_until(lambda: "refused one from 127.0.0.1" in caplog.text)
         raw = socket.create_connection(
             ("127.0.0.1", server.port), timeout=1, source_address=("127.0.0.2", 0)
         )

@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import sqlite3
+import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.db.schema import (
+    CREATE_RCODE_INDEX_SQL,
+    RAW_LINE_HOURS,
+    RCODE_INDEX,
     OPENWRT_UPDATE_RULE_ID,
     DEFAULT_APP_SETTINGS,
     WIREGUARD_DAILY_RETENTION_DAYS,
@@ -16,6 +22,30 @@ from app.db.schema import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Rows deleted per transaction, and the pause after it, so that new logs get their turn.
+PRUNE_BATCH_ROWS = 1000
+PRUNE_PAUSE_SECONDS = 0.005
+# Rows read at a time before the index is built.
+READ_AHEAD_ROWS = 50_000
+
+
+def _stop_when_closed(method: Callable[..., int]) -> Callable[..., int]:
+    """End background work quietly, with 0, once the database is closed on shutdown.
+
+    The app does not wait for it. The next start does what is left.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: MaintenanceMixin, *args: object, **kwargs: object) -> int:
+        try:
+            return method(self, *args, **kwargs)
+        except sqlite3.ProgrammingError:
+            if self._closed:
+                return 0
+            raise
+
+    return wrapper
 
 
 class MaintenanceMixin:
@@ -85,6 +115,79 @@ class MaintenanceMixin:
             )
         return expired
 
+    def _delete_in_batches(self, table: str, where: str, order: str, value: object) -> int:
+        """Delete the rows that match, oldest first, in short transactions."""
+        deleted = 0
+        while True:
+            with self._lock:
+                count = self._conn.execute(
+                    f"""
+                    DELETE FROM {table} WHERE id IN (
+                        SELECT id FROM {table} WHERE {where} ORDER BY {order} LIMIT ?
+                    )
+                    """,
+                    (value, PRUNE_BATCH_ROWS),
+                ).rowcount
+            deleted += count
+            if count < PRUNE_BATCH_ROWS:
+                return deleted
+            time.sleep(PRUNE_PAUSE_SECONDS)
+
+    def _prune_raw_lines(self, now: datetime) -> int:
+        """Delete the original DNS lines from before the last ``RAW_LINE_HOURS``.
+
+        By row ID, which frees whole pages for new rows. A line that arrived late stays
+        until its neighbors go. A row whose time is over a day ahead does not hold older
+        ones back. A smaller lead counts as recent: clocks differ a little, and new rows
+        can arrive after ``now`` was read.
+        """
+        since = (now - timedelta(hours=RAW_LINE_HOURS)).isoformat()
+        until = (now + timedelta(hours=24)).isoformat()
+        with self._read_connection() as conn:
+            first_kept = conn.execute(
+                """
+                SELECT COALESCE(
+                    (SELECT MIN(+id) FROM dns_queries WHERE timestamp >= ? AND timestamp <= ?),
+                    (SELECT MAX(id) + 1 FROM dns_raw_lines),
+                    0
+                )
+                """,
+                (since, until),
+            ).fetchone()[0]
+        return self._delete_in_batches("dns_raw_lines", "id < ?", "id", first_kept)
+
+    @_stop_when_closed
+    def upgrade_rcode_index(self) -> int:
+        """Replace the ``rcode`` index of Watchdog 0.8.0 and older with a smaller one.
+
+        Run it in the background after startup. Building the index makes new logs wait, so
+        the table is read into the system's cache first, which does not. If interrupted,
+        the next start does what is left. Until then, reads use the old index.
+        """
+        with self._read_connection() as conn:
+            indexes = {r["name"] for r in conn.execute("PRAGMA index_list(dns_queries)")}
+            first, last = conn.execute(
+                "SELECT (SELECT MIN(id) FROM dns_queries), (SELECT MAX(id) FROM dns_queries)"
+            ).fetchone()
+        if RCODE_INDEX not in indexes:
+            for start in range(first or 0, (last or 0) + 1, READ_AHEAD_ROWS):
+                with self._read_connection() as conn:
+                    conn.execute(
+                        "SELECT COUNT(*) FROM dns_queries WHERE id >= ? AND id < ?",
+                        (start, start + READ_AHEAD_ROWS),
+                    ).fetchone()
+            self._change_index(CREATE_RCODE_INDEX_SQL)
+        if "idx_dns_queries_rcode" in indexes:
+            self._change_index("DROP INDEX IF EXISTS idx_dns_queries_rcode")
+        return 0
+
+    def _change_index(self, sql: str) -> None:
+        with self._lock:
+            started = time.monotonic()
+            self._conn.execute(sql)
+            logger.info("Changed a DNS index in %.1f s", time.monotonic() - started)
+
+    @_stop_when_closed
     def prune_old_records(
         self,
         retention_days: int,
@@ -92,20 +195,25 @@ class MaintenanceMixin:
         wg_raw_retention_days: int = WIREGUARD_RAW_RETENTION_DAYS,
         wg_daily_retention_days: int = WIREGUARD_DAILY_RETENTION_DAYS,
     ) -> int:
+        """Delete old rows and return the number of DNS rows deleted.
+
+        Original DNS lines go after ``RAW_LINE_HOURS``, even if ``retention_days`` is 0,
+        which keeps everything else.
+        """
+        now = utc_now()
+        raw_deleted = self._prune_raw_lines(now)
         if retention_days <= 0:
             return 0
-        now = utc_now()
         self.auto_expire_stale_alerts(now=now)
         cutoff = (now - timedelta(days=retention_days)).isoformat()
         wg_raw_cutoff = (now - timedelta(days=max(1, wg_raw_retention_days))).isoformat()
         wg_daily_days = max(retention_days, max(30, wg_daily_retention_days))
         wg_daily_cutoff_day = (now - timedelta(days=wg_daily_days)).strftime("%Y-%m-%d")
+        deleted = self._delete_in_batches(
+            "dns_queries", "timestamp < ?", "timestamp", cutoff
+        )
         with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM dns_queries WHERE timestamp < ?", (cutoff,)
-            )
-            deleted = cur.rowcount
-            extra_deleted = 0
+            extra_deleted = raw_deleted
             extra_deleted += self._conn.execute(
                 "DELETE FROM device_domains WHERE last_seen < ?", (cutoff,)
             ).rowcount
@@ -197,8 +305,10 @@ class MaintenanceMixin:
         return True
 
     def _should_vacuum(self, page_count: int, freelist_count: int) -> bool:
+        # Bigger databases reuse their free pages but never shrink by themselves: new logs
+        # would wait too long, and VACUUM builds the copy in memory, which is limited.
         return (
-            page_count > 0
+            0 < page_count - freelist_count <= self.VACUUM_MAX_USED_PAGES
             and freelist_count > self.VACUUM_MIN_FREELIST_PAGES
             and (freelist_count / page_count) > self.VACUUM_MIN_FREELIST_RATIO
         )

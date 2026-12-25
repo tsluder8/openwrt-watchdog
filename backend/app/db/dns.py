@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from collections import OrderedDict
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from typing import Any, Sequence
 
 from app.db.devices import _is_device_online
-from app.db.schema import _parse_iso_dt, utc_now, utc_now_iso
+from app.db.schema import (
+    INDEXED_RCODE_SQL,
+    INDEXED_RCODES,
+    _parse_iso_dt,
+    utc_now,
+    utc_now_iso,
+)
 from app.doh import (
     describe_upstream,
     doh_upstream_names,
@@ -30,9 +38,9 @@ LATEST = "9999"
 # follows a block. Its two parameters are the time window. A joined text key, because
 # SQLite searches a list of `(query_id, domain)` row values one by one. The domain
 # matters for logs without IDs.
-SPIKE_QUERY_SQL = """(query_id || ' ' || domain) NOT IN (
+SPIKE_QUERY_SQL = f"""(query_id || ' ' || domain) NOT IN (
     SELECT query_id || ' ' || domain FROM dns_queries
-    WHERE rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN')
+    WHERE rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN') AND {INDEXED_RCODE_SQL}
       AND timestamp >= ? AND timestamp <= ?
 )"""
 
@@ -114,13 +122,14 @@ class DnsMixin:
     ) -> tuple[dict[str, Any], bool]:
         domain_norm = domain.strip().lower().rstrip(".")
         client_key = client_mac or client_ip
-        with self._lock:
+        # One commit for the row, its original line, and the counters.
+        with self._lock, nullcontext() if self._conn.in_transaction else self.savepoint():
             cur = self._conn.execute(
                 """
                 INSERT INTO dns_queries (
                     timestamp, query_id, client_ip, client_mac, query_type, domain,
-                    action, rcode, domain_tag, upstream_or_reply, raw_line
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    action, rcode, domain_tag, upstream_or_reply
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     timestamp,
@@ -133,10 +142,14 @@ class DnsMixin:
                     rcode,
                     domain_tag,
                     upstream_or_reply,
-                    raw_line,
                 ),
             )
             row_id = int(cur.lastrowid)
+            if raw_line:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO dns_raw_lines (id, raw_line) VALUES (?, ?)",
+                    (row_id, raw_line),
+                )
 
             is_new_domain = False
             if action == "query" and client_key and domain_norm:
@@ -173,7 +186,7 @@ class DnsMixin:
             row = self._conn.execute(
                 "SELECT * FROM dns_queries WHERE id = ?", (row_id,)
             ).fetchone()
-            return dict(row), is_new_domain
+            return {**dict(row), "raw_line": raw_line}, is_new_domain
 
     def count_recent_spike_queries(
         self,
@@ -217,30 +230,32 @@ class DnsMixin:
         client_ip: str | None = None,
         until_iso: str = LATEST,
     ) -> int:
+        # SQLite uses the partial index only if the query repeats its condition.
+        indexed = f"AND {INDEXED_RCODE_SQL}" if rcode in INDEXED_RCODES else ""
         with self._read_connection() as conn:
             if client_mac:
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE rcode = ? AND (client_mac = ? OR client_ip = ?)
+                    WHERE rcode = ? {indexed} AND (client_mac = ? OR client_ip = ?)
                       AND timestamp >= ? AND timestamp <= ?
                     """,
                     (rcode, client_mac, client_ip or "", since_iso, until_iso),
                 ).fetchone()
             elif client_ip:
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE rcode = ? AND client_ip = ?
+                    WHERE rcode = ? {indexed} AND client_ip = ?
                       AND timestamp >= ? AND timestamp <= ?
                     """,
                     (rcode, client_ip, since_iso, until_iso),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE rcode = ? AND timestamp >= ? AND timestamp <= ?
+                    WHERE rcode = ? {indexed} AND timestamp >= ? AND timestamp <= ?
                     """,
                     (rcode, since_iso, until_iso),
                 ).fetchone()
@@ -512,9 +527,9 @@ class DnsMixin:
         """Return the domains that were blocked locally for a client (MAC or IP)."""
         with self._read_connection() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT DISTINCT domain FROM dns_queries
-                WHERE rcode = 'BLOCKED' AND timestamp >= ? AND timestamp <= ?
+                WHERE rcode = 'BLOCKED' AND {INDEXED_RCODE_SQL} AND timestamp >= ? AND timestamp <= ?
                   AND (? IN (client_mac, client_ip) OR client_ip = '')
                 """,
                 (since_iso, until_iso, client_key),
@@ -606,7 +621,27 @@ class DnsMixin:
             ).fetchone()
             if row is None:
                 return None
-            return self._with_upstream_names([dict(row)], conn)[0]
+            return self._with_upstream_names(self._with_raw_lines([row], conn), conn)[0]
+
+    @staticmethod
+    def _with_raw_lines(
+        rows: Sequence[sqlite3.Row], conn: sqlite3.Connection
+    ) -> list[dict[str, Any]]:
+        """Return ``dns_queries`` rows with their original line, or ``""`` if it is gone.
+
+        Rows stored by Watchdog 0.8.0 or older still have it in the row itself.
+        """
+        result = [dict(row) for row in rows]
+        missing = {row["id"]: row for row in result if not row["raw_line"]}
+        for row_id, raw_line in conn.execute(
+            """
+            SELECT id, raw_line FROM dns_raw_lines
+            WHERE id IN (SELECT value FROM json_each(?))
+            """,
+            (json.dumps(list(missing)),),
+        ):
+            missing[row_id]["raw_line"] = raw_line
+        return result
 
     @staticmethod
     def _doh_upstream_names(conn: sqlite3.Connection) -> dict[str, str]:
@@ -679,9 +714,15 @@ class DnsMixin:
         clauses: list[str] = []
         params: list[Any] = []
         if search:
-            clauses.append("(domain LIKE ? OR client_ip LIKE ? OR raw_line LIKE ?)")
-            like = f"%{search.strip()}%"
-            params.extend([like, like, like])
+            # The reply is also searched on its own: the original line, which has it too,
+            # is gone after a day. `MIN(id)` skips looking for the lines of older rows.
+            clauses.append(
+                "(domain LIKE ? OR client_ip LIKE ? OR upstream_or_reply LIKE ?"
+                " OR raw_line LIKE ? OR (id >= (SELECT MIN(id) FROM dns_raw_lines)"
+                " AND (SELECT r.raw_line FROM dns_raw_lines r"
+                " WHERE r.id = dns_queries.id) LIKE ?))"
+            )
+            params.extend([f"%{search.strip()}%"] * 5)
         if client_ip:
             clauses.append("client_ip = ?")
             params.append(client_ip.strip())
@@ -729,6 +770,16 @@ class DnsMixin:
             return where, params
         return f"{where} AND {FIRST_ID_SQL}", [*params, since]
 
+    @staticmethod
+    def _count_where(where: str, outcome: str | None) -> str:
+        """Let a count use the partial index, which a newest-first read must not do.
+
+        That read stops after one page, but with the index it would sort every match.
+        """
+        if (outcome or "").strip().upper() not in INDEXED_RCODES:
+            return where
+        return where.replace("UPPER(rcode) = ?", f"rcode = ? AND {INDEXED_RCODE_SQL}")
+
     def list_dns_logs(
         self,
         *,
@@ -763,7 +814,7 @@ class DnsMixin:
                 f"SELECT * FROM dns_queries {where} ORDER BY id DESC LIMIT ?",
                 [*params, limit],
             ).fetchall()
-            return self._with_upstream_names([dict(r) for r in rows], conn)
+            return self._with_upstream_names(self._with_raw_lines(rows, conn), conn)
 
     @staticmethod
     def _correlate_dns_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -910,11 +961,12 @@ class DnsMixin:
             client_ip=client_ip,
             client_mac=client_mac,
         )
+        count_where = self._count_where(where, outcome)
         with self._read_connection() as conn:
             if not grouped:
                 total = int(
                     conn.execute(
-                        f"SELECT COUNT(*) FROM dns_queries {where}", params
+                        f"SELECT COUNT(*) FROM dns_queries {count_where}", params
                     ).fetchone()[0]
                 )
                 rows = conn.execute(
@@ -922,7 +974,9 @@ class DnsMixin:
                     [*page_params, limit, offset],
                 ).fetchall()
                 return {
-                    "items": self._with_upstream_names([dict(r) for r in rows], conn),
+                    "items": self._with_upstream_names(
+                        self._with_raw_lines(rows, conn), conn
+                    ),
                     "total": total,
                     "limit": limit,
                     "offset": offset,
@@ -933,7 +987,7 @@ class DnsMixin:
                 conn.execute(
                     f"""
                     SELECT COUNT(*) FROM (
-                        SELECT 1 FROM dns_queries {where}
+                        SELECT 1 FROM dns_queries {count_where}
                         GROUP BY CASE
                             WHEN query_id != '' THEN query_id || '|' || domain || '|' || substr(timestamp, 1, 13)
                             ELSE CAST(id AS TEXT)
@@ -948,7 +1002,7 @@ class DnsMixin:
                 f"SELECT * FROM dns_queries {page_where} ORDER BY id DESC LIMIT ?",
                 [*page_params, fetch_limit],
             ).fetchall()
-            correlated = self._correlate_dns_rows([dict(r) for r in rows])
+            correlated = self._correlate_dns_rows(self._with_raw_lines(rows, conn))
             page = self._with_upstream_names(
                 correlated[offset : offset + limit], conn
             )

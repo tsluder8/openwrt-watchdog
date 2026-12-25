@@ -17,7 +17,7 @@ This project collects OpenWrt `dnsmasq` query/reply logs (`log-queries=extra`) a
   - `backend/app/db/telemetry.py` — Router snapshots, Ethernet ports, Wi-Fi clients/radios/RSSI/roaming, WireGuard delta/daily history, and WAN probes/outages.
   - `backend/app/db/sessions.py` — Stored "stay signed in" dashboard sessions (hashes only).
   - `backend/app/db/log_batches.py` — Received ranges and gaps of numbered router log entries (`log_sources`, `log_gaps`).
-  - `backend/app/db/maintenance.py` — Retention pruning, stale alert auto-expiry, WAL `TRUNCATE` checkpoint, and conditional `VACUUM`.
+  - `backend/app/db/maintenance.py` — Retention pruning in short transactions, stale alert auto-expiry, WAL `TRUNCATE` checkpoint, conditional `VACUUM` (only up to 128 MiB of data), and the one-time `rcode` index upgrade.
 - `backend/app/baselines.py` — Pure-Python `math` 168 hour-of-week `log1p(x)` baseline engine (`SlotStats`, `ClientBaseline`, `QuerySpikeBaselineStore`) with exact Welford warmup transitioning to slow EWMA, collector-offline gap immunity, and periodic/batched SQLite flushing.
 - `backend/app/ingest.py` — `dnsmasq` (standard & `log-queries=extra`) and `hostapd` syslog parsers, UDP listener (`:5514`), DHCP lease importer, and passive router telemetry importer (`/proc`, `/sys`, `ubus`, `iwinfo`, `ip neigh`, `bridge fdb` / `brctl showmacs`, `/tmp/hosts/odhcpd`, `wg`).
 - `backend/app/oui_data.py` — Offline IEEE OUI vendor prefix table (zero external dependencies).
@@ -102,10 +102,23 @@ Parsed `dnsmasq` transactions (`log-queries=extra` attributes `client_ip`/`clien
 | `query_type` | TEXT | DNS record type (`A`, `AAAA`, `HTTPS`, `TXT`, `SRV`, etc.) |
 | `domain` | TEXT | Lowercased FQDN |
 | `action` | TEXT | `query`, `forwarded`, `cached`, `reply`, `blocked` |
-| `rcode` | TEXT | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, `REFUSED`, `NODATA`, `BLOCKED`, `LOCAL_NXDOMAIN` (unknown LAN name or private reverse lookup answered locally by `dnsmasq`; `action = 'reply'`, excluded from blocked/error stats, `nxdomain_burst`, and `query_spike`). For a private reverse lookup, `domain` is the `.arpa` name that was asked, while `raw_line` has the address `dnsmasq` logs; older rows have the address in `domain` too. Rows ingested before this value existed are stored as `blocked`/`BLOCKED`. |
+| `rcode` | TEXT | `NOERROR`, `NXDOMAIN`, `SERVFAIL`, `REFUSED`, `NODATA`, `BLOCKED`, `LOCAL_NXDOMAIN` (unknown LAN name or private reverse lookup answered locally by `dnsmasq`; `action = 'reply'`, excluded from blocked/error stats, `nxdomain_burst`, and `query_spike`). For a private reverse lookup, `domain` is the `.arpa` name that was asked, while the original line has the address `dnsmasq` logs; older rows have the address in `domain` too. Rows ingested before this value existed are stored as `blocked`/`BLOCKED`. |
 | `domain_tag` | TEXT | Local tag (`Telemetry`, `Tracker`, `DoH Canary`, `Infra/NTP`, `DDNS`, `High-Entropy`, `Risk TLD`, `Local Threat`) |
 | `upstream_or_reply` | TEXT | Upstream resolver (`action = 'forwarded'`) or resolved IP/status. Always the raw `dnsmasq` value: `127.0.0.1#5053` is a local listener such as `https-dns-proxy` on port 5053. The API, MCP tools, and Explain look up names at read time from the latest non-empty `router_snapshots.doh_listeners_json`, adding `upstream_provider` (e.g. `Cloudflare`) and `upstream_transport` (`doh`, `plain` for a public resolver IP, or `null` when unknown). Remapping a port therefore relabels its older rows. |
+| `raw_line` | TEXT | Empty in rows stored by versions after 0.8.0: the original line is in `dns_raw_lines`. Rows from 0.8.0 or older keep theirs here until retention deletes them |
+
+`idx_dns_queries_rcode_lookup` covers only `BLOCKED`, `LOCAL_NXDOMAIN`, `NXDOMAIN`, and `SERVFAIL`. SQLite uses it only if the query repeats its condition: `rcode = 'NXDOMAIN' AND rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN', 'NXDOMAIN', 'SERVFAIL')`. It replaces `idx_dns_queries_rcode` from 0.8.0 and older, which held every row. After an upgrade, the change runs once in the background.
+
+### `dns_raw_lines`
+The original syslog line of recent `dns_queries` rows, kept for 24 hours. `prune_old_records()` deletes older ones when it runs (at startup and every 6 hours), so a line can stay up to 6 hours longer. This also happens with `WATCHDOG_RETENTION_DAYS=0`, which keeps everything else.
+| Column | Type | Description |
+|---|---|---|
+| `id` | INTEGER PK | `dns_queries.id` |
 | `raw_line` | TEXT | Original syslog line. Lines from UDP start with a priority, time, and sometimes a hostname (`<30>Dec 21 23:49:30 `). Lines received in a log batch start with the program name (`dnsmasq[1]: `) |
+
+- The API, MCP tools, and JSON export return it as `raw_line`, or `""` once it is gone. In SQL, use `LEFT JOIN dns_raw_lines r ON r.id = q.id` and `COALESCE(NULLIF(q.raw_line, ''), r.raw_line, '')`, which also covers rows from 0.8.0 or older.
+- Search covers the domain, client IP, and `upstream_or_reply` of every row, and the original line while it exists.
+- A `suspicious_domain` alert keeps its own copy of the line in `evidence_json`.
 
 ### `device_domains`
 Tracks `(client_key, domain)` first/last seen and `query_count` to detect newly seen domains and subdomain fanout cheaply.
@@ -420,7 +433,14 @@ The dashboard's composite Network Health Score (`0–100`; `>= 85` Healthy, `60�
 - **Syslog timestamps:** `ingest_syslog_lines()` parses RFC 5424/ISO-8601 timestamps with explicit timezone offsets into UTC; RFC 3164 timestamps are parsed only when `WATCHDOG_SYSLOG_TZ` is configured (otherwise collector UTC ingest time is used).
 - **Log batches (routers in encrypted mode):** `openwrt-shipper.sh --push-logs` polls `logd` about every 5 seconds and uploads new entries, instead of UDP. After downtime it sends what `logd` still holds, at most about 4,000 lines (less if lines are long). `POST /api/ingest/logs` on `:8081` and `:8443` accepts the numbered entries. Missing entries become `log_gaps`. Format: docstring of `backend/app/log_batches.py`.
 - **Batch timestamps:** each entry keeps its own time. If the router's clock is more than 60 seconds off, its times are shifted to host time. Entries from before the router's clock was set (1970 or an old date) are shifted as a group. No stored time is before the router's start or after arrival. `WATCHDOG_SYSLOG_TZ` does not apply.
-- **UDP and batches at once:** a line that arrives both ways within 30 seconds of the same message is stored once. The row that came first stays, and loses its syslog prefix in `raw_line` if that was UDP. Two exceptions: a wrong `WATCHDOG_SYSLOG_TZ` or a restart of Watchdog in that moment can store a line twice, and if an access point sends UDP while the router sends batches, an identical `hostapd` message from both within 30 seconds counts once.
+- **UDP and batches at once:** a line that arrives both ways within 30 seconds of the same message is stored once. The row that came first stays, and loses its syslog prefix in the original line if that was UDP. Exceptions: a batch entry can no longer be matched, and is stored again, if its UDP copy is more than 24 hours old, because the original line is gone; a wrong `WATCHDOG_SYSLOG_TZ` or a restart of Watchdog in that moment can store a line twice, and if an access point sends UDP while the router sends batches, an identical `hostapd` message from both within 30 seconds counts once.
+
+- **File size:** SQLite reuses the space of deleted rows, so the file stops growing once the retention period is full. It does not shrink by itself above 128 MiB of data, because `VACUUM` stops log collection while it runs and builds its copy in memory. To shrink a big file once, for example after lowering `WATCHDOG_RETENTION_DAYS`, ask the user to do it while Watchdog is stopped (about 10 seconds per GB on an SSD). It needs free disk space of about twice the current file size. After an upgrade from 0.8.0 or older, it saves most once a full retention period has passed, because older rows still hold their original lines until then:
+  ```bash
+  podman stop -t 5 openwrt-watchdog &&
+    SQLITE_TMPDIR=data sqlite3 data/watchdog.db "VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"
+  ```
+  Then start Watchdog as described in `AGENTS.md`.
 
 ---
 
@@ -564,19 +584,21 @@ GROUP BY rcode ORDER BY hits DESC;
 
 SELECT COALESCE(client_mac, client_ip) AS client, COUNT(*) AS nxdomains
 FROM dns_queries
-WHERE rcode = 'NXDOMAIN' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
+WHERE rcode = 'NXDOMAIN' AND rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN', 'NXDOMAIN', 'SERVFAIL')
+  AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 GROUP BY client ORDER BY nxdomains DESC LIMIT 15;
 
 -- Top blocked domains (24h)
 SELECT domain, COUNT(*) AS hits, COUNT(DISTINCT client_ip) AS clients
 FROM dns_queries
-WHERE rcode = 'BLOCKED' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
+WHERE rcode = 'BLOCKED' AND rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN', 'NXDOMAIN', 'SERVFAIL')
+  AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 GROUP BY domain ORDER BY hits DESC LIMIT 25;
 
 -- Recent blocked lookups for one device (broken site or app)
 SELECT timestamp, domain, query_type
 FROM dns_queries
-WHERE client_ip = '192.168.1.119' AND rcode = 'BLOCKED'
+WHERE client_ip = '192.168.1.119' AND rcode = 'BLOCKED' AND rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN', 'NXDOMAIN', 'SERVFAIL')
   AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 minutes')
 ORDER BY timestamp DESC LIMIT 50;
 
