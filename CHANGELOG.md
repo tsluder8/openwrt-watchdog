@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**New**
+
+- **Glyph navigation (mobile bottom bar & desktop left rail):** Watchdog now uses a unified docked translucent glass navigation system with custom duotone glyphs and crisp labels. On small screens, a bottom bar pins **Overview**, **Router**, **Devices**, **Alerts** (with live count badge), and a **More** sheet for **Topology**, **DNS**, **Agent Context**, and quick controls. On wider screens, a compact left glyph rail replaces the second top tab row so all 7 views stay one click away while reclaiming vertical space.
+
 ## 0.9.0 - 2026-12-25
 
 Watchdog is faster and smaller: the 24-hour and 7-day views load much quicker, and the database and container image take less space. You do not need to copy the router script again or change a setting.

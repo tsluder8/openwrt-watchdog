@@ -16,7 +16,7 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-![Overview tab with a health score of 88, 24-hour WAN throughput, latency, router load, memory and temperature, and the state of each Ethernet port](./docs/screenshots/overview-hero.png)
+![Overview tab with the left glyph rail, a health score of 90, 24-hour WAN throughput, latency, router load, memory and temperature, and the state of each Ethernet port](./docs/screenshots/overview-hero.png)
 
 OpenWrt Watchdog is for people who run OpenWrt at home and have an always-on (or mostly on) Linux machine. The router sends its logs and status to that machine, which stores them in SQLite, checks them against 13 fixed rules, and shows the result in a web dashboard.
 
@@ -107,7 +107,7 @@ See which device is on which Wi-Fi band or Ethernet port. Watchdog spots ports t
 
 Rules cover suspicious domains, DNS tunneling, unusual lookup volume, new devices, WAN outages, router heat and memory, and Wi-Fi problems. Acknowledge, mute, or allowlist from the list. Alerts can also go to a webhook, ntfy, Discord, Slack, or your phone. [All 13 rules](./NETWORK_CONTEXT.md#3-deterministic-rules-backendapprulespy)
 
-![Alerts tab with seven alerts grouped by rule, from suspicious to normal, each with Explain, Ack and Mute buttons](./docs/screenshots/alerts-triage.png)
+![Alerts tab with open alerts from suspicious to normal, each with Explain, Mute and Ack buttons](./docs/screenshots/alerts-triage.png)
 
 ### DNS history per device
 
@@ -126,6 +126,14 @@ Name, categorize, and annotate devices, and look back over 24 hours of Wi-Fi sig
 **Explain** turns an alert, device, or set of lookups into a Markdown prompt with the evidence, plus commands to block a domain and undo it. Nothing is sent until you paste it somewhere, and Watchdog never runs those commands itself. You can also [open it in a local agent or connect over MCP](./docs/ai-agents.md).
 
 ![Explain window for a suspicious domain alert with buttons to launch an agent, copy the prompt or download it, and commands to block two domains](./docs/screenshots/explain-modal.png)
+
+### Made for desktop and phone
+
+On desktop, a compact docked glass left glyph rail keeps all seven views one click away while leaving full width for tables and charts. On phones and home-screen installs, it switches to a docked glass bottom bar with **Overview**, **Router**, **Devices**, **Alerts**, and a **More** sheet for **Topology**, **DNS**, **Agent Context**, and quick controls.
+
+<p align="center">
+  <img src="./docs/screenshots/mobile-nav.png" width="320" alt="Mobile Overview screen with a streamlined top bar, Network Health score, 24-hour WAN throughput chart, and docked glass bottom navigation bar with Overview, Router, Devices, Alerts, and More">
+</p>
 
 Also included: WireGuard transfer history for 24 hours, 7 days, and 30 days, WAN outage history, live updates, a `Ctrl`/`Cmd`+`K` search, and an optional [Popular services](./docs/configuration.md#popular-services) panel.
 

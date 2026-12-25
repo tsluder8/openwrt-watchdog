@@ -29,7 +29,9 @@ import {
 import { AdminLoginScreen } from "./components/AdminLoginScreen";
 import { AlreadySignedIn, PairDeviceScreen } from "./components/PairDeviceScreen";
 import { CommandPalette } from "./components/CommandPalette";
+import { DesktopGlyphRail } from "./components/DesktopGlyphRail";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { MobileBottomNav } from "./components/MobileBottomNav";
 import { NetworkHealthCard } from "./components/NetworkHealthCard";
 import { OpenAccessNotice } from "./components/OpenAccessNotice";
 import { PlainPortsNotice } from "./components/PlainPortsNotice";
@@ -891,15 +893,29 @@ export default function App({ initialPairingCode = null }: Props) {
   ).length;
 
   return (
-    <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)]">
+    <div className="min-h-screen bg-[var(--bg)] text-[var(--fg)] md:pl-[76px]">
+      <DesktopGlyphRail
+        activeTab={tab}
+        onSelectTab={setTab}
+        collectorDotClass={collectorDotClass}
+        collectorTooltip={collectorTooltip}
+        onlineDeviceCount={overview?.online_device_count}
+        totalDeviceCount={overview?.device_count}
+        activeAlertCount={activeAlertCount}
+        totalOpenAlerts={overview?.open_alerts}
+        activeAlertWindowHours={overview?.active_alert_window_hours ?? 6}
+        recentInfraSuspiciousOpen={overview?.recent_infra_suspicious_open ?? 0}
+        activeDnsFilterCount={activeFilterCount}
+      />
+
       {/* Header */}
       <header className="sticky top-0 z-20 bg-[var(--bg)]/95 backdrop-blur border-b border-[var(--border)]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-2.5 md:py-3 flex flex-nowrap md:flex-wrap items-center justify-between gap-2.5 md:gap-3">
+          <div className="flex items-center gap-2.5 md:gap-3 min-w-0 flex-1 md:flex-initial">
             <button
               type="button"
               onClick={() => setTab("overview")}
-              className="w-10 h-10 rounded-lg shrink-0 cursor-pointer transition opacity-90 hover:opacity-100"
+              className="md:hidden w-8 h-8 rounded-lg shrink-0 cursor-pointer transition opacity-90 hover:opacity-100"
               title="Go to Overview"
               aria-label="Go to Overview"
             >
@@ -907,8 +923,13 @@ export default function App({ initialPairingCode = null }: Props) {
             </button>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="text-sm font-semibold tracking-tight">
-                  OpenWrt Watchdog
+                <h1 className="text-sm font-semibold tracking-tight flex items-center gap-1.5">
+                  <span className="md:hidden">{TAB_SECTION_LABELS[tab]}</span>
+                  <span className="hidden md:inline">OpenWrt Watchdog</span>
+                  <span className="hidden md:inline text-[var(--border)] font-normal">/</span>
+                  <span className="hidden md:inline text-[var(--primary)]">
+                    {TAB_SECTION_LABELS[tab]}
+                  </span>
                 </h1>
                 <span
                   title={collectorTooltip}
@@ -918,16 +939,62 @@ export default function App({ initialPairingCode = null }: Props) {
                   <span className="capitalize text-[var(--fg)]">{collectorStatus}</span>
                 </span>
               </div>
-              <p className="text-xs text-[var(--muted)] truncate">
+              <p className="text-[11px] md:text-xs text-[var(--muted)] truncate">
                 {latestSnap?.openwrt_version
                   ? `${latestSnap.openwrt_version} • `
                   : ""}
-                SQLite WAL ({formatDbSize(health?.db_size_bytes ?? overview?.db_size_bytes)}) • Passive Network Dashboard
+                SQLite WAL ({formatDbSize(health?.db_size_bytes ?? overview?.db_size_bytes)})
+                <span className="hidden md:inline"> • Passive Network Dashboard</span>
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          {/* Mobile Compact Header Actions */}
+          <div className="flex md:hidden items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              title={`Open command palette (${commandShortcutLabel})`}
+              aria-label="Search"
+              className="w-8 h-8 rounded-[10px] bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center justify-center transition active:scale-95 cursor-pointer"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="w-4 h-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                aria-hidden="true"
+              >
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title="Configure rule thresholds & webhook"
+              aria-label="Settings"
+              className="w-8 h-8 rounded-[10px] bg-[var(--card)] border border-[var(--border)] hover:border-[var(--primary)] text-[var(--muted)] hover:text-[var(--fg)] inline-flex items-center justify-center transition active:scale-95 cursor-pointer"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="w-4 h-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+            </button>
+          </div>
+
+          <div className="hidden md:flex flex-wrap items-center gap-2">
             {/* Auto-refresh selector */}
             <div className="inline-flex items-center rounded-md bg-[var(--card)] border border-[var(--border)] text-xs overflow-hidden">
               <span className="px-2 py-1 text-[var(--muted)] border-r border-[var(--border)]">
@@ -1011,63 +1078,9 @@ export default function App({ initialPairingCode = null }: Props) {
             )}
           </div>
         </div>
-
-        {/* Network-First Navigation Tabs */}
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 flex items-center gap-1 overflow-x-auto whitespace-nowrap border-t border-[var(--border)]/60">
-          {(
-            [
-              ["overview", "Overview"],
-              ["topology", "Topology"],
-              ["router", "Router & Wi-Fi"],
-              ["devices", "Devices"],
-              ["dns", "DNS"],
-              ["alerts", "Alerts"],
-              ["context", "Agent Context"],
-            ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              onClick={() => setTab(key)}
-              aria-current={tab === key ? "page" : undefined}
-              className={`px-3.5 py-3 text-sm sm:text-base font-semibold rounded-t-md border-b-[3px] transition cursor-pointer ${
-                tab === key
-                  ? "border-[var(--primary)] bg-[var(--primary)]/10 text-[var(--fg)]"
-                  : "border-transparent text-[var(--fg)]/75 hover:text-[var(--fg)] hover:bg-[var(--card)]"
-              }`}
-            >
-              {label}
-              {key === "devices" && overview && (
-                <span className="ml-1.5 px-1.5 py-0.5 rounded-full text-xs mono tabular-nums bg-[var(--card)] text-[var(--muted)]">
-                  {overview.online_device_count ?? 0}/{overview.device_count}
-                </span>
-              )}
-              {key === "dns" && activeFilterCount > 0 && (
-                <span className="ml-1.5 px-1.5 py-0.5 rounded-full text-xs bg-[var(--primary)]/15 text-[var(--primary)]">
-                  filtered
-                </span>
-              )}
-              {key === "alerts" && overview && (
-                <span
-                  title={`${activeAlertCount} active in last ${
-                    overview.active_alert_window_hours ?? 6
-                  }h (${overview.open_alerts} total open)`}
-                  className={`ml-1.5 px-1.5 py-0.5 rounded-full text-xs mono tabular-nums ${
-                    (overview.recent_infra_suspicious_open ?? 0) > 0
-                      ? "bg-[var(--error)]/15 text-[var(--error)]"
-                      : activeAlertCount > 0
-                      ? "bg-[var(--warning)]/15 text-[var(--warning)]"
-                      : "bg-[var(--card)] text-[var(--muted)]"
-                  }`}
-                >
-                  {activeAlertCount}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 pt-4 pb-[calc(5.25rem+env(safe-area-inset-bottom))] md:py-5 space-y-5">
         <OpenAccessNotice adminAuthEnabled={adminAuthEnabled} />
         <PlainPortsNotice uploads={logUploads} />
 
@@ -1579,6 +1592,24 @@ export default function App({ initialPairingCode = null }: Props) {
         </div>
       </main>
 
+      <MobileBottomNav
+        activeTab={tab}
+        onSelectTab={setTab}
+        activeAlertCount={activeAlertCount}
+        recentInfraSuspiciousOpen={overview?.recent_infra_suspicious_open ?? 0}
+        activeDnsFilterCount={activeFilterCount}
+        refreshSeconds={refreshSeconds}
+        refreshing={refreshing}
+        simulatorEnabled={simulatorEnabled}
+        adminAuthEnabled={adminAuthEnabled}
+        busy={busy}
+        onChangeRefreshSeconds={setRefreshSeconds}
+        onRefreshNow={() => refreshActive()}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onSimulate={handleSimulate}
+        onLogout={handleLogout}
+      />
+
       {deviceDetail && (
         <ErrorBoundary
           sectionName="Device Detail Drawer"
@@ -1662,7 +1693,7 @@ export default function App({ initialPairingCode = null }: Props) {
       </ErrorBoundary>
 
       {toast && (
-        <div className="fixed bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg bg-[var(--card)] border border-[var(--primary)] text-xs shadow-lg">
+        <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:bottom-4 right-4 z-50 px-3.5 py-2 rounded-lg bg-[var(--card)] border border-[var(--primary)] text-xs shadow-lg">
           {toast}
         </div>
       )}
