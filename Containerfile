@@ -15,9 +15,10 @@ FROM docker.io/library/python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff
 FROM python-base AS venv-builder
 COPY --from=uv /uv /usr/local/bin/uv
 COPY backend/pyproject.toml backend/uv.lock /app/backend/
-# Same path as in the final image, because the scripts in the environment contain it
+# Same path as in the final image, because the scripts in the environment contain it.
+# Fail here if the base has the wrong Python: one downloaded by uv would not be copied along.
 RUN cd /app/backend \
-    && UV_PROJECT_ENVIRONMENT=/app/.venv uv sync --frozen --no-dev --no-install-project
+    && UV_PYTHON_DOWNLOADS=never UV_PROJECT_ENVIRONMENT=/app/.venv uv sync --frozen --no-dev --no-install-project
 
 # Stage 3: Lightweight non-root Python FastAPI + UDP Syslog runtime
 FROM python-base
@@ -35,7 +36,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     WATCHDOG_INGEST_PORT=8081 \
     WATCHDOG_INGEST_TLS_PORT=8443
 
-COPY backend/pyproject.toml backend/uv.lock /app/backend/
+# The app reads its version from this file
+COPY backend/pyproject.toml /app/backend/
 COPY --from=venv-builder /app/.venv /app/.venv
 COPY backend/app /app/backend/app
 COPY NETWORK_CONTEXT.md /app/NETWORK_CONTEXT.md
