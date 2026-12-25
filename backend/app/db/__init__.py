@@ -10,6 +10,7 @@ from app.db.alerts import AlertsMixin
 from app.db.connection import ConnectionMixin
 from app.db.devices import DevicesMixin, _is_device_online
 from app.db.dns import DnsMixin
+from app.db.dns_hours import DnsHoursMixin
 from app.db.log_batches import LogBatchesMixin
 from app.db.maintenance import MaintenanceMixin
 from app.db.schema import (
@@ -41,6 +42,7 @@ class WatchdogDB(
     SchemaMixin,
     DevicesMixin,
     DnsMixin,
+    DnsHoursMixin,
     AlertsMixin,
     TelemetryMixin,
     SessionsMixin,
@@ -56,6 +58,7 @@ __all__ = [
     "SchemaMixin",
     "DevicesMixin",
     "DnsMixin",
+    "DnsHoursMixin",
     "AlertsMixin",
     "TelemetryMixin",
     "SessionsMixin",

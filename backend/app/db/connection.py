@@ -59,6 +59,7 @@ class ConnectionMixin:
         self._after_commit: list[Callable[[], object]] = []
         # Held while a batch of router log entries is stored: one at a time.
         self.log_batch_lock = threading.Lock()
+        self.dns_count_lock = threading.Lock()  # One hour of DNS rows is counted at a time
         self.recent_batch_lines = RecentBatchLines()
         self.pending_queries = PendingQueries()
         self._conn = sqlite3.connect(
@@ -72,6 +73,8 @@ class ConnectionMixin:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
+            # Rows that INSERT OR REPLACE deletes run delete triggers too.
+            self._conn.execute("PRAGMA recursive_triggers=ON;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.execute(
                 f"PRAGMA journal_size_limit={self.SQLITE_JOURNAL_SIZE_LIMIT};"
@@ -178,6 +181,20 @@ class ConnectionMixin:
                 if self._active_reads[key] <= 0:
                     del self._active_reads[key]
                     self._reads_idle.notify_all()
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Like ``_read_connection()``, but all reads in the block see the same moment."""
+        with self._read_connection() as conn:
+            if conn is self._conn:  # Holds ``self._lock``, so nobody else writes
+                yield conn
+                return
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
 
     def _in_own_transaction(self) -> bool:
         return self._transaction_thread == threading.get_ident()

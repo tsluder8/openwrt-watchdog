@@ -104,6 +104,8 @@ logger = logging.getLogger(__name__)
 
 # Only how often to compare versions. The release list itself is cached for a day.
 RELEASE_CHECK_INTERVAL_SECONDS = 300
+# How often to look for finished or changed hours of DNS history to count.
+COUNT_INTERVAL_SECONDS = 60
 
 MAX_TELEMETRY_PAYLOAD_BYTES = 1_048_576
 # Leases may hold 512,000 characters, which JSON escaping can grow to about 3 MB.
@@ -681,6 +683,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         transport: asyncio.BaseTransport | None = None
         prune_task: asyncio.Task[None] | None = None
+        dns_history_task: asyncio.Task[None] | None = None
         syslog_worker_task: asyncio.Task[None] | None = None
         wan_probe_task: asyncio.Task[None] | None = None
         service_check_task: asyncio.Task[None] | None = None
@@ -716,11 +719,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 logger.exception("Failed to prune old records")
 
-        async def _maintenance() -> None:
+        async def _dns_history() -> None:
             try:
                 await asyncio.to_thread(db.upgrade_rcode_index)
             except Exception:
                 logger.exception("Failed to upgrade a DNS index; the next start retries")
+            try:
+                await asyncio.to_thread(db.delete_unmarked_counts)
+            except Exception:
+                logger.exception("Failed to delete old DNS counts; the next start retries")
+            while True:
+                try:
+                    await asyncio.to_thread(db.count_dns_hours)
+                except Exception:
+                    logger.exception("Failed to count DNS history; retrying")
+                await asyncio.sleep(COUNT_INTERVAL_SECONDS)
+
+        async def _maintenance() -> None:
             while cfg.prune_interval_seconds > 0:
                 await asyncio.sleep(cfg.prune_interval_seconds)
                 await _prune_once()
@@ -729,6 +744,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await _cleanup_sessions()
         await _prune_once()  # Without a retention period, only the original DNS lines
         prune_task = asyncio.create_task(_maintenance())
+        dns_history_task = asyncio.create_task(_dns_history())
 
         if cfg.plain_ingest_problem:
             logger.error("%s", cfg.plain_ingest_problem)
@@ -1010,12 +1026,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await syslog_worker_task
             except asyncio.CancelledError:
                 pass
-        if prune_task is not None:
-            prune_task.cancel()
-            try:
-                await prune_task
-            except asyncio.CancelledError:
-                pass
+        for task in (prune_task, dns_history_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
         db.close()
 
     app = FastAPI(

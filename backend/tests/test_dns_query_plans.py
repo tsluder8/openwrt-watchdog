@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterator
 from datetime import timedelta
 from typing import Any
 
 import pytest
 
-from app.db import WatchdogDB, utc_now
-from app.db.schema import RCODE_INDEX
+from app.db import WatchdogDB, dns_hours, utc_now
+from app.db.schema import _UNMARK_HOUR_SQL, RCODE_INDEX
 
 IP = "192.168.1.50"
 MAC = "02:00:00:00:00:01"
@@ -70,6 +71,70 @@ def test_analytics_and_timeline_do_not_scan_history(
     _add(db, "a.example", action="query" if with_queries else "forwarded")
     _assert_no_full_scan(db, lambda: db.get_analytics(range_key))
     _assert_no_full_scan(db, lambda: db.get_timeline(range_key))
+
+
+def _counted_week(db: WatchdogDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dns_hours.time, "sleep", lambda _seconds: None)
+    for hours in range(8 * 24):
+        _add(db, "a.example", age_minutes=60 * hours + 5)
+    assert db.count_dns_hours() >= 8 * 24 - 2
+
+
+@pytest.mark.parametrize("range_key", ["24h", "7d"])
+def test_counted_hours_are_searched_and_their_rows_are_not_read(
+    db: WatchdogDB, monkeypatch: pytest.MonkeyPatch, range_key: str
+) -> None:
+    _counted_week(db, monkeypatch)
+    hours = {"24h": 24, "7d": 168}[range_key]
+    # Analytics: whether there are `query` rows, all domain lists, and three others.
+    for read, steps in ((db.get_analytics, 5), (db.get_timeline, 1)):
+        found = 0
+        for sql in _dns_statements(db, lambda: read(range_key)):
+            plan = [str(r["detail"]) for r in db._conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+            if not any("dns_counted_hours" in sql and s.startswith("SEARCH h") for s in plan):
+                continue  # The latency sample
+            found += 1
+            assert [s for s in plan if s.startswith(("SEARCH h", "SCAN h"))] == [
+                "SEARCH h USING PRIMARY KEY (hour>?)"
+            ]
+            (counts,) = [s for s in plan if s.startswith(("SEARCH c", "SCAN c"))]
+            assert counts.startswith("SEARCH c USING") and "(hour=?" in counts, plan
+            (rows,) = [s for s in plan if s.startswith(("SEARCH q", "SCAN q"))]
+            assert "idx_dns_queries_ts (timestamp>? AND timestamp<?)" in rows, plan
+        assert found == steps
+
+    since = (utc_now() - timedelta(hours=hours)).isoformat()
+    starts = [
+        (utc_now() - timedelta(hours=hours * (12 - n) / 12)).isoformat() for n in range(12)
+    ]
+    for bucket_starts, expected in (((), 3), (starts, 3)):  # The first and last hours
+        with db._dns_counts_since(since, bucket_starts) as (conn, values):
+            rows = conn.execute(
+                f"SELECT COUNT(*) FROM {dns_hours.RAW_ROWS_SQL}", values
+            ).fetchone()[0]
+        assert rows <= expected
+
+
+def test_views_do_not_read_rows_of_counted_hours_for_bucket_edges(
+    db: WatchdogDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _counted_week(db, monkeypatch)
+    now = utc_now()
+    starts = [(now - timedelta(hours=14 * (12 - n))).isoformat() for n in range(12)]
+    with db._dns_counts_since(starts[0], starts) as (_, values):
+        ranges = json.loads(str(values["raw"]))
+    minutes = [since for since, until in ranges if until == since[:16] + dns_hours.END]
+    assert len(minutes) == 12  # Only the minute in which each bucket starts
+
+
+@pytest.mark.parametrize("row", ["NEW", "OLD"])
+def test_clearing_a_mark_is_one_lookup(db: WatchdogDB, row: str) -> None:
+    sql = _UNMARK_HOUR_SQL.format(row=row).replace(f"{row}.timestamp", "'2026-01-01'")
+    plan = [str(r["detail"]) for r in db._conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    assert [step for step in plan if "dns_counted_hours" in step] == [
+        "SEARCH dns_counted_hours USING PRIMARY KEY (hour=?)",
+        "SEARCH dns_counted_hours USING PRIMARY KEY (hour<?)",
+    ]
 
 
 def test_overview_does_not_scan_history_and_counts_totals_once(db: WatchdogDB) -> None:

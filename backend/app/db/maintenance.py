@@ -212,6 +212,8 @@ class MaintenanceMixin:
         deleted = self._delete_in_batches(
             "dns_queries", "timestamp < ?", "timestamp", cutoff
         )
+        if deleted:
+            self.delete_unmarked_counts()
         with self._lock:
             extra_deleted = raw_deleted
             extra_deleted += self._conn.execute(
