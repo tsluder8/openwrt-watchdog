@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-25
+
+Watchdog has a redesigned navigation system built for both phones and desktops, with custom duotone glyphs, a docked glass mobile bottom bar, and a compact desktop left rail. You do not need to copy the router script again or change a setting.
+
 **New**
 
 - **Glyph navigation (mobile bottom bar & desktop left rail):** Watchdog now uses a unified docked translucent glass navigation system with custom duotone glyphs and crisp labels. On small screens, a bottom bar pins **Overview**, **Router**, **Devices**, **Alerts** (with live count badge), and a **More** sheet for **Topology**, **DNS**, **Agent Context**, and quick controls. On wider screens, a compact left glyph rail replaces the second top tab row so all 7 views stay one click away while reclaiming vertical space.
