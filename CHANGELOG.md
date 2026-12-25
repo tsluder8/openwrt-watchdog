@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+## 0.9.0 - 2026-12-25
+
+Watchdog is faster and smaller: the 24-hour and 7-day views load much quicker, and the database and container image take less space. You do not need to copy the router script again or change a setting.
+
 **Changed**
 
 - The overview, analytics, and time-filtered DNS log load faster on databases with a long history, because they no longer read all stored DNS queries to show recent ones.
