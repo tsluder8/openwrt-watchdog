@@ -143,6 +143,20 @@ def test_without_recent_rows_every_line_goes(db: WatchdogDB) -> None:
     assert _raw_ids(db) == []
 
 
+def test_new_lines_survive_small_clock_differences(db: WatchdogDB) -> None:
+    now = utc_now()
+    _add(db, 1, hours=30)
+    # Arrived while pruning started, after a quiet day: nothing else is recent.
+    ahead = _add(db, 2, hours=-5 / 3600)
+    db._prune_raw_lines(now)
+    assert _raw_ids(db) == [ahead]
+    # The clock was a few minutes fast, then a row with an earlier time follows.
+    fast = _add(db, 3, hours=-10 / 60)
+    late = _add(db, 4, hours=1)
+    db._prune_raw_lines(now)
+    assert _raw_ids(db) == [ahead, fast, late]
+
+
 def test_unlimited_retention_still_drops_original_lines(tmp_path: Path) -> None:
     db = WatchdogDB(tmp_path / "watchdog.db")
     old = _add(db, 1, hours=24 * 400)
@@ -193,6 +207,33 @@ def test_file_stops_growing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     finally:
         db.close()
     assert max(pages[6:]) <= pages[5] * 1.03
+
+
+def test_close_during_pruning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = WatchdogDB(tmp_path / "watchdog.db")
+    monkeypatch.setattr(maintenance, "PRUNE_BATCH_ROWS", 2)
+    for n in range(5):
+        _add(db, n, hours=30)
+    monkeypatch.setattr(maintenance.time, "sleep", lambda _seconds: db.close())
+    assert db._delete_in_batches("dns_raw_lines", "id < ?", "id", 99) == 2
+
+
+def test_a_failed_commit_ends_the_transaction(tmp_path: Path) -> None:
+    db = WatchdogDB(tmp_path / "watchdog.db")
+    try:
+        db._conn.execute("PRAGMA busy_timeout=0")
+        db._conn.execute("PRAGMA journal_mode=DELETE")
+        reader = sqlite3.connect(db.db_path, isolation_level=None)
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM dns_queries").fetchone()  # Blocks the commit
+        with pytest.raises(sqlite3.OperationalError):
+            _add(db, 1)
+        reader.close()
+        assert not db._conn.in_transaction
+        _add(db, 2)
+        assert [r["domain"] for r in db.list_dns_logs()] == ["d2.example"]
+    finally:
+        db.close()
 
 
 def test_a_failed_insert_leaves_nothing_behind(db: WatchdogDB) -> None:
@@ -318,8 +359,14 @@ def test_app_upgrades_the_index_in_the_background(tmp_path: Path) -> None:
 
 def test_close_during_the_upgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db = WatchdogDB(_as_080(tmp_path))
-    monkeypatch.setattr(db, "_change_index", lambda sql: db.close())
-    db.upgrade_rcode_index()
+    change = db._change_index
+
+    def close_after_create(sql: str) -> None:
+        change(sql)
+        db.close()
+
+    monkeypatch.setattr(db, "_change_index", close_after_create)
+    db.upgrade_rcode_index()  # The second change finds the database closed
     db = WatchdogDB(tmp_path / "watchdog.db")
     try:
         db.upgrade_rcode_index()

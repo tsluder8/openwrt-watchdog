@@ -163,6 +163,28 @@ def test_device_list_uses_the_partial_index(db: WatchdogDB) -> None:
     assert "(rcode=? AND timestamp>?)" in steps[0]
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("outcome", ["nxdomain", "servfail", "local_nxdomain"])
+def test_only_the_count_of_an_outcome_uses_the_partial_index(
+    db: WatchdogDB, outcome: str, grouped: bool
+) -> None:
+    _add(db, "a.example", rcode=outcome.upper())
+    _add(db, "b.example", rcode="NOERROR")
+
+    def read() -> dict[str, Any]:
+        return db.list_dns_logs_paged(outcome=outcome, grouped=grouped)
+
+    page = read()
+    assert (page["total"], len(page["items"])) == (1, 1)
+    count, rows = _dns_statements(db, read)
+    plans = [
+        " ".join(str(r["detail"]) for r in db._conn.execute(f"EXPLAIN QUERY PLAN {sql}"))
+        for sql in (count, rows)
+    ]
+    assert f"{RCODE_INDEX} (rcode=?)" in plans[0]
+    assert RCODE_INDEX not in plans[1] and "ORDER BY" not in plans[1]
+
+
 def test_other_rcodes_are_counted_too(db: WatchdogDB) -> None:
     _add(db, "a.example", rcode="NOERROR")
     since = (utc_now() - timedelta(hours=1)).isoformat()

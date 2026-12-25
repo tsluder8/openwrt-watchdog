@@ -116,7 +116,7 @@ The original syslog line of recent `dns_queries` rows, kept for 24 hours. `prune
 | `id` | INTEGER PK | `dns_queries.id` |
 | `raw_line` | TEXT | Original syslog line. Lines from UDP start with a priority, time, and sometimes a hostname (`<30>Dec 21 23:49:30 `). Lines received in a log batch start with the program name (`dnsmasq[1]: `) |
 
-- The API, MCP tools, and JSON export return it as `raw_line`, or `""` once it is gone. In SQL, use `LEFT JOIN dns_raw_lines r ON r.id = q.id`.
+- The API, MCP tools, and JSON export return it as `raw_line`, or `""` once it is gone. In SQL, use `LEFT JOIN dns_raw_lines r ON r.id = q.id` and `COALESCE(NULLIF(q.raw_line, ''), r.raw_line, '')`, which also covers rows from 0.8.0 or older.
 - Search covers the domain, client IP, and `upstream_or_reply` of every row, and the original line while it exists.
 - A `suspicious_domain` alert keeps its own copy of the line in `evidence_json`.
 
@@ -437,8 +437,8 @@ The dashboard's composite Network Health Score (`0â€“100`; `>= 85` Healthy, `60â
 
 - **File size:** SQLite reuses the space of deleted rows, so the file stops growing once the retention period is full. It does not shrink by itself above 128 MiB of data, because `VACUUM` stops log collection while it runs and builds its copy in memory. To shrink a big file once, for example after lowering `WATCHDOG_RETENTION_DAYS`, ask the user to do it while Watchdog is stopped (about 10 seconds per GB on an SSD). It needs free disk space of about twice the current file size. After an upgrade from 0.8.0 or older, it saves most once a full retention period has passed, because older rows still hold their original lines until then:
   ```bash
-  podman stop -t 5 openwrt-watchdog
-  sqlite3 data/watchdog.db "VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"
+  podman stop -t 5 openwrt-watchdog &&
+    SQLITE_TMPDIR=data sqlite3 data/watchdog.db "VACUUM; PRAGMA wal_checkpoint(TRUNCATE);"
   ```
   Then start Watchdog as described in `AGENTS.md`.
 
@@ -584,19 +584,21 @@ GROUP BY rcode ORDER BY hits DESC;
 
 SELECT COALESCE(client_mac, client_ip) AS client, COUNT(*) AS nxdomains
 FROM dns_queries
-WHERE rcode = 'NXDOMAIN' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
+WHERE rcode = 'NXDOMAIN' AND rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN', 'NXDOMAIN', 'SERVFAIL')
+  AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 GROUP BY client ORDER BY nxdomains DESC LIMIT 15;
 
 -- Top blocked domains (24h)
 SELECT domain, COUNT(*) AS hits, COUNT(DISTINCT client_ip) AS clients
 FROM dns_queries
-WHERE rcode = 'BLOCKED' AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
+WHERE rcode = 'BLOCKED' AND rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN', 'NXDOMAIN', 'SERVFAIL')
+  AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-24 hours')
 GROUP BY domain ORDER BY hits DESC LIMIT 25;
 
 -- Recent blocked lookups for one device (broken site or app)
 SELECT timestamp, domain, query_type
 FROM dns_queries
-WHERE client_ip = '192.168.1.119' AND rcode = 'BLOCKED'
+WHERE client_ip = '192.168.1.119' AND rcode = 'BLOCKED' AND rcode IN ('BLOCKED', 'LOCAL_NXDOMAIN', 'NXDOMAIN', 'SERVFAIL')
   AND timestamp >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-30 minutes')
 ORDER BY timestamp DESC LIMIT 50;
 

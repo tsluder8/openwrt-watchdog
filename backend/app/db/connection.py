@@ -218,20 +218,24 @@ class ConnectionMixin:
     def savepoint(self) -> Iterator[None]:
         """Undo only this block if it fails. Hold ``self._lock``.
 
-        Outside ``write_transaction()``, it is a transaction of its own.
+        Outside ``write_transaction()``, it is a transaction of its own, but reads in the
+        block do not see its rows and ``after_commit()`` does not wait for it.
         """
         callbacks = len(self._after_commit)
         self._conn.execute("SAVEPOINT entry")
         try:
             yield
+            self._conn.execute("RELEASE entry")
         except BaseException:
             # SQLite may already have ended the transaction, e.g. on a full disk.
             if self._conn.in_transaction:
-                self._conn.execute("ROLLBACK TO entry")
-                self._conn.execute("RELEASE entry")
+                if self._in_own_transaction():
+                    self._conn.execute("ROLLBACK TO entry")
+                    self._conn.execute("RELEASE entry")
+                else:  # RELEASE would commit, which may be what just failed
+                    self._conn.execute("ROLLBACK")
             del self._after_commit[callbacks:]
             raise
-        self._conn.execute("RELEASE entry")
 
     def after_commit(self, callback: Callable[[], object]) -> None:
         """Run ``callback`` once this thread's transaction commits, or now without one."""

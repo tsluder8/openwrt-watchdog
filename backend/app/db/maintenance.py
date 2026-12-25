@@ -100,6 +100,8 @@ class MaintenanceMixin:
         deleted = 0
         while True:
             with self._lock:
+                if self._closed:
+                    return deleted
                 count = self._conn.execute(
                     f"""
                     DELETE FROM {table} WHERE id IN (
@@ -117,9 +119,12 @@ class MaintenanceMixin:
         """Delete the original DNS lines from before the last ``RAW_LINE_HOURS``.
 
         By row ID, which frees whole pages for new rows. A line that arrived late stays
-        until its neighbors go. A row with a future time does not hold older ones back.
+        until its neighbors go. A row whose time is over a day ahead does not hold older
+        ones back. A smaller lead counts as recent: clocks differ a little, and new rows
+        can arrive after ``now`` was read.
         """
         since = (now - timedelta(hours=RAW_LINE_HOURS)).isoformat()
+        until = (now + timedelta(hours=24)).isoformat()
         with self._read_connection() as conn:
             first_kept = conn.execute(
                 """
@@ -129,7 +134,7 @@ class MaintenanceMixin:
                     0
                 )
                 """,
-                (since, now.isoformat()),
+                (since, until),
             ).fetchone()[0]
         return self._delete_in_batches("dns_raw_lines", "id < ?", "id", first_kept)
 
@@ -147,6 +152,8 @@ class MaintenanceMixin:
             ).fetchone()
         if RCODE_INDEX not in indexes:
             for start in range(first or 0, (last or 0) + 1, READ_AHEAD_ROWS):
+                if self._closed:
+                    return
                 with self._read_connection() as conn:
                     conn.execute(
                         "SELECT COUNT(*) FROM dns_queries WHERE id >= ? AND id < ?",
@@ -158,6 +165,8 @@ class MaintenanceMixin:
 
     def _change_index(self, sql: str) -> None:
         with self._lock:
+            if self._closed:
+                return
             started = time.monotonic()
             self._conn.execute(sql)
             logger.info("Changed a DNS index in %.1f s", time.monotonic() - started)

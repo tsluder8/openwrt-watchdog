@@ -770,6 +770,16 @@ class DnsMixin:
             return where, params
         return f"{where} AND {FIRST_ID_SQL}", [*params, since]
 
+    @staticmethod
+    def _count_where(where: str, outcome: str | None) -> str:
+        """Let a count use the partial index, which a newest-first read must not do.
+
+        That read stops after one page, but with the index it would sort every match.
+        """
+        if (outcome or "").strip().upper() not in INDEXED_RCODES:
+            return where
+        return where.replace("UPPER(rcode) = ?", f"rcode = ? AND {INDEXED_RCODE_SQL}")
+
     def list_dns_logs(
         self,
         *,
@@ -951,11 +961,12 @@ class DnsMixin:
             client_ip=client_ip,
             client_mac=client_mac,
         )
+        count_where = self._count_where(where, outcome)
         with self._read_connection() as conn:
             if not grouped:
                 total = int(
                     conn.execute(
-                        f"SELECT COUNT(*) FROM dns_queries {where}", params
+                        f"SELECT COUNT(*) FROM dns_queries {count_where}", params
                     ).fetchone()[0]
                 )
                 rows = conn.execute(
@@ -976,7 +987,7 @@ class DnsMixin:
                 conn.execute(
                     f"""
                     SELECT COUNT(*) FROM (
-                        SELECT 1 FROM dns_queries {where}
+                        SELECT 1 FROM dns_queries {count_where}
                         GROUP BY CASE
                             WHEN query_id != '' THEN query_id || '|' || domain || '|' || substr(timestamp, 1, 13)
                             ELSE CAST(id AS TEXT)
