@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-27
+
+Watchdog now publishes prebuilt multi-arch container images and downloadable router script assets, hardens webhook SSRF protection and plain-ingest port isolation, and fixes UDP-to-batch clock-skew deduplication. You do not need to copy `scripts/openwrt-shipper.sh` to the router again or change any setting.
+
 **New**
 
 - **Prebuilt container images and release assets:** tagged releases now publish multi-architecture (`linux/amd64`, `linux/arm64`) container images to `ghcr.io/tsluder8/openwrt-watchdog` (tagged `vX.Y.Z`, `X.Y.Z`, and `latest`) and attach `openwrt-shipper.sh` with a `SHA256SUMS` checksum file to each GitHub Release.
