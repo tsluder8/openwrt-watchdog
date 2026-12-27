@@ -122,6 +122,38 @@ def test_default_is_open(tmp_path: Path) -> None:
     assert _settings(tmp_path).plain_ingest is True
 
 
+def test_dashboard_does_not_mount_ingest_routes_when_plain_ingest_off(
+    tmp_path: Path,
+) -> None:
+    cfg = _live_settings(tmp_path, plain_ingest=False)
+    batch = BATCH.format(now=int(time.time()))
+    with TestClient(create_app(cfg), headers=AUTH) as client:
+        assert client.post("/api/ingest/leases", json={"content": ""}).status_code == 404
+        assert client.post("/api/ingest/syslog", json={"lines": []}).status_code == 404
+        assert (
+            client.post("/api/ingest/telemetry", json={"router_name": "OpenWrt"}).status_code
+            == 404
+        )
+        assert client.post(batch, content=b"").status_code == 404
+
+        # Encrypted ingest on :8443 still works.
+        with _connect(cfg.ingest_tls_port, tmp_path / "ingest-tls.crt") as sock:
+            assert _post(sock) == 200
+
+
+def test_dashboard_mounts_ingest_routes_when_plain_ingest_on(tmp_path: Path) -> None:
+    cfg = _settings(tmp_path, plain_ingest=True, ingest_port=0, ingest_tls_port=0)
+    batch = BATCH.format(now=int(time.time()))
+    with TestClient(create_app(cfg), headers=AUTH) as client:
+        assert client.post("/api/ingest/leases", json={"content": ""}).status_code == 200
+        assert client.post("/api/ingest/syslog", json={"lines": []}).status_code == 200
+        assert (
+            client.post("/api/ingest/telemetry", json={"router_name": "OpenWrt"}).status_code
+            == 200
+        )
+        assert client.post(batch, content=b"").status_code == 200
+
+
 @pytest.mark.parametrize("problem", ["off", "in_use", "certificate"])
 def test_no_way_in_keeps_the_dashboard_and_the_ports_closed(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, problem: str

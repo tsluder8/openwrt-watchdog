@@ -1858,70 +1858,71 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             urgency="normal",
         )
 
-    leases_router = ingest_router(
-        _guard_ingest, max_body_bytes=MAX_LEASES_PAYLOAD_BYTES, label="Leases"
-    )
-
-    @leases_router.post("/api/ingest/leases")
-    def ingest_leases_endpoint(body: LeasesPayload) -> dict[str, Any]:
-        return ingest_dhcp_leases(
-            db,
-            body.content,
-            webhook_url=cfg.webhook_url,
-            webhook_format=cfg.webhook_format,
-            stats=collector_stats,
-            sse_hub=app.state.sse_hub,
-            read_cache=app.state.read_cache,
+    if cfg.plain_ingest:
+        leases_router = ingest_router(
+            _guard_ingest, max_body_bytes=MAX_LEASES_PAYLOAD_BYTES, label="Leases"
         )
 
-    syslog_router = ingest_router(
-        _guard_ingest, max_body_bytes=MAX_SYSLOG_PAYLOAD_BYTES, label="Syslog"
-    )
+        @leases_router.post("/api/ingest/leases")
+        def ingest_leases_endpoint(body: LeasesPayload) -> dict[str, Any]:
+            return ingest_dhcp_leases(
+                db,
+                body.content,
+                webhook_url=cfg.webhook_url,
+                webhook_format=cfg.webhook_format,
+                stats=collector_stats,
+                sse_hub=app.state.sse_hub,
+                read_cache=app.state.read_cache,
+            )
 
-    @syslog_router.post("/api/ingest/syslog")
-    def ingest_syslog_endpoint(body: SyslogPayload) -> dict[str, Any]:
-        res = ingest_syslog_lines(
-            db,
-            body.lines,
-            webhook_url=cfg.webhook_url,
-            webhook_format=cfg.webhook_format,
-            stats=collector_stats,
-            syslog_tz=cfg.syslog_tz,
-            sse_hub=app.state.sse_hub,
-            read_cache=app.state.read_cache,
-        )
-        app.state.read_cache.clear()
-        return res
-
-    telemetry_router = ingest_router(
-        _guard_ingest, max_body_bytes=MAX_TELEMETRY_PAYLOAD_BYTES, label="Telemetry"
-    )
-
-    @telemetry_router.post("/api/ingest/telemetry")
-    async def ingest_telemetry_endpoint(request: Request) -> dict[str, Any]:
-        payload = await _parse_telemetry(request)
-        return await asyncio.to_thread(
-            ingest_router_telemetry,
-            db,
-            payload.model_dump(exclude_none=True),
-            webhook_url=cfg.webhook_url,
-            webhook_format=cfg.webhook_format,
-            stats=collector_stats,
-            sse_hub=app.state.sse_hub,
-            read_cache=app.state.read_cache,
+        syslog_router = ingest_router(
+            _guard_ingest, max_body_bytes=MAX_SYSLOG_PAYLOAD_BYTES, label="Syslog"
         )
 
-    logs_router = _log_batch_router(
-        _guard_ingest,
-        db,
-        cfg,
-        collector_stats=collector_stats,
-        sse_hub=sse_hub,
-        read_cache=read_cache,
-    )
+        @syslog_router.post("/api/ingest/syslog")
+        def ingest_syslog_endpoint(body: SyslogPayload) -> dict[str, Any]:
+            res = ingest_syslog_lines(
+                db,
+                body.lines,
+                webhook_url=cfg.webhook_url,
+                webhook_format=cfg.webhook_format,
+                stats=collector_stats,
+                syslog_tz=cfg.syslog_tz,
+                sse_hub=app.state.sse_hub,
+                read_cache=app.state.read_cache,
+            )
+            app.state.read_cache.clear()
+            return res
 
-    for router in (leases_router, syslog_router, telemetry_router, logs_router):
-        app.include_router(router)
+        telemetry_router = ingest_router(
+            _guard_ingest, max_body_bytes=MAX_TELEMETRY_PAYLOAD_BYTES, label="Telemetry"
+        )
+
+        @telemetry_router.post("/api/ingest/telemetry")
+        async def ingest_telemetry_endpoint(request: Request) -> dict[str, Any]:
+            payload = await _parse_telemetry(request)
+            return await asyncio.to_thread(
+                ingest_router_telemetry,
+                db,
+                payload.model_dump(exclude_none=True),
+                webhook_url=cfg.webhook_url,
+                webhook_format=cfg.webhook_format,
+                stats=collector_stats,
+                sse_hub=app.state.sse_hub,
+                read_cache=app.state.read_cache,
+            )
+
+        logs_router = _log_batch_router(
+            _guard_ingest,
+            db,
+            cfg,
+            collector_stats=collector_stats,
+            sse_hub=sse_hub,
+            read_cache=read_cache,
+        )
+
+        for router in (leases_router, syslog_router, telemetry_router, logs_router):
+            app.include_router(router)
 
     @app.post("/api/simulate", dependencies=[Depends(_guard_admin)])
     def simulate() -> dict[str, Any]:
