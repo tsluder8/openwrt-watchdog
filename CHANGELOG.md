@@ -4,6 +4,11 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**New**
+
+- **Prebuilt container images and release assets:** tagged releases now publish multi-architecture (`linux/amd64`, `linux/arm64`) container images to `ghcr.io/tsluder8/openwrt-watchdog` (tagged `vX.Y.Z`, `X.Y.Z`, and `latest`) and attach `openwrt-shipper.sh` with a `SHA256SUMS` checksum file to each GitHub Release.
+- `scripts/run-podman.sh` now accepts `WATCHDOG_IMAGE` (for example `WATCHDOG_IMAGE=ghcr.io/tsluder8/openwrt-watchdog:latest`) to pull and run a prebuilt image instead of building locally. Leaving it unset keeps the existing local build behavior.
+
 **Fixed**
 
 - When `WATCHDOG_PLAIN_INGEST=0`, the dashboard app (`:8080`) no longer mounts `/api/ingest/*` routes; encrypted router uploads continue on `:8443`.
