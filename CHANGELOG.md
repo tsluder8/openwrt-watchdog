@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+## 0.10.1 - 2026-12-26
+
+Watchdog cuts down false alert noise from query spikes, local and reverse-DNS lookups, and benign connectivity or generated-subdomain queries. You do not need to copy the router script again; existing installations that previously saved Settings can raise **Query Spike Minimum Floor** to `200` in Settings.
+
 **Changed**
 
 - The default minimum floor for "query spike" alerts (`query_spike_floor`) is now `200` queries in 5 minutes (up from `60`) to reduce cold-baseline wake-up noise. Existing installations that previously saved Settings keep their saved value and can raise **Query Spike Minimum Floor** (`query_spike_floor`) to `200` in Settings.
