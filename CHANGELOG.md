@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**Fixed**
+
+- When `WATCHDOG_PLAIN_INGEST=0`, the dashboard app (`:8080`) no longer mounts `/api/ingest/*` routes; encrypted router uploads continue on `:8443`.
+
 ## 0.10.1 - 2026-12-26
 
 Watchdog cuts down false alert noise from query spikes, local and reverse-DNS lookups, and benign connectivity or generated-subdomain queries. You do not need to copy the router script again; existing installations that previously saved Settings can raise **Query Spike Minimum Floor** to `200` in Settings.
