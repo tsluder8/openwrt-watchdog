@@ -36,6 +36,7 @@ describe("buildAdblockAllowCmd", () => {
       "api.example.com.lan",
       "nas.local",
       "1.1.168.192.in-addr.arpa",
+      "this-url-does-not-exist-5cb32ff0-2346-42f8-95d8-1bd27a2e2359.invalid",
       "192.168.1.128",
       "fd00::1",
     ]) {

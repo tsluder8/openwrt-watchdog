@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**Fixed**
+
+- RFC 2606 `.invalid` connectivity probes (such as `this-url-does-not-exist-<uuid>.invalid`) and generated subdomains under `oaiusercontent.com` and `wix-host.com` no longer trigger false `suspicious_domain`, `dns_tunneling`, or `new_domain_burst` alerts.
+
 ## 0.10.0 - 2026-12-25
 
 Watchdog has a redesigned navigation system built for both phones and desktops, with custom duotone glyphs, a docked glass mobile bottom bar, and a compact desktop left rail. You do not need to copy the router script again or change a setting.

@@ -16,6 +16,7 @@ const LOCAL_TLDS = new Set([
   "internal",
   "intranet",
   "corp",
+  "invalid",
 ]);
 
 /**

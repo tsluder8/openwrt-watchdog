@@ -81,10 +81,14 @@ def test_benign_infra_suffixes_never_use_suspicious_tlds() -> None:
         "simple-redirect-us-west-2-kaas2-blue.sre.example-vendor.com",
         "analytics-ingestion-v3.main-production-custom.production.k8s.example-media.io",
         "calendarpushsubscription-pa.example-service.com",
-        # Local & reverse DNS
+        # Local, reverse DNS & RFC 2606 .invalid probes
         "129.1.168.192.in-addr.arpa",
         "lb._dns-sd._udp.lan",
         "device.home.arpa",
+        "this-url-does-not-exist-5cb32ff0-2346-42f8-95d8-1bd27a2e2359.invalid",
+        # OpenAI user-content & Wix hosted app subdomains
+        "sdmntprwestus3x01.oaiusercontent.com",
+        "c9e4a7f2b1d80356e4a9c2f1b8d7-4f8a9c2e1b7d-site.wix-host.com",
     ],
 )
 def test_suspicious_domain_ignores_benign_cloud_cdn_and_structured_hostnames(
@@ -124,6 +128,9 @@ def test_suspicious_domain_ignores_benign_cloud_cdn_and_structured_hostnames(
         ("xk9p-2m7q-4w8z-3v6b-1n5c.unknown-c2.org", False, True),
         # Both high-risk TLD and high-entropy DGA
         ("m9x4q7k2p8v1z5b3n6c0r4.beacon-sync.xyz", True, True),
+        # Spoofed lookalikes of newly exempt cloud parents still alert
+        ("sdmntprwestus3x01.fake-oaiusercontent.com", False, True),
+        ("oaiusercontent.com.xyz", True, False),
     ],
 )
 def test_suspicious_domain_still_flags_true_dga_and_risky_tlds(
@@ -494,5 +501,95 @@ def test_new_domain_burst_respects_custom_app_settings_and_mutes(tmp_path: Path)
             if a["rule_id"] == "new_domain_burst" and a["client_mac"] == "dc:a6:32:10:aa:fe"
         ]
         assert muted == []
+    finally:
+        db.close()
+
+
+def test_rfc2606_invalid_probes_and_cloud_host_exemptions(tmp_path: Path) -> None:
+    invalid_probe = "this-url-does-not-exist-5cb32ff0-2346-42f8-95d8-1bd27a2e2359.invalid"
+    oai_host = "sdmntprwestus3x01.oaiusercontent.com"
+    wix_host = "c9e4a7f2b1d80356e4a9c2f1b8d7-4f8a9c2e1b7d-site.wix-host.com"
+
+    # RFC 2606 .invalid is treated as local/non-public (not substring-matched)
+    assert is_local_or_reverse_domain(invalid_probe) is True
+    assert is_local_or_reverse_domain("probe.invalid") is True
+    assert is_local_or_reverse_domain("invalid.example.com") is False
+    assert is_tunneling_parent_exempt(invalid_probe, invalid_probe) is True
+    assert is_tunneling_parent_exempt("4a7f9c2e8b1d6f0a3c5e7b01.probe.invalid", "probe.invalid") is True
+
+    invalid_assessment = assess_suspicious_domain(invalid_probe)
+    assert invalid_assessment["should_alert"] is False
+    assert invalid_assessment["is_local"] is True
+    assert invalid_assessment["is_high_entropy"] is False
+
+    # oaiusercontent.com and wix-host.com are recognized benign cloud parents
+    for host in (oai_host, wix_host):
+        assert is_benign_infra_domain(host) is True
+        assessment = assess_suspicious_domain(host)
+        assert assessment["should_alert"] is False
+        assert assessment["is_benign_infra"] is True
+        assert assessment["is_high_entropy"] is False
+
+    # summarize_new_domain_burst ignores .invalid probes completely
+    burst_summary = summarize_new_domain_burst(
+        [
+            f"this-url-does-not-exist-00000000-0000-4000-8000-0000000000{i:02x}.invalid"
+            for i in range(20)
+        ]
+    )
+    assert burst_summary["public_domain_count"] == 0
+    assert burst_summary["unique_parents"] == []
+    assert burst_summary["non_benign_parents"] == []
+
+    # End-to-end ingest: .invalid probes never trigger suspicious_domain,
+    # dns_tunneling, or new_domain_burst; oaiusercontent/wix-host never trigger
+    # suspicious_domain.
+    db = WatchdogDB(tmp_path / "issue-135.db")
+    try:
+        db.update_settings({"learning_mode_hours": 0})
+        old_ts = (utc_now() - timedelta(hours=3)).isoformat()
+        now_ts = utc_now().isoformat()
+        db.upsert_device("54:e1:ad:42:10:01", "192.168.1.20", "workstation", "Lenovo", seen_at=old_ts)
+
+        lines: list[str] = []
+        qid = 6000
+        # 18 distinct RFC 2606 .invalid probe domains (exceeds default new_domain_burst threshold)
+        for i in range(18):
+            qid += 1
+            lines.append(
+                _query_line(
+                    qid,
+                    "192.168.1.20",
+                    f"this-url-does-not-exist-00000000-0000-4000-8000-0000000000{i:02x}.invalid",
+                )
+            )
+        # 15 encoded subdomains under a single .invalid parent (exceeds dns_tunneling subdomain threshold)
+        for i in range(15):
+            qid += 1
+            lines.append(
+                _query_line(
+                    qid,
+                    "192.168.1.20",
+                    f"4a7f9c2e8b1d6f0a3c5e7b{i:02x}.probe.invalid",
+                )
+            )
+        # 25 TXT queries on .invalid (exceeds dns_tunneling TXT burst threshold)
+        for _ in range(25):
+            qid += 1
+            lines.append(_query_line(qid, "192.168.1.20", "check.probe.invalid", qtype="TXT"))
+
+        # High-entropy-looking subdomains under oaiusercontent.com and wix-host.com
+        for host in (oai_host, wix_host):
+            qid += 1
+            lines.append(_query_line(qid, "192.168.1.20", host))
+
+        ingest_syslog_lines(db, _answered(lines), timestamp=now_ts)
+        open_alerts = db.list_alerts(status="open")
+        relevant = [
+            a
+            for a in open_alerts
+            if a["rule_id"] in {"suspicious_domain", "dns_tunneling", "new_domain_burst"}
+        ]
+        assert relevant == [], f"Unexpected alerts raised: {relevant}"
     finally:
         db.close()
