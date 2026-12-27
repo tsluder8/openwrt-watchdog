@@ -21,10 +21,11 @@ from fastapi.testclient import TestClient
 from app import log_batches, tls
 from app.config import Settings
 from app.db import WatchdogDB
-from app.db.log_batches import RecentBatchLines
+from app.db.log_batches import UDP_MATCH_SECONDS, RecentBatchLines
 from app.ingest import CollectorStats, ingest_syslog_lines
 from app.log_batches import (
     CHUNK_ENTRIES,
+    CLOCK_TOLERANCE_MS,
     MAX_ENTRIES,
     correct_times,
     ingest_log_batch,
@@ -667,6 +668,88 @@ def test_line_sent_both_ways_counts_once(db: WatchdogDB) -> None:
 def test_same_message_much_later_is_a_new_line(db: WatchdogDB) -> None:
     ingest_syslog_lines(db, [_udp(_query(1))])
     assert _send(db, [_entry(0, msg=_query(1), at=_now_ms() - 300_000)])["ingested"] == 1
+
+
+def test_udp_match_window_covers_clock_tolerance() -> None:
+    assert UDP_MATCH_SECONDS > CLOCK_TOLERANCE_MS / 1000
+    assert RecentBatchLines.KEEP_SECONDS >= UDP_MATCH_SECONDS
+
+
+@pytest.mark.parametrize("router_offset_ms", [-45_000, 45_000])
+def test_skewed_router_clock_within_tolerance_counts_once(
+    db: WatchdogDB, router_offset_ms: int
+) -> None:
+    """A router clock off by 45s (<= CLOCK_TOLERANCE_MS) deduplicates UDP and batches."""
+    host_now_ms = _now_ms()
+    router_now_ms = host_now_ms + router_offset_ms
+    # Event occurred 50s ago in host time so even a +45s router clock stays <= host_now_ms.
+    event_host_ms = host_now_ms - 50_000
+    event_router_ms = event_host_ms + router_offset_ms
+    event_host_iso = datetime.fromtimestamp(
+        event_host_ms / 1000, tz=timezone.utc
+    ).isoformat()
+
+    # UDP-first (host time) then batch (uncorrected router time).
+    assert ingest_syslog_lines(db, [_udp(_query(1))], timestamp=event_host_iso)["ingested"] == 1
+    reply = _send(
+        db,
+        [_entry(0, msg=_query(1), at=event_router_ms)],
+        router_now_ms=router_now_ms,
+        received_ms=host_now_ms,
+    )
+    assert (reply["udp_copies"], reply["ingested"]) == (1, 0)
+
+    # Batch-first (uncorrected router time) then UDP (host time).
+    reply = _send(
+        db,
+        [_entry(1, msg=_query(2), at=event_router_ms)],
+        router_now_ms=router_now_ms,
+        received_ms=host_now_ms,
+    )
+    assert (reply["udp_copies"], reply["ingested"]) == (0, 1)
+    assert ingest_syslog_lines(db, [_udp(_query(2))], timestamp=event_host_iso)["ingested"] == 0
+
+    assert _query_ids(db) == [1, 2]
+
+
+def test_skewed_router_clock_beyond_tolerance_with_syslog_tz_counts_once(
+    db: WatchdogDB,
+) -> None:
+    """With WATCHDOG_SYSLOG_TZ set and skew > 60s, UDP uses router time while batches shift."""
+    host_now_ms = _now_ms()
+    router_now_ms = host_now_ms - 300_000  # Router clock 5 minutes behind
+    event_router_ms = router_now_ms - 5_000
+    event_router_iso = datetime.fromtimestamp(
+        event_router_ms / 1000, tz=timezone.utc
+    ).isoformat()
+
+    # UDP-first (uncorrected router time) then batch (shifted to host time).
+    assert (
+        ingest_syslog_lines(db, [_udp(_query(1))], timestamp=event_router_iso)["ingested"]
+        == 1
+    )
+    reply = _send(
+        db,
+        [_entry(0, msg=_query(1), at=event_router_ms)],
+        router_now_ms=router_now_ms,
+        received_ms=host_now_ms,
+    )
+    assert (reply["udp_copies"], reply["ingested"]) == (1, 0)
+
+    # Batch-first (shifted to host time) then UDP (uncorrected router time).
+    reply = _send(
+        db,
+        [_entry(1, msg=_query(2), at=event_router_ms)],
+        router_now_ms=router_now_ms,
+        received_ms=host_now_ms,
+    )
+    assert (reply["udp_copies"], reply["ingested"]) == (0, 1)
+    assert (
+        ingest_syslog_lines(db, [_udp(_query(2))], timestamp=event_router_iso)["ingested"]
+        == 0
+    )
+
+    assert _query_ids(db) == [1, 2]
 
 
 def test_recent_lines_are_limited(monkeypatch: pytest.MonkeyPatch) -> None:
