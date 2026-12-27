@@ -13,8 +13,9 @@ from app.enrichment import (
     shannon_entropy,
 )
 
-# Local, reverse-DNS, and DHCP/mDNS search-domain suffixes that should never
-# trigger public-domain entropy, DNS tunneling, or new-domain-burst alerts.
+# Local, reverse-DNS, DHCP/mDNS search-domain, and RFC 2606 non-public
+# suffixes that should never trigger public-domain entropy, DNS tunneling,
+# or new-domain-burst alerts.
 LOCAL_DOMAIN_SUFFIXES: frozenset[str] = frozenset(
     {
         "in-addr.arpa",
@@ -29,6 +30,7 @@ LOCAL_DOMAIN_SUFFIXES: frozenset[str] = frozenset(
         "internal",
         "intranet",
         "corp",
+        "invalid",
     }
 )
 
@@ -147,9 +149,11 @@ CLOUD_INFRA_SUFFIXES: frozenset[str] = frozenset(
         "cursorvm.com",
         "cursor.sh",
         "openai.com",
+        "oaiusercontent.com",
         "anthropic.com",
         "expo.dev",
         "eascdn.net",
+        "wix-host.com",
     }
 )
 
