@@ -6,7 +6,7 @@ Set these as environment variables when you run the start script:
 WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" WATCHDOG_RETENTION_DAYS=30 ./scripts/run-podman.sh
 ```
 
-Each run rebuilds the image and replaces the container. Your data in `data/` is kept, but **settings are not remembered**, so pass all of them every time. The only exception is `WATCHDOG_PLAIN_INGEST`. To update Watchdog, read the [release notes](https://github.com/tsluder8/openwrt-watchdog/releases), run `git pull`, and then the same command. **Settings** shows the version you are running.
+Each run rebuilds the image (or pulls `WATCHDOG_IMAGE`, if set) and replaces the container. Your data in `data/` is kept, but **settings are not remembered**, so pass all of them every time. The only exception is `WATCHDOG_PLAIN_INGEST`. To update Watchdog, read the [release notes](https://github.com/tsluder8/openwrt-watchdog/releases), run `git pull` (or pass the new `WATCHDOG_IMAGE` tag), and then the same command. **Settings** shows the version you are running.
 
 A few options (webhook, notification level, alert thresholds) can also be changed under **Settings** in the dashboard, and are saved in the database.
 
@@ -29,6 +29,7 @@ A few options (webhook, notification level, alert thresholds) can also be change
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `WATCHDOG_IMAGE` | Empty (builds locally) | Prebuilt container image to pull instead of building from source, such as `ghcr.io/tsluder8/openwrt-watchdog:latest` or `:v0.10.1` |
 | `WATCHDOG_DATA_DIR` | `./data` | Folder for the database, tokens, notification keys, and HTTPS key |
 | `WATCHDOG_RETENTION_DAYS` | `14` | Days to keep detailed history. Open alerts are kept, and daily WireGuard totals stay for at least 90 days. |
 | `WATCHDOG_HTTP_PORT` | `8080` | Dashboard port on the host |
@@ -75,6 +76,28 @@ See [AI agents](./ai-agents.md#mcp-endpoint).
 | `WATCHDOG_MAX_SSE_CLIENTS` | `16` | Browser tabs that can receive live updates at once |
 | `WATCHDOG_SSE_HEARTBEAT_SECONDS` | `30.0` | Keep-alive interval for live updates |
 | `WATCHDOG_VAPID_SUBJECT` | Automatic | Contact address (`mailto:` or `https://`) sent to push services |
+
+## Prebuilt image and release assets
+
+Each tagged [GitHub Release](https://github.com/tsluder8/openwrt-watchdog/releases) publishes:
+
+- **Container images** for `linux/amd64` and `linux/arm64` at `ghcr.io/tsluder8/openwrt-watchdog`, tagged with the release version (`vX.Y.Z` and `X.Y.Z`) and `latest`.
+- **Downloadable router script assets:** `openwrt-shipper.sh` and `SHA256SUMS`.
+
+To run a prebuilt image with `run-podman.sh` instead of building locally:
+
+```bash
+WATCHDOG_IMAGE="ghcr.io/tsluder8/openwrt-watchdog:latest" \
+  WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
+```
+
+To pin a specific release, replace `:latest` with `:vX.Y.Z`. Leaving `WATCHDOG_IMAGE` unset builds the image locally from `Containerfile`.
+
+To verify `openwrt-shipper.sh` downloaded from a GitHub Release before copying it to the router:
+
+```bash
+sha256sum -c SHA256SUMS
+```
 
 ## Start at boot
 

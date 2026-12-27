@@ -48,11 +48,16 @@ cat data/.ingest_token
 
 This builds and starts the container, then prints the token the router needs.
 
+- **Want to skip the local build?** Pass `WATCHDOG_IMAGE` to pull a prebuilt `linux/amd64` or `linux/arm64` image from GitHub Container Registry (`latest` or a pinned release tag such as `v0.10.1`):
+  ```bash
+  WATCHDOG_IMAGE="ghcr.io/tsluder8/openwrt-watchdog:latest" \
+    WATCHDOG_ALLOWED_INGEST_IPS="192.168.1.1" ./scripts/run-podman.sh
+  ```
 - **`WATCHDOG_ALLOWED_INGEST_IPS` must be your router's address.** Without it, any device on your network can send fake log lines to Watchdog. Settings are not remembered, so pass it every time you run the script.
 - **If the host has a firewall**, allow only TCP `8443`, and only from the router. [Commands for ufw and firewalld](./docs/router-setup.md#open-the-firewall)
 - **If you see `Encrypted uploads are off`**, port `8443` is not available, and the certificate for step 2 may be missing. Run the script again with another port, such as `WATCHDOG_INGEST_TLS_PORT=9443`. Use that port in the firewall too, and add the same line to the file in step 3.
 
-**2. Copy the script and the certificate to the router.** Copy the `.crt` file, never `ingest-tls.key`. OpenWrt has no SFTP server by default, so newer `scp` versions need `-O`.
+**2. Copy the script and the certificate to the router.** Copy the `.crt` file, never `ingest-tls.key`. OpenWrt has no SFTP server by default, so newer `scp` versions need `-O`. You can also download `openwrt-shipper.sh` and its `SHA256SUMS` file directly from [GitHub Releases](https://github.com/tsluder8/openwrt-watchdog/releases).
 
 ```bash
 scp -O scripts/openwrt-shipper.sh root@192.168.1.1:/root/openwrt-shipper.sh

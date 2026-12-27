@@ -3,6 +3,15 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE_NAME="openwrt-watchdog:latest"
+USE_PREBUILT_IMAGE=0
+if [[ -n "${WATCHDOG_IMAGE:-}" ]]; then
+  if [[ "$WATCHDOG_IMAGE" =~ [[:space:]] || "$WATCHDOG_IMAGE" == -* ]]; then
+    echo "ERROR: WATCHDOG_IMAGE must be an image reference without spaces (got '${WATCHDOG_IMAGE}')." >&2
+    exit 1
+  fi
+  IMAGE_NAME="$WATCHDOG_IMAGE"
+  USE_PREBUILT_IMAGE=1
+fi
 CONTAINER_NAME="openwrt-watchdog"
 HTTP_BIND="${WATCHDOG_HTTP_BIND:-127.0.0.1}"
 HTTP_PORT="${WATCHDOG_HTTP_PORT:-8080}"
@@ -228,8 +237,13 @@ else
   echo "==> Generated new ingest token in $TOKEN_FILE (mode 600)"
 fi
 
-echo "==> Building $IMAGE_NAME with Podman..."
-podman build -t "$IMAGE_NAME" -f "$REPO_ROOT/Containerfile" "$REPO_ROOT"
+if [[ "$USE_PREBUILT_IMAGE" == "1" ]]; then
+  echo "==> Pulling $IMAGE_NAME with Podman..."
+  podman pull "$IMAGE_NAME"
+else
+  echo "==> Building $IMAGE_NAME with Podman..."
+  podman build -t "$IMAGE_NAME" -f "$REPO_ROOT/Containerfile" "$REPO_ROOT"
+fi
 
 # After the build, so a failed build does not leave a token behind that the
 # running container does not use yet.
