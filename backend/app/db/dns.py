@@ -31,6 +31,7 @@ from app.doh import (
     load_doh_listeners,
     summarize_dns_encryption,
 )
+from app.domain_heuristics import is_local_or_reverse_domain
 
 # Recent forwarded queries used as evidence for the encrypted-DNS state. Short, so
 # plain lookups from before a switch to DoH stop counting soon after it.
@@ -236,36 +237,47 @@ class DnsMixin:
         client_mac: str | None = None,
         client_ip: str | None = None,
         until_iso: str = LATEST,
+        exclude_local_domains: bool = False,
     ) -> int:
         # SQLite uses the partial index only if the query repeats its condition.
         indexed = f"AND {INDEXED_RCODE_SQL}" if rcode in INDEXED_RCODES else ""
+        if client_mac:
+            where = (
+                f"rcode = ? {indexed} AND (client_mac = ? OR client_ip = ?)"
+                " AND timestamp >= ? AND timestamp <= ?"
+            )
+            params: tuple[Any, ...] = (
+                rcode,
+                client_mac,
+                client_ip or "",
+                since_iso,
+                until_iso,
+            )
+        elif client_ip:
+            where = (
+                f"rcode = ? {indexed} AND client_ip = ?"
+                " AND timestamp >= ? AND timestamp <= ?"
+            )
+            params = (rcode, client_ip, since_iso, until_iso)
+        else:
+            where = f"rcode = ? {indexed} AND timestamp >= ? AND timestamp <= ?"
+            params = (rcode, since_iso, until_iso)
+
         with self._read_connection() as conn:
-            if client_mac:
-                row = conn.execute(
-                    f"""
-                    SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE rcode = ? {indexed} AND (client_mac = ? OR client_ip = ?)
-                      AND timestamp >= ? AND timestamp <= ?
-                    """,
-                    (rcode, client_mac, client_ip or "", since_iso, until_iso),
-                ).fetchone()
-            elif client_ip:
-                row = conn.execute(
-                    f"""
-                    SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE rcode = ? {indexed} AND client_ip = ?
-                      AND timestamp >= ? AND timestamp <= ?
-                    """,
-                    (rcode, client_ip, since_iso, until_iso),
-                ).fetchone()
-            else:
-                row = conn.execute(
-                    f"""
-                    SELECT COUNT(*) AS cnt FROM dns_queries
-                    WHERE rcode = ? {indexed} AND timestamp >= ? AND timestamp <= ?
-                    """,
-                    (rcode, since_iso, until_iso),
-                ).fetchone()
+            if exclude_local_domains:
+                rows = conn.execute(
+                    f"SELECT domain FROM dns_queries WHERE {where}",
+                    params,
+                ).fetchall()
+                return sum(
+                    1
+                    for r in rows
+                    if not is_local_or_reverse_domain(str(r["domain"] or ""))
+                )
+            row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM dns_queries WHERE {where}",
+                params,
+            ).fetchone()
             return int(row["cnt"]) if row else 0
 
     def get_device_baseline_5m(

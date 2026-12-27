@@ -671,3 +671,101 @@ def test_health_learning_mode_and_settings_api_validation(tmp_path: Path) -> Non
         h1 = client.get("/api/health").json()
         assert h1["learning_mode_active"] is False
         assert h1["learning_mode_until"] is None
+
+
+def test_nxdomain_burst_ignores_local_and_reverse_dns_domains(tmp_path: Path) -> None:
+    db = WatchdogDB(tmp_path / "nxdomain_local.db")
+    try:
+        db.update_settings({"learning_mode_hours": 0, "nxdomain_burst_threshold": 15})
+        apple_mac = "a4:83:e7:91:33:12"
+        apple_ip = "192.168.1.31"
+        iot_mac = "30:ae:a4:18:77:09"
+        iot_ip = "192.168.1.62"
+        db.upsert_device(apple_mac, apple_ip, "macbook", "Apple")
+        db.upsert_device(iot_mac, iot_ip, "smart-plug", "Espressif")
+
+        t0 = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc).isoformat()
+
+        # 1. Wide-Area Bonjour and other local/reverse-DNS NXDOMAIN replies above
+        #    threshold must NOT trigger nxdomain_burst.
+        local_domains = [
+            "lb._dns-sd._udp.0.1.168.192.in-addr.arpa",
+            "b._dns-sd._udp.0.1.168.192.in-addr.arpa",
+            "db._dns-sd._udp.0.1.168.192.in-addr.arpa",
+            "r._dns-sd._udp.0.1.168.192.in-addr.arpa",
+            "dr._dns-sd._udp.0.1.168.192.in-addr.arpa",
+            "lb._dns-sd._udp.home.arpa",
+            "1.1.168.192.in-addr.arpa",
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa",
+            "printer.local",
+            "nas.lan",
+            "router.home.arpa",
+            "_hap._tcp.local",
+            "_airplay._tcp.example.com",
+            "_sleep-proxy._udp.example.com",
+            "singlelabelhost",
+        ]
+        # Repeat to 20 total NXDOMAIN replies (> threshold 15)
+        local_burst_lines = [
+            _reply_line(100 + i, apple_ip, local_domains[i % len(local_domains)], "NXDOMAIN")
+            for i in range(20)
+        ]
+        ingest_syslog_lines(db, local_burst_lines, timestamp=t0)
+        assert [
+            a for a in db.list_alerts(status="all") if a["rule_id"] == "nxdomain_burst"
+        ] == []
+
+        # 2. Mixed burst: 14 Bonjour NXDOMAIN replies + 1 external NXDOMAIN reply
+        #    must NOT trigger nxdomain_burst at threshold 15 (external count is 1).
+        mixed_ip = "192.168.1.99"  # Unresolved client_ip (no DHCP lease)
+        mixed_lines = [
+            _reply_line(
+                200 + i,
+                mixed_ip,
+                "lb._dns-sd._udp.0.1.168.192.in-addr.arpa",
+                "NXDOMAIN",
+            )
+            for i in range(14)
+        ]
+        mixed_lines.append(
+            _reply_line(220, mixed_ip, "retired-1.example.org", "NXDOMAIN")
+        )
+        ingest_syslog_lines(db, mixed_lines, timestamp=t0)
+        assert [
+            a for a in db.list_alerts(status="all") if a["rule_id"] == "nxdomain_burst"
+        ] == []
+
+        # 3. 14 external NXDOMAINs + 5 Bonjour NXDOMAINs still must NOT trigger.
+        almost_lines = [
+            _reply_line(300 + i, iot_ip, f"retired-ota-{i}.example.net", "NXDOMAIN")
+            for i in range(14)
+        ] + [
+            _reply_line(
+                320 + i,
+                iot_ip,
+                "lb._dns-sd._udp.0.1.168.192.in-addr.arpa",
+                "NXDOMAIN",
+            )
+            for i in range(5)
+        ]
+        ingest_syslog_lines(db, almost_lines, timestamp=t0)
+        assert [
+            a for a in db.list_alerts(status="all") if a["rule_id"] == "nxdomain_burst"
+        ] == []
+
+        # 4. One more external NXDOMAIN (15th external) DOES trigger nxdomain_burst,
+        #    and counts only the 15 external replies (not the 5 Bonjour replies).
+        ingest_syslog_lines(
+            db,
+            [_reply_line(340, iot_ip, "retired-ota-14.example.net", "NXDOMAIN")],
+            timestamp=t0,
+        )
+        nxd_alerts = [
+            a for a in db.list_alerts(status="open") if a["rule_id"] == "nxdomain_burst"
+        ]
+        assert len(nxd_alerts) == 1
+        assert nxd_alerts[0]["client_mac"] == iot_mac
+        assert nxd_alerts[0]["evidence"]["nxdomain_count_10m"] == 15
+        assert nxd_alerts[0]["evidence"]["latest_domain"] == "retired-ota-14.example.net"
+    finally:
+        db.close()

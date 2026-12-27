@@ -613,8 +613,13 @@ def evaluate_dns_query(
     )
 
     # Rule A: NXDOMAIN burst (broken IoT retry loop or DGA)
-    if rcode == "NXDOMAIN" and client_key and not db.is_muted(
-        rule_id="nxdomain_burst", client_mac=client_mac, domain=domain
+    if (
+        rcode == "NXDOMAIN"
+        and client_key
+        and not is_local_or_reverse_domain(domain)
+        and not db.is_muted(
+            rule_id="nxdomain_burst", client_mac=client_mac, domain=domain
+        )
     ):
         ten_min_ago = _minutes_ago_iso(ts, 10)
         nxd_count = db.count_recent_rcode(
@@ -623,6 +628,7 @@ def evaluate_dns_query(
             until_iso=ts,
             client_mac=client_mac,
             client_ip=client_ip,
+            exclude_local_domains=True,
         )
         if nxd_count >= nxd_threshold:
             alert, is_new = db.create_or_rollup_alert(

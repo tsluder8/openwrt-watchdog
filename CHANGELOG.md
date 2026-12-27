@@ -7,6 +7,7 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 **Fixed**
 
 - RFC 2606 `.invalid` connectivity probes (such as `this-url-does-not-exist-<uuid>.invalid`) and generated subdomains under `oaiusercontent.com` and `wix-host.com` no longer trigger false `suspicious_domain`, `dns_tunneling`, or `new_domain_burst` alerts.
+- Local and reverse-DNS lookups (such as Wide-Area Bonjour `_dns-sd` / `in-addr.arpa`, `ip6.arpa`, `.local`, `.lan`, and `home.arpa` queries) no longer trigger or count toward "NXDOMAIN burst" alerts. Genuine bursts of external `NXDOMAIN` replies still alert as before.
 
 ## 0.10.0 - 2026-12-25
 
