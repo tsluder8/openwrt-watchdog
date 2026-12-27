@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import logging
 import math
 import os
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,7 +27,11 @@ from app.domain_heuristics import (
     summarize_new_domain_burst,
 )
 from app.enrichment import analyze_domain, is_randomized_mac
-from app.security import validate_webhook_url
+from app.security import (
+    ValidatedWebhookTarget,
+    resolve_and_validate_webhook_url,
+    validate_webhook_url,
+)
 from app.webpush import maybe_notify_webpush
 
 if TYPE_CHECKING:
@@ -202,6 +209,137 @@ def _resolve_webhook(
     return eff_url, eff_fmt
 
 
+def _connect_pinned_socket(
+    pinned_ips: Sequence[str],
+    port: int,
+    timeout: Any,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """Open a TCP socket directly to a pre-validated IP literal.
+
+    Never calls ``socket.getaddrinfo()`` so a DNS change after validation
+    cannot redirect the outbound webhook connection.
+    """
+    if not pinned_ips:
+        raise ValueError("No validated IP addresses available for webhook target")
+    last_err: OSError | None = None
+    for ip_str in pinned_ips:
+        addr = ipaddress.ip_address(ip_str)
+        family = socket.AF_INET6 if addr.version == 6 else socket.AF_INET
+        sockaddr: tuple[Any, ...] = (
+            (ip_str, port, 0, 0) if family == socket.AF_INET6 else (ip_str, port)
+        )
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_err = exc
+            sock.close()
+    assert last_err is not None
+    raise last_err
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ips: Sequence[str],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ips = tuple(pinned_ips)
+
+    def connect(self) -> None:
+        self.sock = _connect_pinned_socket(
+            self._pinned_ips, self.port, self.timeout, self.source_address
+        )
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        pinned_ips: Sequence[str],
+        server_hostname: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ips = tuple(pinned_ips)
+        self._server_hostname = server_hostname
+
+    def connect(self) -> None:
+        raw_sock = _connect_pinned_socket(
+            self._pinned_ips, self.port, self.timeout, self.source_address
+        )
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+            server_hostname = self._tunnel_host
+        else:
+            server_hostname = (
+                self._server_hostname
+                if self._server_hostname is not None
+                else self.host.rstrip(".")
+            )
+        try:
+            self.sock = self._context.wrap_socket(
+                raw_sock, server_hostname=server_hostname
+            )
+        except BaseException:
+            raw_sock.close()
+            raise
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request):
+        pinned_ips = getattr(req, "_pinned_ips", None)
+        if not pinned_ips:
+            raise ValueError("Webhook request is missing validated pinned IP addresses")
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPConnection(
+                host, pinned_ips=pinned_ips, **kwargs
+            ),
+            req,
+        )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request):
+        pinned_ips = getattr(req, "_pinned_ips", None)
+        if not pinned_ips:
+            raise ValueError("Webhook request is missing validated pinned IP addresses")
+        server_hostname = getattr(req, "_pinned_hostname", None)
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPSConnection(
+                host,
+                pinned_ips=pinned_ips,
+                server_hostname=server_hostname,
+                context=self._context,
+                **kwargs,
+            ),
+            req,
+        )
+
+
+def _attach_pinned_target(
+    req: urllib.request.Request, target: ValidatedWebhookTarget
+) -> urllib.request.Request:
+    req._pinned_ips = target.addresses  # type: ignore[attr-defined]
+    req._pinned_hostname = target.hostname  # type: ignore[attr-defined]
+    return req
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(
@@ -209,7 +347,12 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-_WEBHOOK_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+_WEBHOOK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _PinnedHTTPHandler,
+    _PinnedHTTPSHandler,
+    _NoRedirectHandler,
+)
 
 
 def _build_webhook_request(
@@ -316,14 +459,16 @@ def _send_webhook_sync(
     req: urllib.request.Request, *, allow_private: bool | None = None
 ) -> None:
     try:
-        validate_webhook_url(
+        target = resolve_and_validate_webhook_url(
             req.full_url, allow_private=_allow_private_webhooks(allow_private)
         )
     except ValueError as exc:
         logger.warning("Blocked webhook dispatch: %s", exc)
         return
+    _attach_pinned_target(req, target)
     try:
-        _WEBHOOK_OPENER.open(req, timeout=3)
+        with _WEBHOOK_OPENER.open(req, timeout=3):
+            pass
     except Exception:
         logger.debug("Optional webhook notification failed", exc_info=True)
 
@@ -404,7 +549,7 @@ def send_test_webhook(
     if not url:
         return {"ok": False, "format": fmt, "error": "No webhook URL configured"}
     try:
-        url = validate_webhook_url(
+        target = resolve_and_validate_webhook_url(
             url, allow_private=_allow_private_webhooks(allow_private)
         )
     except ValueError as exc:
@@ -419,7 +564,9 @@ def send_test_webhook(
         "client_ip": None,
         "created_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
     }
-    req = _build_webhook_request(url, sample_alert, fmt)
+    req = _attach_pinned_target(
+        _build_webhook_request(target.url, sample_alert, fmt), target
+    )
     try:
         with _WEBHOOK_OPENER.open(req, timeout=5) as resp:
             status = getattr(resp, "status", 200)

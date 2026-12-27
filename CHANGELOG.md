@@ -7,6 +7,7 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 **Fixed**
 
 - When `WATCHDOG_PLAIN_INGEST=0`, the dashboard app (`:8080`) no longer mounts `/api/ingest/*` routes; encrypted router uploads continue on `:8443`.
+- Outbound webhook deliveries and test webhooks now pin TCP/TLS connections directly to the IP address validated during SSRF checks instead of performing a second DNS lookup, preventing TOCTOU DNS rebinding while preserving HTTPS SNI, certificate hostname verification, and `Host` headers.
 
 ## 0.10.1 - 2026-12-26
 
