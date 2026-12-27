@@ -205,6 +205,37 @@ def test_rcode_lookups_use_the_partial_index(
     assert f"INDEX {RCODE_INDEX} (rcode=? AND timestamp>? AND timestamp<?)" in step
 
 
+@pytest.mark.parametrize(
+    "client", [{}, {"client_ip": IP}, {"client_ip": IP, "client_mac": MAC}]
+)
+def test_nxdomain_local_exclusion_uses_the_partial_index(
+    db: WatchdogDB, client: dict[str, str]
+) -> None:
+    _add(db, "lb._dns-sd._udp.0.1.168.192.in-addr.arpa", rcode="NXDOMAIN")
+    _add(db, "missing.example.org", rcode="NXDOMAIN")
+    since = (utc_now() - timedelta(hours=1)).isoformat()
+    assert (
+        db.count_recent_rcode(
+            rcode="NXDOMAIN",
+            since_iso=since,
+            exclude_local_domains=True,
+            **client,
+        )
+        == 1
+    )
+    (sql,) = _dns_statements(
+        db,
+        lambda: db.count_recent_rcode(
+            rcode="NXDOMAIN",
+            since_iso=since,
+            exclude_local_domains=True,
+            **client,
+        ),
+    )
+    (step,) = [str(r["detail"]) for r in db._conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+    assert f"INDEX {RCODE_INDEX} (rcode=? AND timestamp>? AND timestamp<?)" in step
+
+
 def test_blocked_lookups_use_the_partial_index(db: WatchdogDB) -> None:
     since = (utc_now() - timedelta(minutes=5)).isoformat()
     client = {"client_mac": MAC, "client_ip": IP, "since_iso": since}
