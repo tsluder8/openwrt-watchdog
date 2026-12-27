@@ -8,6 +8,7 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 - When `WATCHDOG_PLAIN_INGEST=0`, the dashboard app (`:8080`) no longer mounts `/api/ingest/*` routes; encrypted router uploads continue on `:8443`.
 - Outbound webhook deliveries and test webhooks now pin TCP/TLS connections directly to the IP address validated during SSRF checks instead of performing a second DNS lookup, preventing TOCTOU DNS rebinding while preserving HTTPS SNI, certificate hostname verification, and `Host` headers.
+- Switching from plain UDP syslog to encrypted log batches no longer stores duplicate DNS or Wi-Fi log lines when the router's clock differs from the Watchdog host by more than 30 seconds.
 
 ## 0.10.1 - 2026-12-26
 

@@ -55,7 +55,7 @@ import time
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -288,11 +288,29 @@ def _parse(entry: LogEntry) -> Parsed:
     return parse_hostapd_line(message)
 
 
+def _shift_iso(timestamp: str, delta_ms: int) -> str | None:
+    if not delta_ms:
+        return None
+    try:
+        return (
+            datetime.fromisoformat(timestamp) + timedelta(milliseconds=delta_ms)
+        ).isoformat()
+    except (OverflowError, ValueError):
+        return None
+
+
 class _UDPCopies:
     """Rows that UDP already stored for the lines about to be stored."""
 
-    def __init__(self, db: WatchdogDB, lines: Sequence[tuple[str, Parsed]]) -> None:
+    def __init__(
+        self,
+        db: WatchdogDB,
+        lines: Sequence[tuple[str, Parsed]],
+        *,
+        clock_skew_ms: int = 0,
+    ) -> None:
         self._db = db
+        self._clock_skew_ms = clock_skew_ms
         self._rows: dict[tuple[str, str], list[tuple[int, datetime]]] = defaultdict(list)
         for table, kind in (
             ("dns_queries", ParsedDnsLine),
@@ -301,10 +319,22 @@ class _UDPCopies:
             times = [at for at, parsed in lines if isinstance(parsed, kind)]
             if not times:
                 continue
-            for row_id, at, raw in db.find_udp_lines(table, min(times), max(times)):
-                message = bare_syslog_message(raw)
-                if message:
-                    self._rows[table, message].append((row_id, at))
+            low, high = min(times), max(times)
+            windows = [(low, high)]
+            if clock_skew_ms:
+                alt_low = _shift_iso(low, -clock_skew_ms)
+                alt_high = _shift_iso(high, -clock_skew_ms)
+                if alt_low and alt_high:
+                    windows.append((alt_low, alt_high))
+            seen_ids: set[int] = set()
+            for since, until in windows:
+                for row_id, at, raw in db.find_udp_lines(table, since, until):
+                    if row_id in seen_ids:
+                        continue
+                    seen_ids.add(row_id)
+                    message = bare_syslog_message(raw)
+                    if message:
+                        self._rows[table, message].append((row_id, at))
 
     def claim(self, table: str, message: str, timestamp: str) -> bool:
         """Return True, once per UDP row, if UDP already stored this line."""
@@ -312,8 +342,17 @@ class _UDPCopies:
         if not rows:
             return False
         at = datetime.fromisoformat(timestamp)
+        alt_at: datetime | None = None
+        if self._clock_skew_ms:
+            try:
+                alt_at = at - timedelta(milliseconds=self._clock_skew_ms)
+            except OverflowError:
+                alt_at = None
         for index, (row_id, row_at) in enumerate(rows):
-            if abs((row_at - at).total_seconds()) <= UDP_MATCH_SECONDS:
+            if abs((row_at - at).total_seconds()) <= UDP_MATCH_SECONDS or (
+                alt_at is not None
+                and abs((row_at - alt_at).total_seconds()) <= UDP_MATCH_SECONDS
+            ):
                 self._db.claim_udp_line(table, row_id, message)
                 del rows[index]
                 return True
@@ -349,6 +388,8 @@ def ingest_log_batch(
         numbered, misnumbered = number_entries(entries, source)
         rejected += misnumbered
         order = sorted(numbered)
+        raw_skew_ms = received_ms - router_now_ms
+        applied_skew_ms = raw_skew_ms if abs(raw_skew_ms) > CLOCK_TOLERANCE_MS else 0
         times, offset = correct_times(
             [numbered[seq].time_ms for seq in order],
             router_now_ms=router_now_ms,
@@ -389,6 +430,7 @@ def ingest_log_batch(
                     "rejected": 0 if start else rejected,
                     "clock_offset_ms": offset,
                 },
+                clock_skew_ms=applied_skew_ms,
                 webhook_url=webhook_url,
                 webhook_format=webhook_format,
                 sse_hub=sse_hub,
@@ -413,6 +455,7 @@ def _store_chunk(
     chunk: Sequence[tuple[int, str, Parsed]],
     *,
     source_fields: dict[str, Any],
+    clock_skew_ms: int = 0,
     webhook_url: str,
     webhook_format: str,
     sse_hub: SSEHub | None,
@@ -425,7 +468,11 @@ def _store_chunk(
     notify = {"webhook_url": webhook_url, "webhook_format": webhook_format}
     times: list[str] = []
     with db.write_transaction():
-        copies = _UDPCopies(db, [(at, parsed) for _, at, parsed in chunk])
+        copies = _UDPCopies(
+            db,
+            [(at, parsed) for _, at, parsed in chunk],
+            clock_skew_ms=clock_skew_ms,
+        )
         for seq, at, parsed in chunk:
             if parsed is None:
                 continue
@@ -457,7 +504,11 @@ def _store_chunk(
             counts["wifi_events"] += not is_dns
             counts["alerts_created"] += len(alerts)
             times.append(at)
-            db.recent_batch_lines.add(parsed.raw_line, at)
+            db.recent_batch_lines.add(
+                parsed.raw_line,
+                at,
+                alt_timestamp=_shift_iso(at, -clock_skew_ms),
+            )
         source_fields["rejected"] += counts["rejected"]
         counts["missing"] = db.record_log_entries(
             entries=[(seq, at) for seq, at, _ in chunk], **source_fields

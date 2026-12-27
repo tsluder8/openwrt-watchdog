@@ -13,7 +13,8 @@ from typing import Any
 from app.db.schema import DNS_RAW_LINE_SQL, _parse_iso_dt, utc_now, utc_now_iso
 
 # The same message, received over UDP and in a batch at most this far apart, is one line.
-UDP_MATCH_SECONDS = 30
+# Covers CLOCK_TOLERANCE_MS (60s) of uncorrected router clock skew plus a 30s margin.
+UDP_MATCH_SECONDS = 90
 # Allows for a few late WAN probes around the time that Watchdog stopped.
 _PROBE_MARGIN = timedelta(minutes=3)
 
@@ -34,8 +35,8 @@ class RecentBatchLines:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._times: dict[str, list[datetime]] = {}
-        self._order: deque[tuple[float, str, datetime]] = deque()
+        self._times: dict[str, list[tuple[datetime, ...]]] = {}
+        self._order: deque[tuple[float, str, tuple[datetime, ...]]] = deque()
 
     def __bool__(self) -> bool:
         return bool(self._order)
@@ -45,21 +46,29 @@ class RecentBatchLines:
             len(self._order) > self.MAX_LINES
             or now - self._order[0][0] > self.KEEP_SECONDS
         ):
-            _, message, at = self._order.popleft()
+            _, message, stamps = self._order.popleft()
             times = self._times.get(message, [])
-            if at in times:
-                times.remove(at)
+            if stamps in times:
+                times.remove(stamps)
             if not times:
                 self._times.pop(message, None)
 
-    def add(self, message: str, timestamp: str) -> None:
+    def add(
+        self,
+        message: str,
+        timestamp: str,
+        *,
+        alt_timestamp: str | None = None,
+    ) -> None:
         at = _parse_iso_dt(timestamp)
         if at is None:
             return
+        alt = _parse_iso_dt(alt_timestamp) if alt_timestamp else None
+        stamps = (at, alt) if alt is not None and alt != at else (at,)
         now = time.monotonic()
         with self._lock:
-            self._times.setdefault(message, []).append(at)
-            self._order.append((now, message, at))
+            self._times.setdefault(message, []).append(stamps)
+            self._order.append((now, message, stamps))
             self._drop_old_locked(now)
 
     def take(self, message: str, timestamp: str) -> bool:
@@ -68,9 +77,14 @@ class RecentBatchLines:
         with self._lock:
             self._drop_old_locked(time.monotonic())
             times = self._times.get(message, [])
-            for index, stored in enumerate(times):
-                if at and abs((stored - at).total_seconds()) <= UDP_MATCH_SECONDS:
+            for index, stamps in enumerate(times):
+                if at and any(
+                    abs((stored - at).total_seconds()) <= UDP_MATCH_SECONDS
+                    for stored in stamps
+                ):
                     del times[index]
+                    if not times:
+                        self._times.pop(message, None)
                     return True
         return False
 
