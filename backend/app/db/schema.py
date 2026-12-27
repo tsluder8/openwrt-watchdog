@@ -9,7 +9,7 @@ from typing import Any
 DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "new_domain_burst_threshold": 10,
     "new_domain_burst_suspicious": 25,
-    "query_spike_floor": 60,
+    "query_spike_floor": 200,
     "query_spike_multiplier": 4.0,
     "nxdomain_burst_threshold": 15,
     "servfail_spike_threshold": 10,

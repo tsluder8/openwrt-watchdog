@@ -529,7 +529,7 @@ LINES = [
         f"dnsmasq[1]: {n} 192.168.1.50/4 reply gone{n}.example.com is NXDOMAIN"
         for n in range(20, 40)
     ],
-    *[_query(n) for n in range(100, 180)],
+    *[_query(n) for n in range(100, 310)],
 ]
 
 
@@ -605,7 +605,7 @@ def test_delayed_batches_do_not_look_like_a_spike(db: WatchdogDB) -> None:
 
 def test_real_spike_in_a_delayed_batch_has_its_own_time(db: WatchdogDB) -> None:
     at = _now_ms() - 7_200_000
-    _send(db, [_entry(n, msg=_query(n % 9), at=at + n * 100) for n in range(200)])
+    _send(db, [_entry(n, msg=_query(n % 9), at=at + n * 100) for n in range(210)])
     [alert] = [a for a in db.list_alerts() if a["rule_id"] == "query_spike"]
     created = datetime.fromisoformat(alert["created_at"]).timestamp() * 1000
     assert at <= created <= at + 20_000
