@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import socket
 import urllib.error
 import urllib.request
@@ -22,7 +23,7 @@ from app.rules import (
     evaluate_new_device,
     send_test_webhook,
 )
-from app.security import validate_webhook_url
+from app.security import resolve_and_validate_webhook_url, validate_webhook_url
 
 
 def _addrinfo(ip: str, port: int = 443) -> tuple[Any, ...]:
@@ -508,3 +509,344 @@ def test_runtime_dispatch_blocks_ssrf_and_dns_rebinding(
         handler.redirect_request(
             req, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data/"
         )
+
+
+# ---------------------------------------------------------------------------
+# 6. Pinned IP connection tests (no second DNS lookup, SNI, Host, IPv4/IPv6)
+# ---------------------------------------------------------------------------
+
+
+class _FakePinnedSocket:
+    """In-memory TCP socket stub that speaks HTTP/1.1 with http.client."""
+
+    def __init__(
+        self,
+        family: int,
+        sock_type: int,
+        *,
+        response_bytes: bytes,
+        records: list[dict[str, Any]],
+        fail_ips: set[str] | None = None,
+    ) -> None:
+        self.family = family
+        self.type = sock_type
+        self._response_bytes = response_bytes
+        self._records = records
+        self._fail_ips = fail_ips or set()
+        self.timeout: float | None = None
+        self.sent = bytearray()
+        self.closed = False
+        self._record: dict[str, Any] = {
+            "family": family,
+            "sockaddr": None,
+            "server_hostname": None,
+            "sent": b"",
+        }
+
+    def settimeout(self, timeout: float | None) -> None:
+        self.timeout = timeout
+
+    def bind(self, addr: tuple[Any, ...]) -> None:
+        self._record["source_address"] = addr
+
+    def connect(self, sockaddr: tuple[Any, ...]) -> None:
+        self._record["sockaddr"] = sockaddr
+        self._records.append(self._record)
+        if sockaddr[0] in self._fail_ips:
+            raise OSError(101, "Network is unreachable")
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.extend(data)
+        self._record["sent"] = bytes(self.sent)
+
+    def send(self, data: bytes) -> int:
+        self.sendall(data)
+        return len(data)
+
+    def makefile(self, mode: str = "r", *_args: Any, **_kwargs: Any) -> io.BytesIO:
+        return io.BytesIO(self._response_bytes)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _install_pinned_transport_capture(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    response_bytes: bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+    fail_ips: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+
+    def _fake_socket(
+        family: int = socket.AF_INET,
+        sock_type: int = socket.SOCK_STREAM,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> _FakePinnedSocket:
+        return _FakePinnedSocket(
+            family,
+            sock_type,
+            response_bytes=response_bytes,
+            records=records,
+            fail_ips=fail_ips,
+        )
+
+    class _FakeSSLContext:
+        post_handshake_auth: bool | None = None
+
+        def set_alpn_protocols(self, protocols: list[str]) -> None:
+            pass
+
+        def wrap_socket(
+            self,
+            sock: _FakePinnedSocket,
+            *,
+            server_hostname: str | None = None,
+        ) -> _FakePinnedSocket:
+            sock._record["server_hostname"] = server_hostname
+            return sock
+
+    fake_ssl_ctx = _FakeSSLContext()
+    monkeypatch.setattr(rules_mod.socket, "socket", _fake_socket)
+    for handler in rules_mod._WEBHOOK_OPENER.handlers:
+        if isinstance(handler, urllib.request.HTTPSHandler):
+            monkeypatch.setattr(handler, "_context", fake_ssl_ctx)
+    return records
+
+
+def test_resolve_and_validate_webhook_url_returns_target_details(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        security_mod.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [
+            _addrinfo("203.0.113.10", port),
+            _addrinfo("203.0.113.10", port),
+            _addrinfo("2001:db8::10", port),
+        ],
+    )
+    target = resolve_and_validate_webhook_url(
+        "https://hooks.example.test:8443/alerts"
+    )
+    assert target.url == "https://hooks.example.test:8443/alerts"
+    assert target.scheme == "https"
+    assert target.hostname == "hooks.example.test"
+    assert target.port == 8443
+    assert target.addresses == ("203.0.113.10", "2001:db8::10")
+
+
+@pytest.mark.parametrize("rebind_ip", ["127.0.0.1", "169.254.169.254"])
+def test_webhook_resolves_dns_once_and_pins_against_toctou_rebinding(
+    monkeypatch: pytest.MonkeyPatch, rebind_ip: str
+) -> None:
+    """Changing getaddrinfo after validation must not redirect the TCP connection."""
+    records = _install_pinned_transport_capture(monkeypatch)
+    dns_calls: list[tuple[str, int]] = []
+
+    def _rebinding_getaddrinfo(
+        host: str, port: int, *args: Any, **kwargs: Any
+    ) -> list[tuple[Any, ...]]:
+        dns_calls.append((host, port))
+        if len(dns_calls) == 1:
+            return [_addrinfo("203.0.113.10", port)]
+        return [_addrinfo(rebind_ip, port)]
+
+    monkeypatch.setattr(security_mod.socket, "getaddrinfo", _rebinding_getaddrinfo)
+    monkeypatch.setattr(socket, "getaddrinfo", _rebinding_getaddrinfo)
+
+    # 1. send_test_webhook resolves once and connects directly to validated IP
+    res = send_test_webhook("https://rebind.example.test/hooks/alert")
+    assert res["ok"] is True
+    assert res["status_code"] == 200
+    assert len(dns_calls) == 1
+    assert len(records) == 1
+    assert records[0]["family"] == socket.AF_INET
+    assert records[0]["sockaddr"] == ("203.0.113.10", 443)
+    assert records[0]["server_hostname"] == "rebind.example.test"
+    assert b"Host: rebind.example.test\r\n" in records[0]["sent"]
+
+    # 2. _send_webhook_sync also resolves once and connects directly to validated IP
+    dns_calls.clear()
+    records.clear()
+    req = urllib.request.Request(
+        "https://rebind.example.test:8443/hooks/alert",
+        data=b'{"ok":true}',
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    _send_webhook_sync(req)
+    assert len(dns_calls) == 1
+    assert len(records) == 1
+    assert records[0]["family"] == socket.AF_INET
+    assert records[0]["sockaddr"] == ("203.0.113.10", 8443)
+    assert records[0]["server_hostname"] == "rebind.example.test"
+    assert b"Host: rebind.example.test:8443\r\n" in records[0]["sent"]
+
+
+@pytest.mark.parametrize(
+    "url,dns_ip,expected_family,expected_sockaddr,expected_host_hdr,expected_sni",
+    [
+        (
+            "https://hooks.example.test/alerts",
+            "203.0.113.10",
+            socket.AF_INET,
+            ("203.0.113.10", 443),
+            b"Host: hooks.example.test\r\n",
+            "hooks.example.test",
+        ),
+        (
+            "https://hooks.example.test:8443/alerts",
+            "203.0.113.10",
+            socket.AF_INET,
+            ("203.0.113.10", 8443),
+            b"Host: hooks.example.test:8443\r\n",
+            "hooks.example.test",
+        ),
+        (
+            "http://hooks.example.test:8080/alerts",
+            "198.51.100.20",
+            socket.AF_INET,
+            ("198.51.100.20", 8080),
+            b"Host: hooks.example.test:8080\r\n",
+            None,
+        ),
+        (
+            "https://v6.example.test/alerts",
+            "2001:db8::42",
+            socket.AF_INET6,
+            ("2001:db8::42", 443, 0, 0),
+            b"Host: v6.example.test\r\n",
+            "v6.example.test",
+        ),
+        (
+            "http://198.51.100.20:8080/ntfy",
+            None,
+            socket.AF_INET,
+            ("198.51.100.20", 8080),
+            b"Host: 198.51.100.20:8080\r\n",
+            None,
+        ),
+        (
+            "https://203.0.113.10/hooks/alert",
+            None,
+            socket.AF_INET,
+            ("203.0.113.10", 443),
+            b"Host: 203.0.113.10\r\n",
+            "203.0.113.10",
+        ),
+        (
+            "https://[2001:db8::1]/webhook",
+            None,
+            socket.AF_INET6,
+            ("2001:db8::1", 443, 0, 0),
+            b"Host: [2001:db8::1]\r\n",
+            "2001:db8::1",
+        ),
+        (
+            "http://[2001:db8::1]:8080/webhook",
+            None,
+            socket.AF_INET6,
+            ("2001:db8::1", 8080, 0, 0),
+            b"Host: [2001:db8::1]:8080\r\n",
+            None,
+        ),
+    ],
+)
+def test_pinned_webhook_preserves_host_header_and_tls_sni(
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+    dns_ip: str | None,
+    expected_family: int,
+    expected_sockaddr: tuple[Any, ...],
+    expected_host_hdr: bytes,
+    expected_sni: str | None,
+) -> None:
+    records = _install_pinned_transport_capture(monkeypatch)
+    dns_calls: list[tuple[str, int]] = []
+
+    def _fake_getaddrinfo(
+        host: str, port: int, *args: Any, **kwargs: Any
+    ) -> list[tuple[Any, ...]]:
+        dns_calls.append((host, port))
+        if dns_ip is None:
+            raise AssertionError("Literal IP webhook must not call getaddrinfo")
+        return [_addrinfo(dns_ip, port)]
+
+    monkeypatch.setattr(security_mod.socket, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+    res = send_test_webhook(url)
+    assert res["ok"] is True
+    assert len(dns_calls) == (0 if dns_ip is None else 1)
+    assert len(records) == 1
+    assert records[0]["family"] == expected_family
+    assert records[0]["sockaddr"] == expected_sockaddr
+    assert records[0]["server_hostname"] == expected_sni
+    assert expected_host_hdr in records[0]["sent"]
+
+
+def test_pinned_webhook_falls_back_to_next_validated_ip_without_redoing_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    records = _install_pinned_transport_capture(
+        monkeypatch, fail_ips={"2001:db8::1"}
+    )
+    dns_calls = 0
+
+    def _dual_stack_dns(
+        host: str, port: int, *args: Any, **kwargs: Any
+    ) -> list[tuple[Any, ...]]:
+        nonlocal dns_calls
+        dns_calls += 1
+        return [
+            _addrinfo("2001:db8::1", port),
+            _addrinfo("203.0.113.10", port),
+        ]
+
+    monkeypatch.setattr(security_mod.socket, "getaddrinfo", _dual_stack_dns)
+    monkeypatch.setattr(socket, "getaddrinfo", _dual_stack_dns)
+
+    res = send_test_webhook("https://dualstack.example.test/hooks")
+    assert res["ok"] is True
+    assert dns_calls == 1
+    assert [r["sockaddr"] for r in records] == [
+        ("2001:db8::1", 443, 0, 0),
+        ("203.0.113.10", 443),
+    ]
+    assert records[1]["server_hostname"] == "dualstack.example.test"
+
+
+def test_pinned_webhook_blocks_3xx_redirect_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redirect_response = (
+        b"HTTP/1.1 302 Found\r\n"
+        b"Location: http://169.254.169.254/latest/meta-data/\r\n"
+        b"Content-Length: 0\r\n\r\n"
+    )
+    records = _install_pinned_transport_capture(
+        monkeypatch, response_bytes=redirect_response
+    )
+    monkeypatch.setattr(
+        security_mod.socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [_addrinfo("203.0.113.10", port)],
+    )
+
+    res = send_test_webhook("https://hooks.example.test/redirect")
+    assert res["ok"] is False
+    assert res["status_code"] == 302
+    assert "redirect blocked" in res["error"].lower()
+    assert len(records) == 1
+    assert records[0]["sockaddr"] == ("203.0.113.10", 443)
+
+
+def test_pinned_opener_rejects_request_without_validated_ips() -> None:
+    unpinned_http = urllib.request.Request("http://203.0.113.10/hook")
+    unpinned_https = urllib.request.Request("https://203.0.113.10/hook")
+    with pytest.raises(ValueError, match="missing validated pinned IP"):
+        rules_mod._WEBHOOK_OPENER.open(unpinned_http, timeout=1)
+    with pytest.raises(ValueError, match="missing validated pinned IP"):
+        rules_mod._WEBHOOK_OPENER.open(unpinned_https, timeout=1)

@@ -758,8 +758,21 @@ def is_public_ip(raw: str) -> bool:
     return addr.is_global
 
 
-def validate_webhook_url(url: str, *, allow_private: bool = False) -> str:
-    """Validate a webhook URL against SSRF targets and unsafe URL syntax.
+@dataclass(frozen=True)
+class ValidatedWebhookTarget:
+    """Normalized webhook URL paired with its validated target IP addresses."""
+
+    url: str
+    scheme: str
+    hostname: str
+    port: int
+    addresses: tuple[str, ...]
+
+
+def resolve_and_validate_webhook_url(
+    url: str, *, allow_private: bool = False
+) -> ValidatedWebhookTarget:
+    """Validate a webhook URL against SSRF targets and return pinned IPs.
 
     Enforces ``http://`` or ``https://``, a valid hostname, and no embedded
     credentials, then resolves the hostname via ``socket.getaddrinfo()`` (or
@@ -794,15 +807,16 @@ def validate_webhook_url(url: str, *, allow_private: bool = False) -> str:
     if not raw_host:
         raise ValueError("Webhook URL must include a valid hostname")
 
+    effective_port = port if port is not None else (443 if scheme == "https" else 80)
+
     addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     host_no_scope = raw_host.split("%", 1)[0]
     try:
         addresses.append(ipaddress.ip_address(host_no_scope))
     except ValueError:
-        resolve_port = port or (443 if scheme == "https" else 80)
         try:
             infos = socket.getaddrinfo(
-                raw_host, resolve_port, type=socket.SOCK_STREAM
+                raw_host, effective_port, type=socket.SOCK_STREAM
             )
         except OSError as exc:
             raise ValueError(
@@ -835,4 +849,20 @@ def validate_webhook_url(url: str, *, allow_private: bool = False) -> str:
     for addr in addresses:
         _validate_webhook_ip(addr, allow_private=allow_private)
 
-    return cleaned
+    return ValidatedWebhookTarget(
+        url=cleaned,
+        scheme=scheme,
+        hostname=raw_host,
+        port=effective_port,
+        addresses=tuple(str(addr) for addr in addresses),
+    )
+
+
+def validate_webhook_url(url: str, *, allow_private: bool = False) -> str:
+    """Validate a webhook URL against SSRF targets and unsafe URL syntax.
+
+    Preserves the string return type for callers that only need validation;
+    outbound dispatchers should use ``resolve_and_validate_webhook_url()`` and
+    pin connections to the returned validated IP addresses.
+    """
+    return resolve_and_validate_webhook_url(url, allow_private=allow_private).url
