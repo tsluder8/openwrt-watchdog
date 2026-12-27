@@ -22,8 +22,8 @@ from app.baselines import (
     hour_of_week_slot,
     slot_for_bucket,
 )
-from app.db import WatchdogDB
-from app.rules import evaluate_dns_query
+from app.db import DEFAULT_APP_SETTINGS, WatchdogDB
+from app.rules import QUERY_SPIKE_FLOOR, evaluate_dns_query
 
 
 def _seed_bucket_queries(
@@ -243,7 +243,7 @@ def test_diurnal_time_of_week_query_spike_and_floor_enforcement(tmp_path: Path) 
                 )
 
         # Evaluate on Monday Dec 21 at 03:00 UTC (slot 3, quiet hour):
-        # 1. Quiet device jumping from 2 -> 10 queries must NOT trigger default floor=60
+        # 1. Quiet device jumping from 2 -> 10 queries must NOT trigger default floor=200
         eval_3am = datetime(2026, 12, 21, 3, 10, 0, tzinfo=timezone.utc)
         _seed_bucket_queries(
             db,
@@ -268,12 +268,12 @@ def test_diurnal_time_of_week_query_spike_and_floor_enforcement(tmp_path: Path) 
         )
         assert not any(a["rule_id"] == "query_spike" for a in alerts_minor)
 
-        # 2. 70 queries at 3 AM DOES trigger query_spike (threshold = floor 60,
+        # 2. 210 queries at 3 AM DOES trigger query_spike (threshold = floor 200,
         #    even though evening traffic is 100/5m!)
         _seed_bucket_queries(
             db,
             bucket_start=eval_3am,
-            count=60,
+            count=200,
             client_ip=ip,
             client_mac=mac,
             domain_prefix="nightburst",
@@ -296,17 +296,17 @@ def test_diurnal_time_of_week_query_spike_and_floor_enforcement(tmp_path: Path) 
         ev = spike_3am[0]["evidence"]
         assert ev["hour_of_week_slot"] == 3
         assert ev["baseline_source"] == "hour_of_week"
-        assert ev["threshold"] == 60
+        assert ev["threshold"] == 200
         assert ev["baseline_5m"] < 5.0
         assert ev["z_score"] is not None and ev["z_score"] > 5.0
 
         # 3. On Monday Dec 21 at 20:00 UTC (slot 20, busy hour):
-        #    140 queries in 5m is normal evening traffic -> NO query_spike alert!
+        #    250 queries in 5m exceeds the 200 floor, yet is normal evening traffic -> NO query_spike alert!
         eval_8pm = datetime(2026, 12, 21, 20, 10, 0, tzinfo=timezone.utc)
         _seed_bucket_queries(
             db,
             bucket_start=eval_8pm,
-            count=140,
+            count=250,
             client_ip=ip,
             client_mac=mac,
             domain_prefix="stream",
@@ -710,3 +710,85 @@ def test_backwards_compatible_schema_migration_and_corrupt_json_resilience(
         assert compute_z_score(cb.estimate_for_slot(6), 20) is not None
     finally:
         db.close()
+
+
+def test_cold_baseline_default_floor_200_and_saved_setting_preserved(
+    tmp_path: Path,
+) -> None:
+    assert QUERY_SPIKE_FLOOR == 200
+    assert DEFAULT_APP_SETTINGS["query_spike_floor"] == 200
+
+    db_path = tmp_path / "watchdog.db"
+    db = WatchdogDB(db_path)
+    try:
+        assert db.get_settings()["query_spike_floor"] == 200
+        db.update_settings({"learning_mode_hours": 0})
+        mac = "aa:bb:cc:dd:ee:99"
+        ip = "192.168.1.99"
+        db.upsert_device(mac, ip, "wakeup-laptop", "TestVendor")
+
+        # Keep all queries inside one 5-minute bucket so baseline remains cold (0 samples)
+        t0 = datetime(2026, 12, 21, 12, 0, 0, tzinfo=timezone.utc)
+
+        def _insert_range(start_idx: int, end_idx: int) -> None:
+            for i in range(start_idx, end_idx):
+                db.insert_dns_query(
+                    timestamp=(t0 + timedelta(seconds=i)).isoformat(),
+                    query_id=f"cold-{i}",
+                    client_ip=ip,
+                    client_mac=mac,
+                    query_type="A",
+                    domain=f"wake-{i % 5}.example.com",
+                    action="query",
+                )
+
+        def _eval_at(offset_s: int) -> list[dict]:
+            return evaluate_dns_query(
+                db,
+                {
+                    "timestamp": (t0 + timedelta(seconds=offset_s)).isoformat(),
+                    "client_ip": ip,
+                    "client_mac": mac,
+                    "domain": "wake-check.example.com",
+                    "action": "query",
+                    "query_type": "A",
+                    "rcode": "",
+                },
+                is_new_domain=False,
+            )
+
+        # 60, 180, and 199 queries on a cold baseline must NOT trigger default floor=200
+        _insert_range(0, 60)
+        assert not any(a["rule_id"] == "query_spike" for a in _eval_at(60))
+
+        _insert_range(60, 180)
+        assert not any(a["rule_id"] == "query_spike" for a in _eval_at(180))
+
+        _insert_range(180, 199)
+        assert not any(a["rule_id"] == "query_spike" for a in _eval_at(199))
+
+        # 200 queries on a cold baseline DOES trigger query_spike with threshold=200
+        _insert_range(199, 200)
+        alerts_200 = _eval_at(200)
+        spikes = [a for a in alerts_200 if a["rule_id"] == "query_spike"]
+        assert len(spikes) == 1
+        assert spikes[0]["evidence"]["threshold"] == 200
+        assert spikes[0]["evidence"]["query_count_5m"] == 200
+        assert spikes[0]["evidence"]["baseline_source"] == "cold"
+    finally:
+        db.close()
+
+    # Backwards compatibility: existing DB without saved query_spike_floor inherits 200
+    db_reopen = WatchdogDB(db_path)
+    try:
+        assert db_reopen.get_settings()["query_spike_floor"] == 200
+        # Explicitly saved floor in app_settings is preserved across restarts
+        db_reopen.update_settings({"query_spike_floor": 60})
+    finally:
+        db_reopen.close()
+
+    db_saved = WatchdogDB(db_path)
+    try:
+        assert db_saved.get_settings()["query_spike_floor"] == 60
+    finally:
+        db_saved.close()

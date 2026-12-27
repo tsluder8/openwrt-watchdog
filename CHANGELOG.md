@@ -4,6 +4,10 @@ Notable changes in each release. Versions follow [Semantic Versioning](https://s
 
 ## Unreleased
 
+**Changed**
+
+- The default minimum floor for "query spike" alerts (`query_spike_floor`) is now `200` queries in 5 minutes (up from `60`) to reduce cold-baseline wake-up noise. Existing installations that previously saved Settings keep their saved value and can raise **Query Spike Minimum Floor** (`query_spike_floor`) to `200` in Settings.
+
 **Fixed**
 
 - RFC 2606 `.invalid` connectivity probes (such as `this-url-does-not-exist-<uuid>.invalid`) and generated subdomains under `oaiusercontent.com` and `wix-host.com` no longer trigger false `suspicious_domain`, `dns_tunneling`, or `new_domain_burst` alerts.

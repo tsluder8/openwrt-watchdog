@@ -384,7 +384,7 @@ def test_memory_db_fallback_works_safely() -> None:
         assert db.get_overview()["device_count"] == 1
         assert db.get_device_detail(mac)["device"]["mac"] == mac
         assert len(db.list_alerts()) == 1
-        assert db.get_settings()["query_spike_floor"] == 60
+        assert db.get_settings()["query_spike_floor"] == 200
     finally:
         db.close()
         with pytest.raises(sqlite3.ProgrammingError):
