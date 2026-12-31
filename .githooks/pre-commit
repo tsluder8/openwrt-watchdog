@@ -2,4 +2,73 @@
 set -euo pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-exec "$REPO_ROOT/scripts/check-privacy.sh" --staged
+
+# 1. Privacy & secret guardrail (staged files + git author)
+"$REPO_ROOT/scripts/check-privacy.sh" --staged
+
+mapfile -t STAGED_FILES < <(git diff --cached --name-only --diff-filter=ACMR)
+if [[ ${#STAGED_FILES[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+# 2. Shell script syntax check (and shellcheck when installed) on staged shell files
+SH_FILES=()
+BACKEND_PY_FILES=()
+FRONTEND_CHANGED=0
+
+for f in "${STAGED_FILES[@]}"; do
+  case "$f" in
+    *.sh|.githooks/*)
+      SH_FILES+=("$f")
+      ;;
+  esac
+
+  case "$f" in
+    backend/*.py)
+      BACKEND_PY_FILES+=("${f#backend/}")
+      ;;
+  esac
+
+  case "$f" in
+    frontend/src/*|frontend/tests/*|frontend/tsconfig*.json|frontend/package.json|frontend/vite.config.*)
+      FRONTEND_CHANGED=1
+      ;;
+  esac
+done
+
+if [[ ${#SH_FILES[@]} -gt 0 ]]; then
+  for f in "${SH_FILES[@]}"; do
+    shebang="$(git show ":$f" | head -n 1 || true)"
+    case "$shebang" in
+      "#!/bin/sh"*|"#!/usr/bin/env sh"*)
+        git show ":$f" | sh -n
+        ;;
+      *)
+        git show ":$f" | bash -n
+        ;;
+    esac
+    if command -v shellcheck >/dev/null 2>&1; then
+      git show ":$f" | shellcheck -S warning -
+    fi
+  done
+  echo "Shell syntax check passed (${#SH_FILES[@]} file(s))."
+fi
+
+# 3. Backend Python lint (Ruff) on staged backend/*.py files
+if [[ ${#BACKEND_PY_FILES[@]} -gt 0 ]]; then
+  if command -v uv >/dev/null 2>&1; then
+    (cd "$REPO_ROOT/backend" && uv run ruff check "${BACKEND_PY_FILES[@]}")
+  else
+    echo "Warning: 'uv' not found; skipping Ruff check on staged backend Python files." >&2
+  fi
+fi
+
+# 4. Frontend TypeScript typecheck when frontend files are staged
+if [[ "$FRONTEND_CHANGED" -eq 1 ]]; then
+  if [[ -x "$REPO_ROOT/frontend/node_modules/.bin/tsc" ]]; then
+    (cd "$REPO_ROOT/frontend" && ./node_modules/.bin/tsc --noEmit)
+    echo "Frontend typecheck passed."
+  else
+    echo "Warning: frontend/node_modules/.bin/tsc not found; run 'cd frontend && npm ci' to enable pre-commit typechecking." >&2
+  fi
+fi

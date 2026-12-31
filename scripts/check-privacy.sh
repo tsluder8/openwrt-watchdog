@@ -3,19 +3,26 @@ set -euo pipefail
 
 # Privacy & secret guardrail for public openwrt-watchdog commits and CI.
 # Usage:
-#   ./scripts/check-privacy.sh --staged   # pre-commit check (staged files + git author)
-#   ./scripts/check-privacy.sh --all      # full tracked-repo audit (CI / manual)
+#   ./scripts/check-privacy.sh --staged              # pre-commit check (staged files + git author)
+#   ./scripts/check-privacy.sh --all                 # full tracked-repo audit (CI / manual)
+#   ./scripts/check-privacy.sh --commit-msg <file>   # commit-msg hook check
 
 MODE="${1:---all}"
-if [[ "$MODE" != "--staged" && "$MODE" != "--all" ]]; then
-  echo "Usage: $0 [--staged|--all]" >&2
+COMMIT_MSG_FILE="${2:-}"
+if [[ "$MODE" == "--commit-msg" ]]; then
+  if [[ -z "$COMMIT_MSG_FILE" || ! -f "$COMMIT_MSG_FILE" ]]; then
+    echo "Usage: $0 --commit-msg <file>" >&2
+    exit 2
+  fi
+elif [[ "$MODE" != "--staged" && "$MODE" != "--all" ]]; then
+  echo "Usage: $0 [--staged|--all|--commit-msg <file>]" >&2
   exit 2
 fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
 
-python3 - "$MODE" <<'PY'
+python3 - "$MODE" "$COMMIT_MSG_FILE" <<'PY'
 from __future__ import annotations
 
 import ipaddress
@@ -26,6 +33,7 @@ import sys
 from pathlib import Path
 
 mode = sys.argv[1]
+commit_msg_file = sys.argv[2] if len(sys.argv) > 2 else ""
 
 # 1. Blocked filenames / paths that must never be committed
 FORBIDDEN_PATH_RES = [
@@ -137,7 +145,57 @@ def read_file_bytes(rel: str) -> bytes:
     return Path(rel).read_bytes()
 
 
+def scan_text(label_prefix: str, text: str, *, is_svg: bool = False) -> None:
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if "privacy-ok" in line:
+            continue
+
+        for m in HOME_PATH_RE.finditer(line):
+            user = m.group(1).lower()
+            if user not in ALLOWED_HOME_USERS:
+                violations.append(f"{label_prefix}:{lineno}: personal home path '{m.group(0)}'")
+
+        for m in TAILNET_RE.finditer(line):
+            if m.group(1).lower() not in ALLOWED_TAILNETS:
+                violations.append(f"{label_prefix}:{lineno}: Tailscale MagicDNS hostname '{m.group(1)}'")
+
+        for m in PERSONAL_EMAIL_RE.finditer(line):
+            violations.append(f"{label_prefix}:{lineno}: personal email '{m.group(0)}'")
+
+        for label, rx in SECRET_RES:
+            if rx.search(line):
+                violations.append(f"{label_prefix}:{lineno}: possible {label}")
+
+        if not is_svg:
+            for m in IPV4_RE.finditer(line):
+                ip_str = m.group(1)
+                if not is_allowed_ip(ip_str):
+                    violations.append(
+                        f"{label_prefix}:{lineno}: non-private/non-example IPv4 '{ip_str}' "
+                        "(use RFC 5737 192.0.2.x / 198.51.100.x / 203.0.113.x or add '# privacy-ok')"
+                    )
+
+
 violations: list[str] = []
+
+if mode == "--commit-msg":
+    raw_lines = Path(commit_msg_file).read_text(encoding="utf-8", errors="replace").splitlines()
+    msg_lines: list[str] = []
+    for line in raw_lines:
+        if line.startswith("# ------------------------ >8 ------------------------"):
+            break
+        if line.lstrip().startswith("#"):
+            msg_lines.append("")
+            continue
+        msg_lines.append(line)
+    scan_text("commit-msg", "\n".join(msg_lines))
+    if violations:
+        print("Privacy/secret guardrail FAILED on commit message:", file=sys.stderr)
+        for v in violations:
+            print(f"  - {v}", file=sys.stderr)
+        sys.exit(1)
+    print("Privacy/secret guardrail passed (commit message checked).")
+    sys.exit(0)
 
 # Author email check on staged commits
 if mode == "--staged":
@@ -173,36 +231,7 @@ for rel in files:
         continue
 
     text = raw.decode("utf-8", errors="replace")
-    is_svg = rel.endswith(".svg")
-
-    for lineno, line in enumerate(text.splitlines(), 1):
-        if "privacy-ok" in line:
-            continue
-
-        for m in HOME_PATH_RE.finditer(line):
-            user = m.group(1).lower()
-            if user not in ALLOWED_HOME_USERS:
-                violations.append(f"{rel}:{lineno}: personal home path '{m.group(0)}'")
-
-        for m in TAILNET_RE.finditer(line):
-            if m.group(1).lower() not in ALLOWED_TAILNETS:
-                violations.append(f"{rel}:{lineno}: Tailscale MagicDNS hostname '{m.group(1)}'")
-
-        for m in PERSONAL_EMAIL_RE.finditer(line):
-            violations.append(f"{rel}:{lineno}: personal email '{m.group(0)}'")
-
-        for label, rx in SECRET_RES:
-            if rx.search(line):
-                violations.append(f"{rel}:{lineno}: possible {label}")
-
-        if not is_svg:
-            for m in IPV4_RE.finditer(line):
-                ip_str = m.group(1)
-                if not is_allowed_ip(ip_str):
-                    violations.append(
-                        f"{rel}:{lineno}: non-private/non-example IPv4 '{ip_str}' "
-                        "(use RFC 5737 192.0.2.x / 198.51.100.x / 203.0.113.x or add '# privacy-ok')"
-                    )
+    scan_text(rel, text, is_svg=rel.endswith(".svg"))
 
 if violations:
     print("Privacy/secret guardrail FAILED:", file=sys.stderr)

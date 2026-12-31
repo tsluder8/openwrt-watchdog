@@ -204,15 +204,15 @@ def build_alert_prompt(
         )
 
     log_lines = "\n".join(
-        f"  - `{_sanitize_inline(l['timestamp'], max_len=40)}` "
-        f"[{_sanitize_inline(l['action'], max_len=24)}/{_sanitize_inline(l['rcode'] or l['query_type'] or '-', max_len=24)}] "
-        f"`{_sanitize_inline(l['domain'], max_len=255)}`"
+        f"  - `{_sanitize_inline(log['timestamp'], max_len=40)}` "
+        f"[{_sanitize_inline(log['action'], max_len=24)}/{_sanitize_inline(log['rcode'] or log['query_type'] or '-', max_len=24)}] "
+        f"`{_sanitize_inline(log['domain'], max_len=255)}`"
         + (
-            f" ({_sanitize_inline(l['domain_tag'], max_len=40)})"
-            if l.get("domain_tag")
+            f" ({_sanitize_inline(log['domain_tag'], max_len=40)})"
+            if log.get("domain_tag")
             else ""
         )
-        for l in recent_logs[:15]
+        for log in recent_logs[:15]
     ) or "  - (no recent DNS queries recorded)"
 
     mute_summary = (

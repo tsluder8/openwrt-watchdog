@@ -31,7 +31,6 @@ from app.webpush import (
     _b64url_decode,
     _b64url_encode,
     build_alert_push_payload,
-    build_alert_push_tag,
     build_push_topic,
     build_vapid_authorization,
     encrypt_webpush_payload,
@@ -619,7 +618,7 @@ def test_push_api_endpoints_enforce_admin_auth_and_lifecycle(
     sub_body = r_sub.json()
     assert sub_body["subscribed"] is True
     assert sub_body["subscription_count"] == 1
-    sub_id = sub_body["subscription"]["id"]
+    assert sub_body["subscription"]["id"]
 
     # Status must not leak raw endpoint, p256dh, or auth secrets
     r_status = client.get("/api/push/status", headers=headers)

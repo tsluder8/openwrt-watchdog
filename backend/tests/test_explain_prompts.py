@@ -9,7 +9,6 @@ from app.config import Settings
 from app.db import WatchdogDB, utc_now_iso
 from app.explain import (
     build_alert_prompt,
-    build_alerts_batch_prompt,
     build_device_prompt,
     build_log_prompt,
     build_slice_prompt,

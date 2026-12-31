@@ -18,6 +18,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Run privacy and secret guardrail
         run: ./scripts/check-privacy.sh --all
+      - name: Check shell script syntax
+        run: |
+          while IFS= read -r f; do
+            shebang="$(head -n 1 "$f" || true)"
+            case "$shebang" in
+              "#!/bin/sh"*|"#!/usr/bin/env sh"*) sh -n "$f" ;;
+              *) bash -n "$f" ;;
+            esac
+          done < <(git ls-files '*.sh' '.githooks/*')
 
   backend-tests:
     name: Backend Tests
@@ -27,10 +36,11 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
-      - name: Install dependencies and run pytest
+      - name: Install dependencies, lint, and run pytest
         working-directory: backend
         run: |
           uv sync --frozen --extra dev
+          uv run ruff check .
           uv run pytest
 
   frontend-build:

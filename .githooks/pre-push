@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${WATCHDOG_SKIP_PRE_PUSH:-0}" == "1" ]]; then
+  echo "Skipping pre-push checks (WATCHDOG_SKIP_PRE_PUSH=1)."
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+echo "[pre-push] 1/4 Privacy & secret guardrail (--all)"
+"$REPO_ROOT/scripts/check-privacy.sh" --all
+
+echo "[pre-push] 2/4 Shell script syntax check"
+while IFS= read -r f; do
+  [[ -f "$f" ]] || continue
+  shebang="$(head -n 1 "$f" || true)"
+  case "$shebang" in
+    "#!/bin/sh"*|"#!/usr/bin/env sh"*)
+      sh -n "$f"
+      ;;
+    *)
+      bash -n "$f"
+      ;;
+  esac
+done < <(git ls-files '*.sh' '.githooks/*')
+
+echo "[pre-push] 3/4 Backend lint & tests"
+(cd "$REPO_ROOT/backend" && uv run ruff check . && uv run pytest)
+
+echo "[pre-push] 4/4 Frontend tests, build & bundle budget"
+(cd "$REPO_ROOT/frontend" && npm test && npm run build && npm run check:budget)
+
+echo "[pre-push] All checks passed."

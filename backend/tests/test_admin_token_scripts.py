@@ -7,7 +7,6 @@ holds nothing else of the sort, so no real container or tailnet is touched.
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import stat
